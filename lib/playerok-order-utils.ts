@@ -81,6 +81,7 @@ export function readNumericAmount(value: unknown): number | null {
 export function extractDealPriceRub(
   deal:
     | {
+        price?: unknown
         item?: { price?: unknown; rawPrice?: unknown } | null
         transaction?: { value?: unknown } | null
       }
@@ -92,7 +93,18 @@ export function extractDealPriceRub(
     return txValue
   }
 
-  const rawPrice = readNumericAmount(deal?.item?.rawPrice) ?? readNumericAmount(deal?.item?.price)
+  const parsedRawPrice = readNumericAmount(deal?.item?.rawPrice)
+  const parsedItemPrice = readNumericAmount(deal?.item?.price)
+  const parsedTopPrice = readNumericAmount(deal?.price)
+  const rawPrice =
+    parsedRawPrice !== null && parsedRawPrice > 0
+      ? parsedRawPrice
+      : parsedItemPrice !== null && parsedItemPrice > 0
+        ? parsedItemPrice
+        : parsedTopPrice !== null && parsedTopPrice > 0
+          ? parsedTopPrice
+          : null
+
   if (rawPrice !== null && rawPrice > 0) {
     return Number((rawPrice * 0.9).toFixed(2))
   }
@@ -235,11 +247,18 @@ export function mergePlayerokOrderUpdate(params: {
 
     if (isCompleted) {
       const existingEarned = numOrZero(existing.earned)
+      const existingPaid = numOrZero(existing.paid)
       if (existingEarned > 0) {
         earned = String(existing.earned)
-        paid = String(existing.paid ?? "0")
-        feeAmt = String(existing.feeAmt ?? "0")
-        profit = String(existing.profit ?? "0")
+        if (existingPaid <= 0 && matchedPreset && presetCostNum > 0) {
+          paid = resolvedOrderCost
+          feeAmt = String(existing.feeAmt ?? resolvedOrderFee ?? "0")
+          profit = (numOrZero(earned) - numOrZero(paid) - numOrZero(feeAmt)).toFixed(2)
+        } else {
+          paid = String(existing.paid ?? "0")
+          feeAmt = String(existing.feeAmt ?? "0")
+          profit = String(existing.profit ?? "0")
+        }
       } else if (
         resolvedOrderAmountNum > 0 ||
         numOrZero(resolvedOrderCost) > 0 ||
@@ -248,7 +267,7 @@ export function mergePlayerokOrderUpdate(params: {
         earned = resolvedOrderAmount
         paid = resolvedOrderCost
         feeAmt = resolvedOrderFee
-        profit = String(numOrZero(resolvedOrderAmount) - numOrZero(resolvedOrderCost) - numOrZero(resolvedOrderFee))
+        profit = (numOrZero(resolvedOrderAmount) - numOrZero(resolvedOrderCost) - numOrZero(resolvedOrderFee)).toFixed(2)
       } else {
         earned = "0"
         paid = "0"
@@ -304,6 +323,8 @@ export function mergePlayerokOrderUpdate(params: {
   const wasZeroAmount = !isRefunded && existingOrderAmount <= 0 && numOrZero(resolvedOrderAmount) > 0
   const wasZeroCompletedEarned =
     isCompleted && !isRefunded && numOrZero(existing.earned) <= 0 && numOrZero(earned) > 0
+  const wasZeroCompletedPaid =
+    isCompleted && !isRefunded && numOrZero(existing.paid) <= 0 && numOrZero(paid) > 0
   const wasMissingVbucks =
     (existing.vbucksAmount === null || existing.vbucksAmount === undefined || existing.vbucksAmount <= 0) &&
     Boolean(resolvedVbucks && resolvedVbucks > 0)
@@ -314,6 +335,7 @@ export function mergePlayerokOrderUpdate(params: {
     wasPlaceholderTitle ||
     wasZeroAmount ||
     wasZeroCompletedEarned ||
+    wasZeroCompletedPaid ||
     wasMissingVbucks ||
     wasMissingBuyer ||
     wasBadChatId

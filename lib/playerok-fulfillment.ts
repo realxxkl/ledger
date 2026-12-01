@@ -4,6 +4,14 @@ import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { entries, playerokSession } from "@/lib/db/schema"
 import { getBotMedia, mimeToExtension } from "@/lib/bot-media"
+import {
+  type DealFetchContext,
+  type DealNode,
+  fetchPlayerokDealDetails,
+  isInvalidOrdersQuery,
+  mergeDealNodes,
+  scanOrdersQueryForDeals,
+} from "@/lib/playerok-deal-fetch"
 import { sanitizeUuid, UUID_SQL_REGEX } from "@/lib/playerok-order-utils"
 
 export const PLAYEROK_COMPLETION_MESSAGE = "Готово ✅"
@@ -54,26 +62,6 @@ const UPDATE_DEAL_MUTATION = `
       prevStatus
       completedAt
       __typename
-    }
-  }
-`
-
-const GET_DEAL_CHAT_QUERY = `
-  query getDealChat($id: ID!) {
-    deal(id: $id) {
-      id
-      chat {
-        id
-      }
-    }
-  }
-`
-
-const GET_DEAL_STATUS_QUERY = `
-  query getDealStatus($id: ID!) {
-    deal(id: $id) {
-      id
-      status
     }
   }
 `
@@ -223,7 +211,11 @@ export async function fulfillOrderOnPlayerok(input: {
     }
 
     const sessionRows = await db
-      .select({ cookies: playerokSession.cookies })
+      .select({
+        cookies: playerokSession.cookies,
+        ordersQuery: playerokSession.ordersQuery,
+        ordersVariables: playerokSession.ordersVariables,
+      })
       .from(playerokSession)
       .orderBy(desc(playerokSession.updatedAt))
       .limit(1)
@@ -246,10 +238,69 @@ export async function fulfillOrderOnPlayerok(input: {
       }
     }
 
+    let cachedDealResolution: Promise<{ deal: DealNode | null; error: string | null }> | null = null
+
+    async function resolveDealFromPlayerok(): Promise<{ deal: DealNode | null; error: string | null }> {
+      if (cachedDealResolution) return cachedDealResolution
+      cachedDealResolution = (async () => {
+        if (!dealId || !cookieString) return { deal: null, error: null }
+        const ctx: DealFetchContext = {
+          preferredVariantIndex: null,
+          authFailedError: null,
+        }
+        const direct = await fetchPlayerokDealDetails(dealId, cookieString, ctx)
+        let deal = direct.deal
+        let firstError = direct.authError || direct.errors[0] || null
+
+        const resolvedChatFromDirect = sanitizeUuid(
+          deal?.chat?.id ? String(deal.chat.id) : deal?.chatId ? String(deal.chatId) : null,
+        )
+        const needsHistoryScan =
+          !deal || !resolvedChatFromDirect || !deal.status
+
+        const ordersQuery = sessionRows[0]?.ordersQuery
+        if (
+          needsHistoryScan &&
+          !ctx.authFailedError &&
+          ordersQuery &&
+          !isInvalidOrdersQuery(ordersQuery)
+        ) {
+          let parsedVars: Record<string, unknown> = {}
+          if (sessionRows[0]?.ordersVariables) {
+            try {
+              parsedVars = JSON.parse(sessionRows[0].ordersVariables) as Record<string, unknown>
+            } catch {
+              // Ignore malformed cached variables JSON.
+            }
+          }
+          const scanResult = await scanOrdersQueryForDeals({
+            cookieString,
+            ordersQuery,
+            ordersVariables: parsedVars,
+            neededIds: new Set([dealId.toLowerCase()]),
+            includeDefaultVariables: true,
+            includeRefunded: true,
+            maxPagesPerVariant: 5,
+          })
+          const matched = scanResult.dealsById.get(dealId.toLowerCase())
+          if (matched?.id) {
+            deal = deal ? mergeDealNodes(deal, matched) : mergeDealNodes(undefined, matched)
+          }
+          if (!firstError) {
+            firstError = scanResult.authError || scanResult.errors[0] || null
+          }
+        }
+
+        return { deal, error: firstError }
+      })()
+      return cachedDealResolution
+    }
+
     const errors: string[] = []
 
     if (!messageSent) {
       let resolvedChatId = chatId
+      let dealFetchErr: string | null = null
 
       if (!resolvedChatId && order.buyerUsername?.trim()) {
         const userRows = await db
@@ -264,26 +315,25 @@ export async function fulfillOrderOnPlayerok(input: {
 
       if (!resolvedChatId) {
         try {
-          const dealChatResp = await fetch("https://playerok.com/graphql", {
-            method: "POST",
-            headers: buildPlayerokHeaders(
-              cookieString,
-              "getDealChat",
-              "/deal/[id]",
-              `https://playerok.com/deal/${encodeURIComponent(dealId)}`,
-              true,
-            ),
-            body: JSON.stringify({
-              operationName: "getDealChat",
-              variables: { id: dealId },
-              query: GET_DEAL_CHAT_QUERY,
-            }),
-          })
-          const dealChatParsed = await parsePlayerokGraphqlResponse<{
-            deal?: { id?: string; chat?: { id?: string } | null } | null
-          }>(dealChatResp)
-          if (dealChatParsed.ok) {
-            resolvedChatId = sanitizeUuid(dealChatParsed.data.deal?.chat?.id)
+          const dealResult = await resolveDealFromPlayerok()
+          dealFetchErr = dealResult.error
+          resolvedChatId = sanitizeUuid(
+            dealResult.deal?.chat?.id
+              ? String(dealResult.deal.chat.id)
+              : dealResult.deal?.chatId
+                ? String(dealResult.deal.chatId)
+                : null,
+          )
+          if (!resolvedChatId && dealResult.deal?.user?.username?.trim()) {
+            const dealBuyer = dealResult.deal.user.username.trim()
+            const userRows = await db
+              .select({ chatId: entries.chatId })
+              .from(entries)
+              .where(
+                sql`LOWER(${entries.buyerUsername}) = LOWER(${dealBuyer}) AND ${entries.chatId} IS NOT NULL AND ${entries.chatId} ~* ${UUID_SQL_REGEX}`,
+              )
+              .limit(1)
+            resolvedChatId = sanitizeUuid(userRows[0]?.chatId)
           }
         } catch {
           // Fall through to missing chatId handling.
@@ -295,12 +345,20 @@ export async function fulfillOrderOnPlayerok(input: {
           .update(entries)
           .set({ chatId: resolvedChatId })
           .where(eq(entries.id, input.orderId))
+      } else if (!resolvedChatId && order.chatId) {
+        // Clear corrupted non-UUID chat IDs so stale broken values (e.g. truncated hex prefixes) are purged.
+        await db
+          .update(entries)
+          .set({ chatId: null })
+          .where(eq(entries.id, input.orderId))
       }
       chatId = resolvedChatId
 
       if (!chatId) {
         errors.push(
-          "No Playerok chat ID found for this order. Sync orders/chats via the extension first.",
+          dealFetchErr
+            ? `No Playerok chat ID found for this order (${dealFetchErr}). Click [Sync Cookies] in the extension or open the deal on Playerok and retry.`
+            : "No Playerok chat ID found for this order. Sync orders/chats via the extension first.",
         )
       } else {
         let imgBuffer = input.imageBuffer
@@ -449,28 +507,11 @@ export async function fulfillOrderOnPlayerok(input: {
           // Verify whether the deal was already marked SENT/CONFIRMED manually on Playerok.
           let verifiedAlreadyDone = false
           try {
-            const statusResp = await fetch("https://playerok.com/graphql", {
-              method: "POST",
-              headers: buildPlayerokHeaders(
-                cookieString,
-                "getDealStatus",
-                "/deal/[id]",
-                `https://playerok.com/deal/${encodeURIComponent(dealId)}`,
-                true,
-              ),
-              body: JSON.stringify({
-                operationName: "getDealStatus",
-                variables: { id: dealId },
-                query: GET_DEAL_STATUS_QUERY,
-              }),
-            })
-            const statusParsed = await parsePlayerokGraphqlResponse<{
-              deal?: { id?: string; status?: string } | null
-            }>(statusResp)
-            const remoteStatus = String(statusParsed.ok ? statusParsed.data.deal?.status ?? "" : "")
+            const dealResult = await resolveDealFromPlayerok()
+            const remoteStatus = String(dealResult.deal?.status ?? "")
               .trim()
               .toUpperCase()
-            if (remoteStatus === "SENT" || remoteStatus === "CONFIRMED") {
+            if (remoteStatus === "SENT" || remoteStatus === "CONFIRMED" || remoteStatus === "COMPLETED") {
               verifiedAlreadyDone = true
             }
           } catch {

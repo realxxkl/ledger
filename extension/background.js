@@ -76,7 +76,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     .then(sendResponse)
     .catch((error) => {
       console.error('[Playerok Bridge] Could not process order batch:', error);
-      sendResponse({ accepted: 0, alreadyLogged: 0, missingCostPreset: 0, skipped: 0, failed: 0, error: 'Order batch processing failed' });
+      sendResponse({ accepted: 0, repaired: 0, alreadyLogged: 0, missingCostPreset: 0, skipped: 0, failed: 0, error: 'Order batch processing failed' });
     });
   return true;
 });
@@ -215,7 +215,7 @@ async function processDealsPayload(deals, tabId, forceSync) {
   }
 
   const { loggedDeals = {} } = await chrome.storage.local.get('loggedDeals');
-  const result = { accepted: 0, alreadyLogged: 0, missingCostPreset: 0, skipped: 0, failed: 0 };
+  const result = { accepted: 0, repaired: 0, alreadyLogged: 0, missingCostPreset: 0, skipped: 0, failed: 0 };
   const batchIds = new Set();
   const pendingDeals = [];
 
@@ -228,10 +228,15 @@ async function processDealsPayload(deals, tabId, forceSync) {
     const isCompleteDeal =
       deal.status === 'REFUNDED' ||
       Boolean(deal.itemTitle && deal.itemTitle !== 'Playerok Order' && Number(deal.price) > 0);
-    const cacheState = `${deal.status}:${isCompleteDeal ? 'complete' : 'partial'}`;
+    const hasValidChat =
+      typeof deal.chatId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(deal.chatId.trim());
+    const cacheState = `${deal.status}:${isCompleteDeal ? 'complete' : 'partial'}:${hasValidChat ? 'chat' : 'nochat'}`;
     const lastLoggedState = loggedDeals[deal.id];
-    const alreadyComplete = lastLoggedState === `${deal.status}:complete`;
-    const samePartial = !isCompleteDeal && (lastLoggedState === `${deal.status}:partial` || lastLoggedState === deal.status);
+    const alreadyComplete = lastLoggedState === `${deal.status}:complete:chat`;
+    const samePartial =
+      lastLoggedState === cacheState ||
+      (!isCompleteDeal && !hasValidChat && (lastLoggedState === `${deal.status}:partial` || lastLoggedState === deal.status));
 
     if ((!forceSync && (alreadyComplete || samePartial)) || batchIds.has(deal.id) || inFlightDealIds.has(deal.id)) {
       result.skipped += 1;
@@ -277,7 +282,12 @@ async function processDealsPayload(deals, tabId, forceSync) {
         const webhookResult = await res.json();
         loggedDeals[deal.id] = cacheState;
         await persistLoggedDeals(loggedDeals);
-        result.accepted += 1;
+        if (webhookResult.skipped) {
+          result.skipped += 1;
+        } else {
+          result.accepted += 1;
+          if (webhookResult.repaired) result.repaired += 1;
+        }
 
         if (webhookResult.alreadyLogged) result.alreadyLogged += 1;
         if (webhookResult.costPresetMatched === false) result.missingCostPreset += 1;

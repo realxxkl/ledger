@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { eq, sql } from "drizzle-orm"
+import { desc, eq, sql } from "drizzle-orm"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { entries, presets } from "@/lib/db/schema"
@@ -30,6 +30,7 @@ function jsonResponse(body: unknown, status = 200) {
 
 const EXISTING_ENTRY_SELECTION = {
   id: entries.id,
+  externalOrderId: entries.externalOrderId,
   service: entries.service,
   orderStatus: entries.orderStatus,
   orderAmount: entries.orderAmount,
@@ -115,6 +116,8 @@ export async function POST(request: NextRequest) {
       return jsonResponse({ success: true, orderId, alreadyLogged: true, statusUpdated: true })
     }
 
+    const isConfirmed = status === "CONFIRMED" || status === "COMPLETED"
+
     if (
       !orderId ||
       !itemTitle ||
@@ -123,6 +126,8 @@ export async function POST(request: NextRequest) {
         "IN_PROGRESS",
         "PENDING",
         "SENT",
+        "CONFIRMED",
+        "COMPLETED",
         "REFUNDED",
         "REFUND",
         "ROLLED_BACK",
@@ -155,11 +160,24 @@ export async function POST(request: NextRequest) {
     const existing = await db
       .select(EXISTING_ENTRY_SELECTION)
       .from(entries)
-      .where(sql`LOWER(${entries.externalOrderId}) = LOWER(${orderId})`)
+      .where(
+        sql`LOWER(${entries.externalOrderId}) = LOWER(${orderId}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${orderId})`,
+      )
+      .orderBy(desc(sql`CASE WHEN LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${orderId}) THEN 1 ELSE 0 END`))
       .limit(1)
 
-    let existingRow: (ExistingPlayerokEntry & { id: number }) | undefined = existing[0]
+    let existingRow: (ExistingPlayerokEntry & { id: number; externalOrderId: string | null }) | undefined = existing[0]
     let alreadyLogged = Boolean(existingRow?.id)
+
+    if (!existingRow && isConfirmed) {
+      return jsonResponse({
+        success: true,
+        orderId,
+        alreadyLogged: false,
+        skipped: true,
+        reason: "Confirmed deal not in ledger",
+      })
+    }
 
     if (!existingRow) {
       const inserted = await db
@@ -216,7 +234,11 @@ export async function POST(request: NextRequest) {
         isRefunded,
       })
 
-      await db.update(entries).set(merged.updates).where(eq(entries.id, existingRow.id))
+      const updatePayload = !existingRow.externalOrderId?.trim()
+        ? { ...merged.updates, externalOrderId: orderId }
+        : merged.updates
+
+      await db.update(entries).set(updatePayload).where(eq(entries.id, existingRow.id))
       return jsonResponse({
         success: true,
         orderId,

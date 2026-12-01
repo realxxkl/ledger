@@ -4,6 +4,8 @@
     'IN_PROGRESS',
     'PENDING',
     'SENT',
+    'CONFIRMED',
+    'COMPLETED',
     'REFUNDED',
     'REFUND',
     'ROLLED_BACK',
@@ -181,7 +183,7 @@
 
     return {
       id: String(deal.id),
-      status: isRefunded ? 'REFUNDED' : (status === 'SENT' ? 'IN_PROGRESS' : status),
+      status: isRefunded ? 'REFUNDED' : (status === 'COMPLETED' ? 'CONFIRMED' : status),
       itemTitle: rawTitle || 'Playerok Order',
       price: isRefunded ? 0 : netAmountRub,
       currency: 'RUB',
@@ -272,6 +274,42 @@
     if (!cache) return 0;
 
     const deals = extractDealsAndChats(cache, cache);
+    emitDeals(deals, forceEmit);
+    return deals.length;
+  }
+
+  function extractDealsFromNextData(forceEmit = false) {
+    let nextData = window.__NEXT_DATA__;
+    if (!nextData) {
+      try {
+        const scriptEl = document.getElementById('__NEXT_DATA__');
+        if (scriptEl?.textContent) nextData = JSON.parse(scriptEl.textContent);
+      } catch {
+        // Ignore malformed __NEXT_DATA__ script.
+      }
+    }
+
+    const nextApolloState =
+      nextData?.props?.pageProps?.initialApolloState ||
+      nextData?.props?.pageProps?.apolloState ||
+      window.__APOLLO_STATE__ ||
+      null;
+
+    const mergedById = new Map();
+    if (nextApolloState && typeof nextApolloState === 'object') {
+      for (const deal of extractDealsAndChats(nextApolloState, nextApolloState)) {
+        const key = String(deal.id).trim().toLowerCase();
+        mergedById.set(key, mergeDealEntry(mergedById.get(key), deal));
+      }
+    }
+    if (nextData?.props?.pageProps) {
+      for (const deal of extractDealsAndChats(nextData.props.pageProps, nextApolloState || {})) {
+        const key = String(deal.id).trim().toLowerCase();
+        mergedById.set(key, mergeDealEntry(mergedById.get(key), deal));
+      }
+    }
+
+    const deals = Array.from(mergedById.values());
     emitDeals(deals, forceEmit);
     return deals.length;
   }
@@ -492,6 +530,12 @@
     }
 
     return finalBlocks.join('\n\n');
+  }
+
+  function extractOperationName(queryStr) {
+    if (typeof queryStr !== 'string') return null;
+    const match = queryStr.match(/\b(?:query|mutation)\s+([A-Za-z0-9_]+)/i);
+    return match ? match[1] : null;
   }
 
   function isGenuineDealsQuery(queryStr, operationName) {
@@ -1666,10 +1710,474 @@
     } finally {
       syncing = false;
       emitDeals(fetchedDeals, true);
+      if (!firstOrdersQuery && initialOrderCount > 0 && !complete) {
+        complete = true;
+        reason = `Synced ${initialOrderCount} order(s) from page data.`;
+      }
       window.postMessage({
         source: 'PLAYEROK_SYNC_COMPLETE',
         payload: { pagesFetched, ordersFound, complete, reason }
       }, '*');
+    }
+  }
+
+  function getCurrentDealIdFromUrl() {
+    try {
+      const match = window.location.pathname.match(/^\/deal\/([0-9a-f-]{8,64})\/?$/i);
+      return match ? match[1] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function extractBalancedJsonAt(text, startIdx) {
+    if (!text || text[startIdx] !== '{') return null;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    const limit = Math.min(text.length, startIdx + 250000);
+    for (let i = startIdx; i < limit; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          return text.slice(startIdx, i + 1);
+        }
+      }
+    }
+    return null;
+  }
+
+  function extractDealsFromNextF(targetDealId = null) {
+    const mergedById = new Map();
+    const stringsToScan = [];
+    const targetLower = targetDealId ? String(targetDealId).trim().toLowerCase() : null;
+
+    try {
+      const nextF = window.self?.__next_f || window.__next_f;
+      if (Array.isArray(nextF)) {
+        for (const entry of nextF) {
+          if (Array.isArray(entry) && typeof entry[1] === 'string') {
+            stringsToScan.push(entry[1]);
+          }
+        }
+      }
+    } catch {
+      // Ignore inaccessible __next_f array.
+    }
+
+    try {
+      for (const script of document.querySelectorAll('script')) {
+        const txt = script.textContent;
+        if (!txt || !txt.includes('__next_f.push')) continue;
+        for (const m of txt.matchAll(/__next_f\.push\(\s*\[\s*\d+\s*,\s*("(?:\\.|[^"\\])*")\s*\]\s*\)/g)) {
+          try {
+            const decoded = JSON.parse(m[1]);
+            if (typeof decoded === 'string') stringsToScan.push(decoded);
+          } catch {
+            // Skip malformed RSC literal.
+          }
+        }
+      }
+    } catch {
+      // Ignore script tag scan failure.
+    }
+
+    const needle = targetLower || '"itemdeal"';
+    for (const chunk of stringsToScan) {
+      const lower = chunk.toLowerCase();
+      let searchFrom = 0;
+      while (searchFrom < lower.length) {
+        const idx = lower.indexOf(needle, searchFrom);
+        if (idx === -1) break;
+        searchFrom = idx + needle.length;
+
+        const candidateStarts = [];
+        let balance = 0;
+        const minPos = Math.max(0, idx - 60000);
+        for (let pos = idx; pos >= minPos && candidateStarts.length < 3; pos--) {
+          const ch = chunk[pos];
+          if (ch === '}') {
+            balance += 1;
+          } else if (ch === '{') {
+            if (balance === 0) {
+              candidateStarts.push(pos);
+            } else {
+              balance -= 1;
+            }
+          }
+        }
+
+        for (const startPos of candidateStarts) {
+          const jsonSlice = extractBalancedJsonAt(chunk, startPos);
+          if (!jsonSlice) continue;
+          try {
+            const parsed = JSON.parse(jsonSlice);
+            for (const deal of extractDealsAndChats(parsed)) {
+              if (targetLower && String(deal.id).trim().toLowerCase() !== targetLower) continue;
+              const key = String(deal.id).trim().toLowerCase();
+              mergedById.set(key, mergeDealEntry(mergedById.get(key), deal));
+            }
+          } catch {
+            // Slice may contain RSC tokens; try outer brace candidate.
+          }
+        }
+      }
+    }
+
+    return Array.from(mergedById.values());
+  }
+
+  function hasCompleteDealDetails(deal) {
+    if (!deal) return false;
+    if (deal.status === 'REFUNDED') return true;
+    const hasTitle = Boolean(deal.itemTitle && deal.itemTitle.toLowerCase() !== 'playerok order');
+    const hasPrice = Number(deal.price) > 0;
+    const hasChat = Boolean(deal.chatId && isValidUuid(deal.chatId));
+    return hasTitle && hasPrice && hasChat;
+  }
+
+  async function fetchCurrentDealViaGql(dealId) {
+    const graphqlUrl = window.location.origin + '/graphql';
+    const queries = [
+      `query deal($id: UUID!) {
+        deal(id: $id) {
+          id
+          direction
+          status
+          createdAt
+          item {
+            __typename
+            ... on MyItem { id name price rawPrice }
+            ... on ForeignItem { id name price rawPrice }
+          }
+          user { id username }
+          chat { id }
+          transaction { id value createdAt }
+        }
+      }`,
+      `query deal($id: UUID!) {
+        deal(id: $id) {
+          id
+          direction
+          status
+          createdAt
+          item { id name price rawPrice }
+          user { id username }
+          chat { id }
+          transaction { id value createdAt }
+        }
+      }`,
+      `query deal($id: ID!) {
+        deal(id: $id) {
+          id
+          direction
+          status
+          createdAt
+          item {
+            __typename
+            ... on MyItem { id name price rawPrice }
+            ... on ForeignItem { id name price rawPrice }
+          }
+          user { id username }
+          chat { id }
+          transaction { id value createdAt }
+        }
+      }`,
+      `query deal($id: ID!) {
+        deal(id: $id) {
+          id
+          direction
+          status
+          createdAt
+          item { id name price rawPrice }
+          user { id username }
+          chat { id }
+          transaction { id value createdAt }
+        }
+      }`
+    ];
+
+    let bestDeal = null;
+    const headers = {
+      accept: '*/*',
+      'content-type': 'application/json',
+      'apollo-require-preflight': 'true',
+      'apollographql-client-name': 'web',
+      'x-gql-op': 'deal',
+      'x-gql-path': '/deal/[id]',
+      'x-timezone-offset': String(new Date().getTimezoneOffset())
+    };
+
+    for (const query of queries) {
+      try {
+        const resp = await originalFetch.call(window, graphqlUrl, {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+          body: JSON.stringify({
+            operationName: 'deal',
+            variables: { id: dealId },
+            query
+          })
+        });
+        const payload = await resp.json().catch(() => null);
+        const rawDeal = payload?.data?.deal;
+        if (rawDeal && rawDeal.id) {
+          const converted = toLedgerDeal(rawDeal, {});
+          if (converted) {
+            bestDeal = mergeDealEntry(bestDeal, converted);
+            if (hasCompleteDealDetails(bestDeal)) return bestDeal;
+          }
+        }
+      } catch {
+        // Try next query variant.
+      }
+    }
+
+    return bestDeal;
+  }
+
+  function parseRussianRubAmount(rawText) {
+    if (typeof rawText !== 'string') return NaN;
+    const compact = rawText.replace(/[\s\u00a0\u202f]+/g, '').replace(/[^\d,.-]/g, '');
+    if (!compact || !/\d/.test(compact)) return NaN;
+    const normalized =
+      compact.includes(',') && (!compact.includes('.') || compact.lastIndexOf(',') > compact.lastIndexOf('.'))
+        ? compact.replace(/\./g, '').replace(',', '.')
+        : compact.replace(/,/g, '');
+    const parsed = Number(normalized);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : NaN;
+  }
+
+  function scrapeCurrentDealFromDom(dealId) {
+    try {
+      const cleanDealKey = String(dealId).trim().toLowerCase();
+      let chatId = dealChatMap.get(cleanDealKey)?.chatId || null;
+
+      if (!chatId) {
+        for (const link of document.querySelectorAll('a[href*="/chats/"], a[href*="/chat/"]')) {
+          if (link.closest('header, nav, footer')) continue;
+          const href = link.getAttribute('href') || link.href || '';
+          const m = href.match(/\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+          if (m && isValidUuid(m[1])) {
+            chatId = m[1];
+            break;
+          }
+        }
+      }
+
+      if (!chatId) {
+        const htmlText = document.documentElement?.innerHTML || '';
+        const chatJsonMatch =
+          htmlText.match(/"chat"\s*:\s*\{\s*"id"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i) ||
+          htmlText.match(/\\"chat\\"\s*:\s*\{\s*\\"id\\"\s*:\s*\\"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\"/i);
+        if (chatJsonMatch && isValidUuid(chatJsonMatch[1])) {
+          chatId = chatJsonMatch[1];
+        }
+      }
+
+      let buyerUsername = dealChatMap.get(cleanDealKey)?.buyerUsername || null;
+      if (!buyerUsername) {
+        const ignoredNames = new Set(['профиль', 'чаты', 'продажи', 'покупки', 'отзывы', 'чат']);
+        for (const link of document.querySelectorAll('a[href*="/profile/"], a[href*="/user/"]')) {
+          if (link.closest('header, nav, footer')) continue;
+          const href = link.getAttribute('href') || link.href || '';
+          const m = href.match(/\/(?:user|profile)\/([^/?#]+)/i);
+          const slugCandidate = m?.[1] && !/^[0-9a-f-]{8,}$/i.test(m[1]) ? decodeURIComponent(m[1]).trim() : '';
+          const textCandidate = (link.textContent || '').trim();
+          const chosen =
+            (textCandidate && !ignoredNames.has(textCandidate.toLowerCase()) ? textCandidate : '') ||
+            (slugCandidate && !ignoredNames.has(slugCandidate.toLowerCase()) ? slugCandidate : '');
+          if (chosen) {
+            buyerUsername = chosen;
+            break;
+          }
+        }
+      }
+
+      if (chatId) {
+        recordChatMapping(buyerUsername, chatId, dealId);
+      }
+
+      const bodyText = document.body?.innerText || '';
+      let netAmountRub = 0;
+      const saleMatch = bodyText.match(/Продажа\s*([\d\s\u00a0\u202f.,]+)\s*₽/i);
+      if (saleMatch) {
+        const parsed = parseRussianRubAmount(saleMatch[1]);
+        if (Number.isFinite(parsed)) netAmountRub = parsed;
+      }
+      if (netAmountRub <= 0) {
+        for (const el of document.querySelectorAll('*')) {
+          if (el.children.length > 0 || el.closest('header, nav, footer, #pk-sync-bar')) continue;
+          const txt = el.textContent || '';
+          if (!txt.includes('₽')) continue;
+          const parsed = parseRussianRubAmount(txt);
+          if (Number.isFinite(parsed)) {
+            netAmountRub = Number((parsed * 0.9).toFixed(2));
+            break;
+          }
+        }
+      }
+
+      let itemTitle = '';
+      for (const link of document.querySelectorAll('a[href*="/products/"], a[href*="/item/"]')) {
+        if (link.closest('header, nav, footer')) continue;
+        const fiberItem = extractItemFromFiber(link);
+        if (fiberItem?.name || fiberItem?.title) {
+          itemTitle = String(fiberItem.name || fiberItem.title).trim();
+          break;
+        }
+        const imgAlt = link.querySelector('img')?.getAttribute('alt')?.trim();
+        const textNodes = [];
+        const walker = document.createTreeWalker(link, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          const t = walker.currentNode.textContent.trim();
+          if (t && t.length >= 3 && !t.includes('₽') && isNaN(Number(t))) {
+            textNodes.push(t);
+          }
+        }
+        itemTitle = textNodes.find((t) => t.length >= 5) || textNodes[0] || imgAlt || '';
+        if (!itemTitle) {
+          const href = link.getAttribute('href') || '';
+          const slugMatch = href.match(/\/products\/[0-9a-f-]+-([^/?#]+)/i);
+          if (slugMatch?.[1]) {
+            itemTitle = decodeURIComponent(slugMatch[1]).replace(/-/g, ' ').trim();
+          }
+        }
+        if (itemTitle) break;
+      }
+
+      const lowerBody = bodyText.toLowerCase();
+      let status = 'IN_PROGRESS';
+      if (lowerBody.includes('возврат') || lowerBody.includes('отменен')) {
+        status = 'REFUNDED';
+      } else if (lowerBody.includes('завершено') || lowerBody.includes('завершенная продажа') || lowerBody.includes('подтвердил получение')) {
+        status = 'CONFIRMED';
+      } else if (lowerBody.includes('выполнен') || lowerBody.includes('отправлен')) {
+        status = 'SENT';
+      }
+
+      const hasRealTitle = Boolean(itemTitle && itemTitle.toLowerCase() !== 'playerok order');
+      const isRefunded = status === 'REFUNDED';
+      if (!isRefunded && !hasRealTitle && netAmountRub <= 0) {
+        return null;
+      }
+
+      return {
+        id: String(dealId),
+        status,
+        itemTitle: itemTitle || 'Playerok Order',
+        price: isRefunded ? 0 : netAmountRub,
+        currency: 'RUB',
+        rawPrice: 0,
+        buyerUsername: buyerUsername || null,
+        chatId: chatId || null,
+        credentials: null,
+        timestamp: new Date().toISOString()
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function syncCurrentDealPage(dealId, forceEmit = true) {
+    if (syncing || !dealId) return;
+    syncing = true;
+    const cleanTarget = String(dealId).trim().toLowerCase();
+    let mergedDeal = null;
+
+    try {
+      const mergeMatches = (list) => {
+        for (const d of list || []) {
+          if (String(d.id || '').trim().toLowerCase() === cleanTarget) {
+            mergedDeal = mergeDealEntry(mergedDeal, d);
+          }
+        }
+      };
+
+      const apolloCache = window.__APOLLO_CLIENT__?.cache?.extract?.();
+      if (apolloCache) {
+        mergeMatches(extractDealsAndChats(apolloCache, apolloCache));
+      }
+
+      let nextData = window.__NEXT_DATA__;
+      if (!nextData) {
+        try {
+          const scriptEl = document.getElementById('__NEXT_DATA__');
+          if (scriptEl?.textContent) nextData = JSON.parse(scriptEl.textContent);
+        } catch {
+          // Ignore malformed __NEXT_DATA__ script.
+        }
+      }
+      const nextApolloState =
+        nextData?.props?.pageProps?.initialApolloState ||
+        nextData?.props?.pageProps?.apolloState ||
+        window.__APOLLO_STATE__ ||
+        null;
+      if (nextApolloState && typeof nextApolloState === 'object') {
+        mergeMatches(extractDealsAndChats(nextApolloState, nextApolloState));
+      }
+      if (nextData?.props?.pageProps) {
+        mergeMatches(extractDealsAndChats(nextData.props.pageProps, nextApolloState || {}));
+      }
+
+      mergeMatches(extractDealsFromNextF(dealId));
+
+      if (!hasCompleteDealDetails(mergedDeal)) {
+        const gqlDeal = await fetchCurrentDealViaGql(dealId);
+        if (gqlDeal) {
+          mergedDeal = mergeDealEntry(mergedDeal, gqlDeal);
+        }
+      }
+
+      if (!hasCompleteDealDetails(mergedDeal)) {
+        const domDeal = scrapeCurrentDealFromDom(dealId);
+        if (domDeal) {
+          mergedDeal = mergeDealEntry(mergedDeal, domDeal);
+        }
+      }
+
+      if (mergedDeal) {
+        emitDeals([mergedDeal], forceEmit);
+      }
+
+      if (forceEmit) {
+        window.postMessage({
+          source: 'PLAYEROK_SYNC_COMPLETE',
+          payload: mergedDeal
+            ? {
+                pagesFetched: 1,
+                ordersFound: 1,
+                complete: true,
+                reason: 'Synced deal from current page.'
+              }
+            : {
+                pagesFetched: 0,
+                ordersFound: 0,
+                complete: false,
+                reason: 'Could not read deal details from this page.'
+              }
+        }, '*');
+      }
+    } finally {
+      syncing = false;
     }
   }
 
@@ -2063,31 +2571,39 @@
 
     // Also scrape deal page if currently viewing an active or completed sale/deal
     try {
-      const dealMatch = window.location.pathname.match(/\/deal\/([a-zA-Z0-9-]+)/i);
-      if (dealMatch) {
-        const currentDealId = dealMatch[1].toLowerCase();
+      const currentDealId = getCurrentDealIdFromUrl();
+      if (currentDealId) {
+        const cleanCurrentDealId = currentDealId.toLowerCase();
         let dealChatId = null;
         let buyerUsername = null;
 
-        const chatLink = document.querySelector('a[href*="/chats/"], a[href*="/chat/"]');
-        if (chatLink) {
-          const href = chatLink.getAttribute('href') || chatLink.href || '';
+        for (const link of document.querySelectorAll('a[href*="/chats/"], a[href*="/chat/"]')) {
+          if (link.closest('header, nav, footer')) continue;
+          const href = link.getAttribute('href') || link.href || '';
           const m = href.match(/\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-          if (m && isValidUuid(m[1])) dealChatId = m[1];
+          if (m && isValidUuid(m[1])) {
+            dealChatId = m[1];
+            break;
+          }
         }
 
-        const userLink = document.querySelector('a[href*="/user/"], a[href*="/profile/"]');
-        if (userLink) {
-          const href = userLink.getAttribute('href') || userLink.href || '';
-          const m = href.match(/\/(?:user|profile)\/([0-9a-zA-Z_.-]+)/);
-          if (m) buyerUsername = m[1];
+        for (const link of document.querySelectorAll('a[href*="/user/"], a[href*="/profile/"]')) {
+          if (link.closest('header, nav, footer')) continue;
+          const href = link.getAttribute('href') || link.href || '';
+          const m = href.match(/\/(?:user|profile)\/([^/?#]+)/i);
+          const textCandidate = (link.textContent || '').trim();
+          const slugCandidate = m?.[1] && !/^[0-9a-f-]{8,}$/i.test(m[1]) ? decodeURIComponent(m[1]).trim() : '';
+          buyerUsername = textCandidate || slugCandidate || null;
+          if (buyerUsername) break;
         }
 
         if (dealChatId) {
-          recordChatMapping(buyerUsername, dealChatId, currentDealId);
+          recordChatMapping(buyerUsername, dealChatId, cleanCurrentDealId);
         }
       }
-    } catch (_) {}
+    } catch {
+      // Ignore deal DOM chat scrape error.
+    }
   }
 
   function getExportableChatMappings() {
@@ -2117,9 +2633,14 @@
   window.addEventListener('load', () => {
     setTimeout(() => {
       extractFromApolloCache(false);
+      extractDealsFromNextData(false);
       extractRefundedDealsFromPage(false);
       observeRefundedOrdersPage();
       emitChatMappings();
+      const currentDealId = getCurrentDealIdFromUrl();
+      if (currentDealId) {
+        void syncCurrentDealPage(currentDealId, false);
+      }
     }, 800);
   }, { once: true });
 
@@ -2148,8 +2669,15 @@
 
     if (event.data?.source === 'PLAYEROK_FORCE_SYNC') {
       emitChatMappings();
+      const currentDealId = getCurrentDealIdFromUrl();
+      if (currentDealId) {
+        void syncCurrentDealPage(currentDealId, true);
+        return;
+      }
       scanRefundedDealsInBackground();
-      const orderCount = extractFromApolloCache(true);
+      const apolloCount = extractFromApolloCache(true);
+      const nextCount = extractDealsFromNextData(true);
+      const orderCount = Math.max(apolloCount, nextCount);
       const refundedOrderCount = extractRefundedDealsFromPage(true);
       if (isRefundedOrdersPage()) {
         window.postMessage({

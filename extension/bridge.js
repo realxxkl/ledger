@@ -34,7 +34,9 @@
       }
 
       statusEl.innerText =
-        `Ledger: ${result.accepted || 0} accepted; ${result.alreadyLogged || 0} already logged; ` +
+        `Ledger: ${result.accepted || 0} accepted` +
+        `${result.repaired ? ` (${result.repaired} repaired)` : ''}; ` +
+        `${result.alreadyLogged || 0} already logged; ` +
         `${result.missingCostPreset || 0} missing cost preset; ` +
         `${result.skipped || 0} duplicate/in-flight; ${result.failed || 0} failed`;
     });
@@ -56,9 +58,11 @@
     if (!statusEl || !button) return;
 
     button.disabled = false;
-    statusEl.innerText = result.pagesFetched
-      ? `Scanned ${result.pagesFetched} page(s); ${result.ordersFound || 0} order(s) found`
-      : (result.reason || 'No order pages scanned');
+    statusEl.innerText = result.reason && result.complete && result.ordersFound === 1 && result.pagesFetched === 1
+      ? result.reason
+      : result.pagesFetched
+        ? `Scanned ${result.pagesFetched} page(s); ${result.ordersFound || 0} order(s) found`
+        : (result.reason || 'No order pages scanned');
   });
 
   // 2. Listen for background requests

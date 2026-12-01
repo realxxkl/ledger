@@ -1,7 +1,7 @@
 "use client"
 
 import Link from "next/link"
-import { Check, LoaderCircle } from "lucide-react"
+import { Check, LoaderCircle, RefreshCw } from "lucide-react"
 import { useState } from "react"
 import { useLedger } from "@/lib/use-ledger"
 import { currency, formatWaitingSince } from "@/lib/types"
@@ -10,10 +10,15 @@ import { LoadingScreen } from "@/components/loading-screen"
 import { BotQueueBanner } from "@/components/bot-queue-banner"
 import { isBotOrderStatus } from "@/lib/bot-status"
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 export function OrderDetail({ orderId }: { orderId: string }) {
   const { data, isLoading, mutate } = useLedger()
   const [savingDate, setSavingDate] = useState(false)
   const [dateError, setDateError] = useState("")
+  const [syncingOrder, setSyncingOrder] = useState(false)
+  const [syncNotice, setSyncNotice] = useState("")
+  const [syncError, setSyncError] = useState("")
   const order = data?.entries.find((entry) => entry.id === orderId && (entry.u7buyOrderId || isBotOrderStatus(entry.orderStatus)))
   const sessionExists = data?.epicSessions?.some(
     (session) =>
@@ -45,6 +50,28 @@ export function OrderDetail({ orderId }: { orderId: string }) {
     }
   }
 
+  async function handleSyncFromPlayerok() {
+    if (!order || syncingOrder) return
+    setSyncingOrder(true)
+    setSyncNotice("")
+    setSyncError("")
+    try {
+      const response = await fetch(`/api/orders/${order.id}/playerok-sync`, {
+        method: "POST",
+      })
+      const payload = await response.json().catch(() => ({}))
+      if (!response.ok || !payload?.ok) {
+        throw new Error(payload?.error || `Sync failed (HTTP ${response.status})`)
+      }
+      setSyncNotice(payload.message || "Order details synced from PlayerOK.")
+      await mutate()
+    } catch (error) {
+      setSyncError(error instanceof Error ? error.message : "Could not sync order from PlayerOK")
+    } finally {
+      setSyncingOrder(false)
+    }
+  }
+
   if (isLoading || !data) return <LoadingScreen message="Loading order details" />
   if (!order) return (
     <section className="border-2 border-border bg-card p-6">
@@ -57,6 +84,14 @@ export function OrderDetail({ orderId }: { orderId: string }) {
     order.u7buyOrderId && (order.source === "playerok" || order.platform === "PO")
       ? `https://playerok.com/deal/${encodeURIComponent(order.u7buyOrderId)}`
       : null
+  const isPlayerokCorrupted = Boolean(
+    playerokDealUrl &&
+      (!order.service?.trim() ||
+        order.service.trim().toLowerCase() === "playerok order" ||
+        (orderStatusGroup !== "Refunded" && (order.orderAmount ?? 0) <= 0) ||
+        !order.chatId ||
+        !UUID_REGEX.test(order.chatId.trim())),
+  )
 
   return (
     <div className="flex flex-col gap-6">
@@ -92,16 +127,49 @@ export function OrderDetail({ orderId }: { orderId: string }) {
             {order.vbucksAmount !== undefined ? ` · ${order.vbucksAmount} V-Bucks` : ""}
           </p>
         </div>
-        <span className="inline-flex items-center gap-2 border-2 border-primary px-3 py-2 text-xs font-bold uppercase tracking-wider text-primary">
-          {sessionExists && <Check className="size-3.5" aria-hidden="true" />}
-          {getOrderStatusLabel(order.orderStatus, Boolean(sessionExists))}
-        </span>
-        {completed && order.vbucksAfter !== undefined && (
-          <span className="inline-flex items-center border-2 border-positive/50 bg-positive/10 px-3 py-2 text-xs font-bold uppercase tracking-wider text-positive">
-            Final balance: {order.vbucksAfter} VBucks
+        <div className="flex flex-wrap items-center gap-2">
+          {playerokDealUrl && (
+            <button
+              type="button"
+              disabled={syncingOrder}
+              onClick={handleSyncFromPlayerok}
+              className={`inline-flex items-center gap-2 border-2 px-3 py-2 text-xs font-bold uppercase tracking-wider transition-colors disabled:cursor-wait disabled:opacity-60 ${
+                isPlayerokCorrupted
+                  ? "border-primary bg-primary text-primary-foreground hover:opacity-90"
+                  : "border-border bg-background text-foreground hover:border-primary hover:text-primary"
+              }`}
+            >
+              {syncingOrder ? (
+                <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+              )}
+              {syncingOrder ? "Syncing…" : isPlayerokCorrupted ? "Repair from PlayerOK" : "Sync from PlayerOK"}
+            </button>
+          )}
+          <span className="inline-flex items-center gap-2 border-2 border-primary px-3 py-2 text-xs font-bold uppercase tracking-wider text-primary">
+            {sessionExists && <Check className="size-3.5" aria-hidden="true" />}
+            {getOrderStatusLabel(order.orderStatus, Boolean(sessionExists))}
           </span>
-        )}
+          {completed && order.vbucksAfter !== undefined && (
+            <span className="inline-flex items-center border-2 border-positive/50 bg-positive/10 px-3 py-2 text-xs font-bold uppercase tracking-wider text-positive">
+              Final balance: {order.vbucksAfter} VBucks
+            </span>
+          )}
+        </div>
       </header>
+      {syncNotice && (
+        <div className="flex items-center justify-between border-b-2 border-border bg-emerald-500/10 px-5 py-2.5 text-xs font-bold text-emerald-400" role="status">
+          <span>{syncNotice}</span>
+          <button type="button" onClick={() => setSyncNotice("")} className="text-muted-foreground hover:text-foreground">✕</button>
+        </div>
+      )}
+      {syncError && (
+        <div className="flex items-center justify-between border-b-2 border-border bg-destructive/10 px-5 py-2.5 text-xs font-bold text-destructive" role="alert">
+          <span>{syncError}</span>
+          <button type="button" onClick={() => setSyncError("")} className="text-muted-foreground hover:text-foreground">✕</button>
+        </div>
+      )}
       <div className="grid gap-px bg-border sm:grid-cols-2">
         <div className="bg-card p-5">
           <label htmlFor="order-date" className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Order date</label>
