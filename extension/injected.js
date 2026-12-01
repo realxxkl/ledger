@@ -1539,8 +1539,31 @@
         }
       );
       if (!response.ok) {
-        const detail = (await response.text()).slice(0, 500);
-        return { error: `Playerok rejected the request (HTTP ${response.status})${detail ? `: ${detail}` : '.'}` };
+        const rawText = await response.text().catch(() => '');
+        let parsedMessage = '';
+        if (rawText) {
+          try {
+            const parsed = JSON.parse(rawText);
+            if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+              parsedMessage = parsed.message.trim();
+            }
+          } catch {
+            // Preserve trimmed text fallback when error body is not JSON.
+          }
+        }
+        const detail = parsedMessage || rawText.trim().slice(0, 300);
+        const retryHeader = response.headers.get('retry-after');
+        const retryAfterMs = retryHeader && /^\d+(?:\.\d+)?$/.test(retryHeader.trim())
+          ? Math.min(30000, Math.max(1000, Math.round(Number(retryHeader.trim()) * 1000)))
+          : null;
+        return {
+          error: response.status === 429
+            ? 'Playerok rate limit reached (HTTP 429).'
+            : `Playerok rejected the request (HTTP ${response.status})${detail ? `: ${detail}` : '.'}`,
+          status: response.status,
+          rateLimited: response.status === 429,
+          retryAfterMs
+        };
       }
       return { success: true, itemId, onSale: action === 'republish' };
     } catch (error) {

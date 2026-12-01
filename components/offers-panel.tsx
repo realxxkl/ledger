@@ -29,10 +29,15 @@ type Offer = {
 
 const inputClass =
   "w-full border-2 border-input bg-background px-3 py-2 text-sm outline-none transition-colors focus:border-primary"
-const primaryButton =
-  "inline-flex items-center justify-center gap-2 border-2 border-primary bg-primary px-4 py-2 text-xs font-bold uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
 const outlineButton =
   "inline-flex items-center justify-center gap-2 border-2 border-border px-3 py-2 text-xs font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+
+const MAX_RATE_LIMIT_RETRIES = 3
+const RATE_LIMIT_BACKOFF_MS = [6_000, 12_000, 20_000]
+
+function sleep(ms: number) {
+  return new Promise<void>((resolve) => window.setTimeout(resolve, ms))
+}
 
 type DetectedPlayerokOffer = {
   externalOfferId: string
@@ -379,32 +384,81 @@ export function OffersPanel() {
     }
   }
 
-  async function savePlayerokSaleStatus(offer: Offer, nextOnSale: boolean) {
+  async function savePlayerokSaleStatus(
+    offer: Offer,
+    nextOnSale: boolean,
+    onProgressNote?: (note: string) => void,
+  ): Promise<{ alreadyInState: boolean; hitRateLimit: boolean }> {
     const action = nextOnSale ? "republish" : "discontinue"
     let updatedViaServer = false
+    let alreadyInState = false
+    let hitRateLimit = false
     let serverErrorMessage = ""
+    let fatalServerError: string | null = null
 
-    // 1. Try server-side status change first (works anywhere from phone or PC without tabs open)
-    try {
-      const response = await fetch("/api/playerok/offers/status", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          itemId: offer.externalOfferId,
-          action,
-        }),
-      })
-      const data = await response.json()
-      if (response.ok && data.success) {
-        updatedViaServer = true
-      } else {
-        serverErrorMessage = data.error || `Server error (HTTP ${response.status})`
+    // 1. Try server-side status change first with adaptive 429 retry/backoff
+    for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
+      try {
+        const response = await fetch("/api/playerok/offers/status", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            itemId: offer.externalOfferId,
+            action,
+          }),
+        })
+        const data: unknown = await response.json().catch(() => ({}))
+        const payload = isRecord(data) ? data : {}
+
+        if (response.ok && payload.success === true) {
+          updatedViaServer = true
+          alreadyInState = Number(payload.alreadyInStateCount ?? 0) > 0
+          break
+        }
+
+        const isRateLimited = response.status === 429 || payload.rateLimited === true
+        if (isRateLimited) {
+          hitRateLimit = true
+          if (attempt < MAX_RATE_LIMIT_RETRIES) {
+            const retryAfterMs =
+              typeof payload.retryAfterMs === "number" && Number.isFinite(payload.retryAfterMs)
+                ? payload.retryAfterMs
+                : 0
+            const waitMs = Math.max(retryAfterMs, RATE_LIMIT_BACKOFF_MS[attempt] ?? 15_000)
+            onProgressNote?.(
+              `rate limited — waiting ${Math.ceil(waitMs / 1000)}s before retry ${attempt + 1}/${MAX_RATE_LIMIT_RETRIES}…`,
+            )
+            await sleep(waitMs)
+            continue
+          }
+          fatalServerError =
+            "Playerok rate limit reached (429). Wait a few seconds and retry the remaining offers."
+          break
+        }
+
+        const errMsg =
+          typeof payload.error === "string" && payload.error.trim()
+            ? payload.error.trim()
+            : `Server error (HTTP ${response.status})`
+
+        if (payload.nonRetryable === true) {
+          fatalServerError = errMsg
+          break
+        }
+
+        serverErrorMessage = errMsg
+        break
+      } catch (err) {
+        serverErrorMessage = err instanceof Error ? err.message : "Server request failed"
+        break
       }
-    } catch (err) {
-      serverErrorMessage = err instanceof Error ? err.message : "Server request failed"
     }
 
-    // 2. If server failed, try browser extension as fallback
+    if (fatalServerError) {
+      throw new Error(fatalServerError)
+    }
+
+    // 2. If server failed with a transport/cookie/Cloudflare issue, try browser extension fallback
     if (!updatedViaServer) {
       try {
         const result = await requestPlayerokOffers(action, offer.externalOfferId)
@@ -432,7 +486,7 @@ export function OffersPanel() {
               categoryId: offer.categoryId,
               gameId: offer.gameId,
               status: offer.status,
-              keepInSale: offer.keepInSale,
+              keepInSale: nextOnSale,
               onSale: nextOnSale,
               syncStatus: "SYNCED",
             },
@@ -447,6 +501,8 @@ export function OffersPanel() {
         throw new Error(`Playerok was updated, but the Ledger mirror was not: ${message}`)
       }
     }
+
+    return { alreadyInState, hitRateLimit }
   }
 
   async function changePlayerokSaleStatus(offer: Offer) {
@@ -459,9 +515,15 @@ export function OffersPanel() {
     setError("")
     setNotice("")
     try {
-      await savePlayerokSaleStatus(offer, nextOnSale)
+      const res = await savePlayerokSaleStatus(offer, nextOnSale, (note) => {
+        setNotice(`"${offer.title}": ${note}`)
+      })
       await loadOffers()
-      setNotice(`"${offer.title}" is now ${nextOnSale ? "on sale" : "off sale"} on Playerok.`)
+      setNotice(
+        res.alreadyInState
+          ? `"${offer.title}" was already ${nextOnSale ? "on sale" : "off sale"} on Playerok (local catalog synced).`
+          : `"${offer.title}" is now ${nextOnSale ? "on sale" : "off sale"} on Playerok.`,
+      )
     } catch (actionError) {
       setError(actionError instanceof Error ? actionError.message : "Playerok offer status could not be changed.")
     } finally {
@@ -486,6 +548,8 @@ export function OffersPanel() {
     setError("")
     setNotice("")
     const updatedIds: string[] = []
+    let alreadyInStateCount = 0
+    let interOfferDelayMs = 1_600
     const unchangedIds = selectedOffers
       .filter((offer) => offer.onSale === nextOnSale)
       .map((offer) => offer.externalOfferId)
@@ -493,15 +557,30 @@ export function OffersPanel() {
     try {
       for (let index = 0; index < offersToChange.length; index += 1) {
         const offer = offersToChange[index]
+        if (index > 0) {
+          setBulkProgress(
+            `${index + 1} of ${offersToChange.length}: waiting ${Math.ceil(interOfferDelayMs / 1000)}s before "${offer.title}"…`,
+          )
+          await sleep(interOfferDelayMs)
+        }
         setBusyOfferId(offer.externalOfferId)
         setBulkProgress(`${index + 1} of ${offersToChange.length}: ${offer.title}`)
         try {
-          await savePlayerokSaleStatus(offer, nextOnSale)
+          const res = await savePlayerokSaleStatus(offer, nextOnSale, (note) => {
+            setBulkProgress(`${index + 1} of ${offersToChange.length}: ${offer.title} (${note})`)
+          })
           updatedIds.push(offer.externalOfferId)
+          if (res.alreadyInState) alreadyInStateCount += 1
+          if (res.hitRateLimit) interOfferDelayMs = 3_200
         } catch (actionError) {
+          const message =
+            actionError instanceof Error ? actionError.message : "Playerok offer status could not be changed."
+          if (message.includes("429") || /rate limit/i.test(message)) {
+            interOfferDelayMs = 3_200
+          }
           failures.push({
             title: offer.title,
-            message: actionError instanceof Error ? actionError.message : "Playerok offer status could not be changed.",
+            message,
           })
         } finally {
           setBusyOfferId(null)
@@ -520,7 +599,11 @@ export function OffersPanel() {
         const remaining = failures.length > 3 ? ` · and ${failures.length - 3} more error(s)` : ""
         setError(`${updatedIds.length} updated; ${failures.length} had errors. ${details}${remaining}`)
       } else {
-        setNotice(`${updatedIds.length} selected offer(s) are now ${nextOnSale ? "on sale" : "off sale"} on Playerok.`)
+        const syncedSuffix =
+          alreadyInStateCount > 0
+            ? ` (${alreadyInStateCount} already ${nextOnSale ? "on sale" : "off sale"} — synced)`
+            : ""
+        setNotice(`${updatedIds.length} selected offer(s) are now ${nextOnSale ? "on sale" : "off sale"} on Playerok.${syncedSuffix}`)
       }
     } finally {
       setBusyOfferId(null)

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { desc, inArray } from "drizzle-orm"
+import { desc, eq, inArray } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOffersSchema } from "@/lib/db/ensure-offers-schema"
@@ -8,42 +8,256 @@ import { offers, playerokSession } from "@/lib/db/schema"
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
 
+type LocalOfferStatus = "APPROVED" | "PENDING" | "PAUSED" | "DELETED"
+
+type RemoteItemStatus = {
+  rawStatus: string
+  onSale: boolean
+  localStatus: LocalOfferStatus
+}
+
+type FailedOfferResult = {
+  id: string
+  error: string
+  rateLimited?: boolean
+  retryAfterMs?: number | null
+  nonRetryable?: boolean
+  remoteStatus?: string | null
+  authError?: boolean
+}
+
+const ACTIVE_REMOTE_STATUSES = new Set([
+  "APPROVED",
+  "ACTIVE",
+  "PUBLISHED",
+  "ON_SALE",
+  "READY",
+])
+
+const DELETED_REMOTE_STATUSES = new Set(["DELETED", "REMOVED"])
+
+const PENDING_REMOTE_STATUSES = new Set([
+  "PENDING",
+  "PENDING_MODERATION",
+  "MODERATION",
+])
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function parsePlayerokErrorBody(rawText: string, httpStatus: number): string {
+  const trimmed = rawText.trim()
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (isRecord(parsed)) {
+        if (typeof parsed.message === "string" && parsed.message.trim()) {
+          return parsed.message.trim()
+        }
+        if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+          const messages = parsed.errors
+            .map((e) => (isRecord(e) && typeof e.message === "string" ? e.message.trim() : ""))
+            .filter(Boolean)
+          if (messages.length > 0) {
+            return messages.join("; ")
+          }
+        }
+      }
+    } catch {
+      // Fallback to raw trimmed response text when body is not JSON.
+    }
+    return trimmed.slice(0, 200)
+  }
+  return `HTTP ${httpStatus}`
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null
+  const trimmed = headerValue.trim()
+  if (!trimmed) return null
+
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const ms = Math.round(Number(trimmed) * 1000)
+    return Number.isFinite(ms) && ms > 0 ? Math.min(30_000, Math.max(1_000, ms)) : null
+  }
+
+  const parsedDate = Date.parse(trimmed)
+  if (Number.isFinite(parsedDate)) {
+    const delta = parsedDate - Date.now()
+    if (delta > 0) {
+      return Math.min(30_000, Math.max(1_000, Math.round(delta)))
+    }
+  }
+
+  return null
+}
+
+function mapRemoteItemStatus(rawStatus: string): RemoteItemStatus {
+  const normalized = rawStatus.trim().toUpperCase()
+  if (ACTIVE_REMOTE_STATUSES.has(normalized)) {
+    return { rawStatus: normalized, onSale: true, localStatus: "APPROVED" }
+  }
+  if (DELETED_REMOTE_STATUSES.has(normalized)) {
+    return { rawStatus: normalized, onSale: false, localStatus: "DELETED" }
+  }
+  if (PENDING_REMOTE_STATUSES.has(normalized)) {
+    return { rawStatus: normalized, onSale: false, localStatus: "PENDING" }
+  }
+  return { rawStatus: normalized, onSale: false, localStatus: "PAUSED" }
+}
+
+const ITEM_STATUS_QUERIES = [
+  `query item($id: UUID!) {
+    item(id: $id) {
+      __typename
+      ... on MyItem { id status name }
+      ... on ForeignItem { id status name }
+    }
+  }`,
+  `query item($id: ID!) {
+    item(id: $id) {
+      __typename
+      ... on MyItem { id status name }
+      ... on ForeignItem { id status name }
+    }
+  }`,
+  `query item($id: UUID!) {
+    item(id: $id) {
+      id
+      status
+      name
+    }
+  }`,
+]
+
+async function fetchPlayerokItemLiveStatus(
+  itemId: string,
+  cookieString: string,
+): Promise<RemoteItemStatus | null> {
+  const userAgent =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+
+  const gqlHeaders: Record<string, string> = {
+    Accept: "*/*",
+    "Content-Type": "application/json",
+    Cookie: cookieString,
+    "User-Agent": userAgent,
+    Origin: "https://playerok.com",
+    Referer: "https://playerok.com/",
+    "apollo-require-preflight": "true",
+    "apollographql-client-name": "web",
+    "x-gql-op": "item",
+  }
+
+  for (const query of ITEM_STATUS_QUERIES) {
+    try {
+      const resp = await fetch("https://playerok.com/graphql", {
+        method: "POST",
+        headers: gqlHeaders,
+        body: JSON.stringify({
+          operationName: "item",
+          query,
+          variables: { id: itemId },
+        }),
+      })
+
+      if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
+        return null
+      }
+
+      const payload = (await resp.json().catch(() => null)) as unknown
+      if (isRecord(payload) && isRecord(payload.data) && isRecord(payload.data.item)) {
+        const statusVal = payload.data.item.status
+        if (typeof statusVal === "string" && statusVal.trim()) {
+          return mapRemoteItemStatus(statusVal)
+        }
+      }
+    } catch {
+      // Try next query variant.
+    }
+  }
+
+  try {
+    const restResp = await fetch(
+      `https://playerok.com/rest-api/public/item/${encodeURIComponent(itemId)}`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Cookie: cookieString,
+          "User-Agent": userAgent,
+          Origin: "https://playerok.com",
+          Referer: "https://playerok.com/",
+        },
+      },
+    )
+    if (!restResp.ok) return null
+    const restJson = (await restResp.json().catch(() => null)) as unknown
+    if (isRecord(restJson)) {
+      const nestedData = isRecord(restJson.data) ? restJson.data : null
+      const statusVal =
+        (typeof restJson.status === "string" && restJson.status.trim() ? restJson.status : null) ??
+        (nestedData && typeof nestedData.status === "string" && nestedData.status.trim()
+          ? nestedData.status
+          : null)
+      if (statusVal) {
+        return mapRemoteItemStatus(statusVal)
+      }
+    }
+  } catch {
+    // Non-fatal fallback failure when PlayerOK item details cannot be fetched.
+  }
+
+  return null
+}
+
 export async function POST(request: NextRequest) {
   try {
     const session = await auth.api.getSession({ headers: request.headers })
     const webhookSecret = request.headers.get("x-webhook-secret")
     const isWebhookAuthorized = Boolean(
       webhookSecret &&
-      process.env.WEBHOOK_SECRET &&
-      webhookSecret === process.env.WEBHOOK_SECRET
+        process.env.WEBHOOK_SECRET &&
+        webhookSecret === process.env.WEBHOOK_SECRET,
     )
 
     if (!session?.user && !isWebhookAuthorized) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
     }
 
-    let body: any
+    let rawBody: unknown
     try {
-      body = await request.json()
+      rawBody = await request.json()
     } catch {
       return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 })
     }
 
-    const action = body.action
+    if (!isRecord(rawBody)) {
+      return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 })
+    }
+
+    const action = rawBody.action
     if (action !== "republish" && action !== "discontinue") {
       return NextResponse.json(
-        { error: "Invalid action. Must be 'republish' (put on sale) or 'discontinue' (take off sale)." },
-        { status: 400 }
+        {
+          error:
+            "Invalid action. Must be 'republish' (put on sale) or 'discontinue' (take off sale).",
+        },
+        { status: 400 },
       )
     }
 
-    // Support single itemId or array of itemIds
     const rawIds: string[] = []
-    if (typeof body.itemId === "string" && body.itemId.trim()) {
-      rawIds.push(body.itemId.trim())
+    if (typeof rawBody.itemId === "string" && rawBody.itemId.trim()) {
+      rawIds.push(rawBody.itemId.trim())
     }
-    if (Array.isArray(body.itemIds)) {
-      for (const id of body.itemIds) {
+    if (Array.isArray(rawBody.itemIds)) {
+      for (const id of rawBody.itemIds) {
         if (typeof id === "string" && id.trim()) {
           rawIds.push(id.trim())
         }
@@ -55,86 +269,203 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "No offer ID(s) provided." }, { status: 400 })
     }
 
-    // 1. Get stored cookies
-    const sessionRows = await db.select()
+    const sessionRows = await db
+      .select()
       .from(playerokSession)
       .orderBy(desc(playerokSession.updatedAt))
       .limit(1)
 
-    const cookieString = sessionRows[0]?.cookies
+    const cookieString = sessionRows[0]?.cookies?.trim()
     if (!cookieString) {
       return NextResponse.json(
-        { error: "No Playerok session cookies saved yet. Click [Sync Cookies] in the extension widget first." },
-        { status: 400 }
+        {
+          error:
+            "No Playerok session cookies saved yet. Click [Sync Cookies] in the extension widget first.",
+        },
+        { status: 400 },
       )
     }
 
     await ensureOffersSchema()
 
     const onSale = action === "republish"
+    const isMultiItem = itemIds.length > 1
+    const maxRateLimitAttempts = isMultiItem ? 3 : 2
+    let interItemDelayMs = 2_000
+
     const successfulIds: string[] = []
-    const failedIds: { id: string; error: string }[] = []
+    const directlyUpdatedIds: string[] = []
+    const alreadyInStateIds: string[] = []
+    const failedIds: FailedOfferResult[] = []
 
     const requestHeaders: Record<string, string> = {
-      "Accept": "*/*",
-      "Cookie": cookieString,
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-      "Origin": "https://playerok.com",
-      "Referer": "https://playerok.com/",
+      Accept: "*/*",
+      Cookie: cookieString,
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+      Origin: "https://playerok.com",
+      Referer: "https://playerok.com/",
       "Cache-Control": "no-cache",
-      "Pragma": "no-cache",
+      Pragma: "no-cache",
     }
 
-    for (const itemId of itemIds) {
+    for (let idx = 0; idx < itemIds.length; idx += 1) {
+      const itemId = itemIds[idx]
       const url = `https://playerok.com/rest-api/public/item/${encodeURIComponent(itemId)}/${action}`
-      try {
-        const response = await fetch(url, {
-          method: "POST",
-          headers: requestHeaders,
-        })
+      let stopBatchForAuth = false
 
-        if (response.ok) {
-          successfulIds.push(itemId)
-        } else {
-          let errDetail = `HTTP ${response.status}`
-          if (response.status === 403) {
-            errDetail = "Cloudflare blocked request or session cookies expired. Click [Sync Cookies] in the extension."
-          } else {
-            try {
-              const text = await response.text()
-              errDetail = text.slice(0, 200)
-            } catch {}
+      for (let attempt = 0; attempt < maxRateLimitAttempts; attempt += 1) {
+        try {
+          const response = await fetch(url, {
+            method: "POST",
+            headers: requestHeaders,
+          })
+
+          if (response.ok) {
+            successfulIds.push(itemId)
+            directlyUpdatedIds.push(itemId)
+            break
           }
-          failedIds.push({ id: itemId, error: errDetail })
+
+          if (response.status === 429) {
+            const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"))
+            interItemDelayMs = 3_500
+
+            if (attempt + 1 < maxRateLimitAttempts) {
+              const serverWaitMs = isMultiItem
+                ? Math.min(Math.max(retryAfterMs ?? 0, attempt === 0 ? 3_500 : 6_000), 10_000)
+                : Math.min(retryAfterMs ?? 3_000, 4_000)
+              await sleep(serverWaitMs)
+              continue
+            }
+
+            failedIds.push({
+              id: itemId,
+              error: "Playerok rate limit reached (429). Waiting before retry.",
+              rateLimited: true,
+              retryAfterMs: retryAfterMs ?? 6_000,
+            })
+            break
+          }
+
+          if (response.status === 401 || response.status === 403) {
+            failedIds.push({
+              id: itemId,
+              error:
+                "Cloudflare blocked request or session cookies expired. Click [Sync Cookies] in the extension.",
+              authError: true,
+            })
+            stopBatchForAuth = true
+            break
+          }
+
+          const errText = await response.text().catch(() => "")
+          const parsedMessage = parsePlayerokErrorBody(errText, response.status)
+
+          if (response.status === 400) {
+            const live = await fetchPlayerokItemLiveStatus(itemId, cookieString)
+            const now = new Date()
+
+            if (live && live.onSale === onSale) {
+              await db
+                .update(offers)
+                .set({
+                  onSale: live.onSale,
+                  keepInSale: live.onSale,
+                  status: live.localStatus,
+                  syncStatus: "SYNCED",
+                  lastSyncedAt: now,
+                  updatedAt: now,
+                })
+                .where(eq(offers.externalOfferId, itemId))
+
+              successfulIds.push(itemId)
+              alreadyInStateIds.push(itemId)
+              break
+            }
+
+            if (live && live.onSale !== onSale) {
+              await db
+                .update(offers)
+                .set({
+                  onSale: live.onSale,
+                  keepInSale: live.onSale,
+                  status: live.localStatus,
+                  syncStatus: "SYNCED",
+                  lastSyncedAt: now,
+                  updatedAt: now,
+                })
+                .where(eq(offers.externalOfferId, itemId))
+
+              failedIds.push({
+                id: itemId,
+                error: `Cannot ${action === "republish" ? "put on sale" : "take off sale"} — Playerok status is ${live.rawStatus}.`,
+                nonRetryable: true,
+                remoteStatus: live.rawStatus,
+              })
+              break
+            }
+
+            failedIds.push({
+              id: itemId,
+              error: `Playerok rejected status update: ${parsedMessage}`,
+              nonRetryable: true,
+            })
+            break
+          }
+
+          failedIds.push({
+            id: itemId,
+            error: parsedMessage,
+          })
+          break
+        } catch (err) {
+          failedIds.push({
+            id: itemId,
+            error: err instanceof Error ? err.message : "Network error",
+          })
+          break
         }
-      } catch (err) {
-        failedIds.push({ id: itemId, error: err instanceof Error ? err.message : "Network error" })
       }
 
-      if (itemIds.length > 1) {
-        await new Promise((r) => setTimeout(r, 100))
+      if (stopBatchForAuth) {
+        break
+      }
+
+      if (isMultiItem && idx + 1 < itemIds.length) {
+        await sleep(interItemDelayMs)
       }
     }
 
-    // Update successfully changed offers in Ledger database
-    if (successfulIds.length > 0) {
-      await db.update(offers)
+    if (directlyUpdatedIds.length > 0) {
+      const now = new Date()
+      await db
+        .update(offers)
         .set({
           onSale,
+          keepInSale: onSale,
+          status: onSale ? "APPROVED" : "PAUSED",
           syncStatus: "SYNCED",
-          lastSyncedAt: new Date(),
-          updatedAt: new Date(),
+          lastSyncedAt: now,
+          updatedAt: now,
         })
-        .where(inArray(offers.externalOfferId, successfulIds))
+        .where(inArray(offers.externalOfferId, directlyUpdatedIds))
     }
 
     if (successfulIds.length === 0 && failedIds.length > 0) {
+      const firstFailure = failedIds[0]
+      const responseStatus = firstFailure.rateLimited ? 429 : 400
       return NextResponse.json(
         {
-          error: failedIds[0].error || "Failed to change offer status on Playerok.",
+          success: false,
+          error: firstFailure.error || "Failed to change offer status on Playerok.",
+          rateLimited: Boolean(firstFailure.rateLimited),
+          retryAfterMs: firstFailure.retryAfterMs ?? null,
+          nonRetryable: Boolean(firstFailure.nonRetryable),
+          remoteStatus: firstFailure.remoteStatus ?? null,
           failed: failedIds,
         },
-        { status: 400 }
+        { status: responseStatus },
       )
     }
 
@@ -143,14 +474,16 @@ export async function POST(request: NextRequest) {
       action,
       onSale,
       updatedCount: successfulIds.length,
+      alreadyInStateCount: alreadyInStateIds.length,
       successfulIds,
+      alreadyInStateIds,
       failedIds,
     })
   } catch (error) {
     console.error("[Playerok Offer Status] Error:", error)
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Failed to change offer status." },
-      { status: 500 }
+      { status: 500 },
     )
   }
 }
