@@ -226,24 +226,31 @@ export function mergePlayerokOrderUpdate(params: {
     feeAmt = "0"
     profit = "0"
   } else {
-    const resolvedOrderAmountNum = incomingAmountValid ? params.incomingAmountUsd : existingOrderAmount
-    resolvedOrderAmount = incomingAmountValid
-      ? params.incomingAmountUsd.toFixed(2)
-      : existingOrderAmount > 0
-        ? String(existing.orderAmount)
+    const hasExistingOrderAmount = existingOrderAmount > 0
+    const resolvedOrderAmountNum = hasExistingOrderAmount
+      ? existingOrderAmount
+      : incomingAmountValid
+        ? params.incomingAmountUsd
+        : 0
+    resolvedOrderAmount = hasExistingOrderAmount
+      ? String(existing.orderAmount)
+      : incomingAmountValid
+        ? params.incomingAmountUsd.toFixed(2)
         : "0"
     resolvedOrderCost =
-      matchedPreset && presetCostNum > 0
-        ? presetCostStr
-        : existingOrderCost > 0
-          ? String(existing.orderCost)
-          : presetCostStr
-    resolvedOrderFee =
-      resolvedOrderAmountNum > 0
-        ? ((resolvedOrderAmountNum * PLAYEROK_FEE_PERCENT) / 100).toFixed(2)
-        : existingOrderFee > 0
-          ? String(existing.orderFee)
+      existingOrderCost > 0
+        ? String(existing.orderCost)
+        : matchedPreset && presetCostNum > 0
+          ? presetCostStr
           : "0"
+    resolvedOrderFee =
+      hasExistingOrderAmount && existingOrderFee > 0
+        ? String(existing.orderFee)
+        : resolvedOrderAmountNum > 0
+          ? ((resolvedOrderAmountNum * PLAYEROK_FEE_PERCENT) / 100).toFixed(2)
+          : existingOrderFee > 0
+            ? String(existing.orderFee)
+            : "0"
 
     if (isCompleted) {
       const existingEarned = numOrZero(existing.earned)
@@ -296,27 +303,27 @@ export function mergePlayerokOrderUpdate(params: {
       : null
   const resolvedBuyerUsername = cleanIncomingBuyer || cleanExistingBuyer || null
 
-  const existingDate =
-    existing.date && /^\d{4}-\d{2}-\d{2}$/.test(existing.date.trim()) ? existing.date.trim() : null
+  const hasExistingDate = Boolean(existing.date && existing.date.trim())
   const incomingDate =
     params.incomingDate && /^\d{4}-\d{2}-\d{2}$/.test(params.incomingDate.trim())
       ? params.incomingDate.trim()
       : null
-  const resolvedDate = existingDate ?? incomingDate ?? new Date().toISOString().slice(0, 10)
+  const fallbackDate = incomingDate ?? new Date().toISOString().slice(0, 10)
 
   const resolvedWaitingSince =
     existing.waitingSince && !/^\d{4}-\d{2}-\d{2}$/.test(existing.waitingSince)
       ? existing.waitingSince
       : params.incomingWaitingSince || existing.waitingSince || null
 
+  const existingExchangeRate =
+    existing.exchangeRate && numOrZero(existing.exchangeRate) > 0
+      ? String(existing.exchangeRate).trim()
+      : null
   const resolvedCurrency =
-    params.incomingCurrency === "RUB"
-      ? "RUB"
-      : existing.originalCurrency || (params.incomingCurrency === "USD" ? null : null)
+    existing.originalCurrency?.trim() || (params.incomingCurrency === "RUB" ? "RUB" : null)
   const resolvedExchangeRate =
-    params.incomingCurrency === "RUB"
-      ? params.incomingExchangeRate || existing.exchangeRate || String(RUB_PER_USD)
-      : existing.exchangeRate || null
+    existingExchangeRate ||
+    (params.incomingCurrency === "RUB" ? params.incomingExchangeRate || String(RUB_PER_USD) : null)
 
   const wasPlaceholderTitle =
     isPlaceholderPlayerokTitle(existing.service) && !isPlaceholderPlayerokTitle(resolvedService)
@@ -344,7 +351,7 @@ export function mergePlayerokOrderUpdate(params: {
     updates: {
       service: resolvedService,
       platform: "PO",
-      date: resolvedDate,
+      ...(hasExistingDate ? {} : { date: fallbackDate }),
       earned,
       feePercent: String(PLAYEROK_FEE_PERCENT),
       feeAmt,
