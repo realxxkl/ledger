@@ -1,7 +1,7 @@
 import { entries } from "@/lib/db/schema"
 import { isBotOrderStatus, isFulfilledOrCompletedStatus, parseVbucksAmount } from "@/lib/bot-status"
 
-export const RUB_PER_USD = 88.5
+export const RUB_PER_USD = 89.25
 export const PLAYEROK_FEE_PERCENT = 4
 
 export const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
