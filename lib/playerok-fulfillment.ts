@@ -15,6 +15,8 @@ import {
 import { sanitizeUuid, UUID_SQL_REGEX } from "@/lib/playerok-order-utils"
 
 export const PLAYEROK_COMPLETION_MESSAGE = "Готово ✅"
+export const PLAYEROK_AUTH_MESSAGE =
+  "Пожалуйста, подождите немного — я обрабатываю ваше пополнение ⌛\n\nПримечание: из-за высокой нагрузки на систему процесс пополнения может занять до 1 часа."
 
 export type PlayerokFulfillmentResult = {
   attempted: boolean
@@ -23,6 +25,20 @@ export type PlayerokFulfillmentResult = {
   chatId: string | null
   dealId: string | null
   error: string | null
+}
+
+export type PlayerokAuthMessageResult = {
+  attempted: boolean
+  sent: boolean
+  alreadySent: boolean
+  chatId: string | null
+  error: string | null
+}
+
+type PlayerokSessionSnapshot = {
+  cookies: string
+  ordersQuery: string | null
+  ordersVariables: string | null
 }
 
 const UPLOAD_CHAT_IMAGE_MUTATION = `
@@ -133,6 +149,282 @@ async function parsePlayerokGraphqlResponse<T>(
   return { ok: true, data: (json.data ?? {}) as T }
 }
 
+async function getLatestPlayerokSession(): Promise<PlayerokSessionSnapshot | null> {
+  const sessionRows = await db
+    .select({
+      cookies: playerokSession.cookies,
+      ordersQuery: playerokSession.ordersQuery,
+      ordersVariables: playerokSession.ordersVariables,
+    })
+    .from(playerokSession)
+    .orderBy(desc(playerokSession.updatedAt))
+    .limit(1)
+
+  const cookies = sessionRows[0]?.cookies?.trim()
+  if (!cookies) return null
+  return {
+    cookies,
+    ordersQuery: sessionRows[0]?.ordersQuery ?? null,
+    ordersVariables: sessionRows[0]?.ordersVariables ?? null,
+  }
+}
+
+function createPlayerokDealResolver(
+  dealId: string | null,
+  session: PlayerokSessionSnapshot,
+): () => Promise<{ deal: DealNode | null; error: string | null }> {
+  let cachedResolution: Promise<{ deal: DealNode | null; error: string | null }> | null = null
+
+  return async () => {
+    if (cachedResolution) return cachedResolution
+    cachedResolution = (async () => {
+      if (!dealId || !session.cookies) return { deal: null, error: null }
+      const ctx: DealFetchContext = {
+        preferredVariantIndex: null,
+        authFailedError: null,
+      }
+      const direct = await fetchPlayerokDealDetails(dealId, session.cookies, ctx)
+      let deal = direct.deal
+      let firstError = direct.authError || direct.errors[0] || null
+
+      const resolvedChatFromDirect = sanitizeUuid(
+        deal?.chat?.id ? String(deal.chat.id) : deal?.chatId ? String(deal.chatId) : null,
+      )
+      const needsHistoryScan = !deal || !resolvedChatFromDirect || !deal.status
+
+      if (
+        needsHistoryScan &&
+        !ctx.authFailedError &&
+        session.ordersQuery &&
+        !isInvalidOrdersQuery(session.ordersQuery)
+      ) {
+        let parsedVars: Record<string, unknown> = {}
+        if (session.ordersVariables) {
+          try {
+            parsedVars = JSON.parse(session.ordersVariables) as Record<string, unknown>
+          } catch {
+            // Ignore malformed cached variables JSON.
+          }
+        }
+        const scanResult = await scanOrdersQueryForDeals({
+          cookieString: session.cookies,
+          ordersQuery: session.ordersQuery,
+          ordersVariables: parsedVars,
+          neededIds: new Set([dealId.toLowerCase()]),
+          includeDefaultVariables: true,
+          includeRefunded: true,
+          maxPagesPerVariant: 5,
+        })
+        const matched = scanResult.dealsById.get(dealId.toLowerCase())
+        if (matched?.id) {
+          deal = deal ? mergeDealNodes(deal, matched) : mergeDealNodes(undefined, matched)
+        }
+        if (!firstError) {
+          firstError = scanResult.authError || scanResult.errors[0] || null
+        }
+      }
+
+      return { deal, error: firstError }
+    })()
+    return cachedResolution
+  }
+}
+
+async function resolveOrderPlayerokChatId(params: {
+  orderId: number
+  existingChatId: string | null
+  buyerUsername: string | null
+  resolveDealFromPlayerok: () => Promise<{ deal: DealNode | null; error: string | null }>
+}): Promise<{ chatId: string | null; dealFetchError: string | null }> {
+  let resolvedChatId = sanitizeUuid(params.existingChatId)
+  let dealFetchError: string | null = null
+
+  if (!resolvedChatId && params.buyerUsername?.trim()) {
+    const userRows = await db
+      .select({ chatId: entries.chatId })
+      .from(entries)
+      .where(
+        sql`LOWER(${entries.buyerUsername}) = LOWER(${params.buyerUsername.trim()}) AND ${entries.chatId} IS NOT NULL AND ${entries.chatId} ~* ${UUID_SQL_REGEX}`,
+      )
+      .limit(1)
+    resolvedChatId = sanitizeUuid(userRows[0]?.chatId)
+  }
+
+  if (!resolvedChatId) {
+    try {
+      const dealResult = await params.resolveDealFromPlayerok()
+      dealFetchError = dealResult.error
+      resolvedChatId = sanitizeUuid(
+        dealResult.deal?.chat?.id
+          ? String(dealResult.deal.chat.id)
+          : dealResult.deal?.chatId
+            ? String(dealResult.deal.chatId)
+            : null,
+      )
+      if (!resolvedChatId && dealResult.deal?.user?.username?.trim()) {
+        const dealBuyer = dealResult.deal.user.username.trim()
+        const userRows = await db
+          .select({ chatId: entries.chatId })
+          .from(entries)
+          .where(
+            sql`LOWER(${entries.buyerUsername}) = LOWER(${dealBuyer}) AND ${entries.chatId} IS NOT NULL AND ${entries.chatId} ~* ${UUID_SQL_REGEX}`,
+          )
+          .limit(1)
+        resolvedChatId = sanitizeUuid(userRows[0]?.chatId)
+      }
+    } catch {
+      // Fall through to missing chatId handling.
+    }
+  }
+
+  if (resolvedChatId && resolvedChatId !== params.existingChatId) {
+    await db
+      .update(entries)
+      .set({ chatId: resolvedChatId })
+      .where(eq(entries.id, params.orderId))
+  } else if (!resolvedChatId && params.existingChatId) {
+    // Clear corrupted non-UUID chat IDs so stale broken values (e.g. truncated hex prefixes) are purged.
+    await db
+      .update(entries)
+      .set({ chatId: null })
+      .where(eq(entries.id, params.orderId))
+  }
+
+  return { chatId: resolvedChatId, dealFetchError }
+}
+
+async function sendPlayerokChatMessage(params: {
+  cookieString: string
+  chatId: string
+  text: string
+  imagesIds?: string[]
+}): Promise<{ ok: true; messageId: string } | { ok: false; error: string }> {
+  const msgResp = await fetch("https://playerok.com/graphql", {
+    method: "POST",
+    headers: buildPlayerokHeaders(
+      params.cookieString,
+      "createChatMessage",
+      "/chats/[id]",
+      `https://playerok.com/chats/${encodeURIComponent(params.chatId)}`,
+      true,
+    ),
+    body: JSON.stringify({
+      operationName: "createChatMessage",
+      variables: {
+        input: {
+          chatId: params.chatId,
+          imagesIds: params.imagesIds ?? [],
+          text: params.text,
+        },
+      },
+      query: CREATE_CHAT_MESSAGE_MUTATION,
+    }),
+  })
+
+  const msgParsed = await parsePlayerokGraphqlResponse<{
+    createChatMessage?: { id?: string } | null
+  }>(msgResp)
+
+  if (!msgParsed.ok) {
+    return { ok: false, error: msgParsed.error }
+  }
+  const messageId = msgParsed.data.createChatMessage?.id
+  if (!messageId) {
+    return { ok: false, error: "Playerok returned no message ID." }
+  }
+  return { ok: true, messageId }
+}
+
+export async function sendPlayerokAuthMessage(orderId: number): Promise<PlayerokAuthMessageResult> {
+  let chatId: string | null = null
+  try {
+    await ensureOrderTrackingSchema()
+
+    const rows = await db
+      .select({
+        id: entries.id,
+        source: entries.source,
+        platform: entries.platform,
+        externalOrderId: entries.externalOrderId,
+        u7buyOrderId: entries.u7buyOrderId,
+        buyerUsername: entries.buyerUsername,
+        chatId: entries.chatId,
+        playerokAuthMessageSent: entries.playerokAuthMessageSent,
+      })
+      .from(entries)
+      .where(eq(entries.id, orderId))
+      .limit(1)
+
+    const order = rows[0]
+    if (!order || !(order.source === "playerok" || order.platform === "PO")) {
+      return { attempted: false, sent: false, alreadySent: false, chatId: null, error: null }
+    }
+
+    chatId = sanitizeUuid(order.chatId)
+    if (order.playerokAuthMessageSent) {
+      return { attempted: false, sent: true, alreadySent: true, chatId, error: null }
+    }
+
+    const session = await getLatestPlayerokSession()
+    if (!session) {
+      return {
+        attempted: true,
+        sent: false,
+        alreadySent: false,
+        chatId,
+        error:
+          "No Playerok session cookies saved on Ledger. Click [Sync Cookies] in the extension first.",
+      }
+    }
+
+    const dealId = (order.externalOrderId || order.u7buyOrderId || "").trim() || null
+    const resolveDealFromPlayerok = createPlayerokDealResolver(dealId, session)
+    const chatResolution = await resolveOrderPlayerokChatId({
+      orderId,
+      existingChatId: order.chatId,
+      buyerUsername: order.buyerUsername,
+      resolveDealFromPlayerok,
+    })
+    chatId = chatResolution.chatId
+
+    if (!chatId) {
+      const error = chatResolution.dealFetchError
+        ? `No Playerok chat ID found for this order (${chatResolution.dealFetchError}).`
+        : "No Playerok chat ID found for this order. Sync orders/chats via the extension first."
+      return { attempted: true, sent: false, alreadySent: false, chatId: null, error }
+    }
+
+    const sentResult = await sendPlayerokChatMessage({
+      cookieString: session.cookies,
+      chatId,
+      text: PLAYEROK_AUTH_MESSAGE,
+      imagesIds: [],
+    })
+
+    if (!sentResult.ok) {
+      return {
+        attempted: true,
+        sent: false,
+        alreadySent: false,
+        chatId,
+        error: sentResult.error,
+      }
+    }
+
+    await db
+      .update(entries)
+      .set({ playerokAuthMessageSent: true })
+      .where(eq(entries.id, orderId))
+
+    return { attempted: true, sent: true, alreadySent: false, chatId, error: null }
+  } catch (err) {
+    const errMsg =
+      err instanceof Error ? err.message : "Unexpected error sending Playerok auth message"
+    console.warn(`[Playerok Auth Message] Failed for order ${orderId}:`, err)
+    return { attempted: true, sent: false, alreadySent: false, chatId, error: errMsg }
+  }
+}
+
 export async function fulfillOrderOnPlayerok(input: {
   orderId: number
   imageBuffer?: Buffer
@@ -210,18 +502,8 @@ export async function fulfillOrderOnPlayerok(input: {
       }
     }
 
-    const sessionRows = await db
-      .select({
-        cookies: playerokSession.cookies,
-        ordersQuery: playerokSession.ordersQuery,
-        ordersVariables: playerokSession.ordersVariables,
-      })
-      .from(playerokSession)
-      .orderBy(desc(playerokSession.updatedAt))
-      .limit(1)
-
-    const cookieString = sessionRows[0]?.cookies?.trim()
-    if (!cookieString) {
+    const session = await getLatestPlayerokSession()
+    if (!session) {
       const noCookieError =
         "No Playerok session cookies saved on Ledger. Click [Sync Cookies] in the extension first."
       await db
@@ -238,126 +520,24 @@ export async function fulfillOrderOnPlayerok(input: {
       }
     }
 
-    let cachedDealResolution: Promise<{ deal: DealNode | null; error: string | null }> | null = null
-
-    async function resolveDealFromPlayerok(): Promise<{ deal: DealNode | null; error: string | null }> {
-      if (cachedDealResolution) return cachedDealResolution
-      cachedDealResolution = (async () => {
-        if (!dealId || !cookieString) return { deal: null, error: null }
-        const ctx: DealFetchContext = {
-          preferredVariantIndex: null,
-          authFailedError: null,
-        }
-        const direct = await fetchPlayerokDealDetails(dealId, cookieString, ctx)
-        let deal = direct.deal
-        let firstError = direct.authError || direct.errors[0] || null
-
-        const resolvedChatFromDirect = sanitizeUuid(
-          deal?.chat?.id ? String(deal.chat.id) : deal?.chatId ? String(deal.chatId) : null,
-        )
-        const needsHistoryScan =
-          !deal || !resolvedChatFromDirect || !deal.status
-
-        const ordersQuery = sessionRows[0]?.ordersQuery
-        if (
-          needsHistoryScan &&
-          !ctx.authFailedError &&
-          ordersQuery &&
-          !isInvalidOrdersQuery(ordersQuery)
-        ) {
-          let parsedVars: Record<string, unknown> = {}
-          if (sessionRows[0]?.ordersVariables) {
-            try {
-              parsedVars = JSON.parse(sessionRows[0].ordersVariables) as Record<string, unknown>
-            } catch {
-              // Ignore malformed cached variables JSON.
-            }
-          }
-          const scanResult = await scanOrdersQueryForDeals({
-            cookieString,
-            ordersQuery,
-            ordersVariables: parsedVars,
-            neededIds: new Set([dealId.toLowerCase()]),
-            includeDefaultVariables: true,
-            includeRefunded: true,
-            maxPagesPerVariant: 5,
-          })
-          const matched = scanResult.dealsById.get(dealId.toLowerCase())
-          if (matched?.id) {
-            deal = deal ? mergeDealNodes(deal, matched) : mergeDealNodes(undefined, matched)
-          }
-          if (!firstError) {
-            firstError = scanResult.authError || scanResult.errors[0] || null
-          }
-        }
-
-        return { deal, error: firstError }
-      })()
-      return cachedDealResolution
-    }
+    const cookieString = session.cookies
+    const resolveDealFromPlayerok = createPlayerokDealResolver(dealId, session)
 
     const errors: string[] = []
 
     if (!messageSent) {
-      let resolvedChatId = chatId
-      let dealFetchErr: string | null = null
-
-      if (!resolvedChatId && order.buyerUsername?.trim()) {
-        const userRows = await db
-          .select({ chatId: entries.chatId })
-          .from(entries)
-          .where(
-            sql`LOWER(${entries.buyerUsername}) = LOWER(${order.buyerUsername.trim()}) AND ${entries.chatId} IS NOT NULL AND ${entries.chatId} ~* ${UUID_SQL_REGEX}`,
-          )
-          .limit(1)
-        resolvedChatId = sanitizeUuid(userRows[0]?.chatId)
-      }
-
-      if (!resolvedChatId) {
-        try {
-          const dealResult = await resolveDealFromPlayerok()
-          dealFetchErr = dealResult.error
-          resolvedChatId = sanitizeUuid(
-            dealResult.deal?.chat?.id
-              ? String(dealResult.deal.chat.id)
-              : dealResult.deal?.chatId
-                ? String(dealResult.deal.chatId)
-                : null,
-          )
-          if (!resolvedChatId && dealResult.deal?.user?.username?.trim()) {
-            const dealBuyer = dealResult.deal.user.username.trim()
-            const userRows = await db
-              .select({ chatId: entries.chatId })
-              .from(entries)
-              .where(
-                sql`LOWER(${entries.buyerUsername}) = LOWER(${dealBuyer}) AND ${entries.chatId} IS NOT NULL AND ${entries.chatId} ~* ${UUID_SQL_REGEX}`,
-              )
-              .limit(1)
-            resolvedChatId = sanitizeUuid(userRows[0]?.chatId)
-          }
-        } catch {
-          // Fall through to missing chatId handling.
-        }
-      }
-
-      if (resolvedChatId && resolvedChatId !== order.chatId) {
-        await db
-          .update(entries)
-          .set({ chatId: resolvedChatId })
-          .where(eq(entries.id, input.orderId))
-      } else if (!resolvedChatId && order.chatId) {
-        // Clear corrupted non-UUID chat IDs so stale broken values (e.g. truncated hex prefixes) are purged.
-        await db
-          .update(entries)
-          .set({ chatId: null })
-          .where(eq(entries.id, input.orderId))
-      }
-      chatId = resolvedChatId
+      const chatResolution = await resolveOrderPlayerokChatId({
+        orderId: input.orderId,
+        existingChatId: order.chatId,
+        buyerUsername: order.buyerUsername,
+        resolveDealFromPlayerok,
+      })
+      chatId = chatResolution.chatId
 
       if (!chatId) {
         errors.push(
-          dealFetchErr
-            ? `No Playerok chat ID found for this order (${dealFetchErr}). Click [Sync Cookies] in the extension or open the deal on Playerok and retry.`
+          chatResolution.dealFetchError
+            ? `No Playerok chat ID found for this order (${chatResolution.dealFetchError}). Click [Sync Cookies] in the extension or open the deal on Playerok and retry.`
             : "No Playerok chat ID found for this order. Sync orders/chats via the extension first.",
         )
       } else {
@@ -426,36 +606,15 @@ export async function fulfillOrderOnPlayerok(input: {
               if (!uploadedImageId) {
                 errors.push("Proof upload failed: Playerok did not return an attachment ID.")
               } else {
-                const msgResp = await fetch("https://playerok.com/graphql", {
-                  method: "POST",
-                  headers: buildPlayerokHeaders(
-                    cookieString,
-                    "createChatMessage",
-                    "/chats/[id]",
-                    `https://playerok.com/chats/${encodeURIComponent(chatId)}`,
-                    true,
-                  ),
-                  body: JSON.stringify({
-                    operationName: "createChatMessage",
-                    variables: {
-                      input: {
-                        chatId,
-                        imagesIds: [uploadedImageId],
-                        text: PLAYEROK_COMPLETION_MESSAGE,
-                      },
-                    },
-                    query: CREATE_CHAT_MESSAGE_MUTATION,
-                  }),
+                const msgResult = await sendPlayerokChatMessage({
+                  cookieString,
+                  chatId,
+                  text: PLAYEROK_COMPLETION_MESSAGE,
+                  imagesIds: [uploadedImageId],
                 })
 
-                const msgParsed = await parsePlayerokGraphqlResponse<{
-                  createChatMessage?: { id?: string } | null
-                }>(msgResp)
-
-                if (!msgParsed.ok) {
-                  errors.push(`Chat message failed: ${msgParsed.error}`)
-                } else if (!msgParsed.data.createChatMessage?.id) {
-                  errors.push("Chat message failed: Playerok returned no message ID.")
+                if (!msgResult.ok) {
+                  errors.push(`Chat message failed: ${msgResult.error}`)
                 } else {
                   messageSent = true
                   await db

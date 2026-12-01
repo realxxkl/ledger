@@ -13,6 +13,7 @@ import {
   OAUTH_BASE,
 } from "@/lib/epic-clients"
 import { provisionDeviceAuthFromAccessToken } from "@/lib/epic-device-auth"
+import { sendPlayerokAuthMessage } from "@/lib/playerok-fulfillment"
 import {
   acquireEpicRefreshLease,
   clearExpiredEpicAuthLink,
@@ -229,12 +230,21 @@ export async function POST(request: NextRequest) {
         balanceWarning = "Epic account connected, but the starting VBucks balance could not be saved."
       }
 
+      const playerokAuth = await sendPlayerokAuthMessage(numericOrderId)
+      let playerokAuthWarning: string | undefined
+      if (playerokAuth.attempted && !playerokAuth.sent && playerokAuth.error) {
+        console.warn(`[Epic] Playerok auth notification failed for order ${numericOrderId}: ${playerokAuth.error}`)
+        playerokAuthWarning = `Epic account connected, but PlayerOK chat message failed: ${playerokAuth.error}`
+      }
+
       return NextResponse.json({
         status: "completed",
         displayName,
         accountId: tokenData.account_id,
         vbucksBefore,
         balanceWarning,
+        playerokAuthMessageSent: playerokAuth.sent,
+        playerokAuthWarning,
         deviceAuth: provisioned ? "created" : "failed",
         deviceAuthClient: provisioned?.deviceAuthClient ?? null,
       })

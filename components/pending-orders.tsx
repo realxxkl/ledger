@@ -589,7 +589,11 @@ export function PendingOrders({
             ...current,
             [numericId]: status.displayName || "Epic account",
           }))
-          setBalanceWarning(status.balanceWarning || "")
+          setBalanceWarning(
+            [status.balanceWarning, status.playerokAuthWarning]
+              .filter((msg): msg is string => typeof msg === "string" && msg.trim().length > 0)
+              .join(" "),
+          )
           setAuthError("")
           setAuthLinks((current) => {
             const next = { ...current }

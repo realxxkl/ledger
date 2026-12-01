@@ -109,6 +109,7 @@ export const entries = pgTable("entries", {
   errorImageUrl: text("error_image_url"),
   errorReason: text("error_reason"),
   playerokMessageSent: boolean("playerok_message_sent").notNull().default(false),
+  playerokAuthMessageSent: boolean("playerok_auth_message_sent").notNull().default(false),
   playerokDealCompleted: boolean("playerok_deal_completed").notNull().default(false),
   playerokDeliveryError: text("playerok_delivery_error"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
