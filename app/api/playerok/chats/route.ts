@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server"
-import { eq, or, sql } from "drizzle-orm"
+import { sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { entries } from "@/lib/db/schema"
+import { sanitizeUuid } from "@/lib/playerok-order-utils"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -20,8 +21,8 @@ export async function POST(request: NextRequest) {
     const webhookSecret = request.headers.get("x-webhook-secret")
     const isWebhookAuthorized = Boolean(
       webhookSecret &&
-      process.env.WEBHOOK_SECRET &&
-      webhookSecret === process.env.WEBHOOK_SECRET
+        process.env.WEBHOOK_SECRET &&
+        webhookSecret === process.env.WEBHOOK_SECRET,
     )
 
     if (!session?.user && !isWebhookAuthorized) {
@@ -38,28 +39,23 @@ export async function POST(request: NextRequest) {
 
     let updatedCount = 0
     for (const m of mappings) {
-      const chatId = typeof m.chatId === "string" ? m.chatId.trim() : ""
+      const chatId = sanitizeUuid(typeof m?.chatId === "string" ? m.chatId : null)
       if (!chatId) continue
 
       const buyerUsername = typeof m.buyerUsername === "string" ? m.buyerUsername.trim() : ""
       const dealId = typeof m.dealId === "string" ? m.dealId.trim() : ""
 
       if (dealId) {
-        const res = await db.update(entries)
+        await db
+          .update(entries)
           .set({ chatId })
-          .where(
-            or(
-              eq(entries.externalOrderId, dealId),
-              eq(entries.externalOrderId, dealId.toLowerCase())
-            )
-          )
+          .where(sql`LOWER(${entries.externalOrderId}) = LOWER(${dealId})`)
         updatedCount += 1
       } else if (buyerUsername) {
-        const res = await db.update(entries)
+        await db
+          .update(entries)
           .set({ chatId })
-          .where(
-            sql`LOWER(${entries.buyerUsername}) = LOWER(${buyerUsername})`
-          )
+          .where(sql`LOWER(${entries.buyerUsername}) = LOWER(${buyerUsername})`)
         updatedCount += 1
       }
     }
@@ -72,7 +68,7 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Failed to sync chat mappings" },
-      { status: 500 }
+      { status: 500 },
     )
   }
 }

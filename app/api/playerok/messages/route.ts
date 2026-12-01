@@ -4,6 +4,7 @@ import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { entries, playerokSession } from "@/lib/db/schema"
+import { sanitizeUuid, UUID_SQL_REGEX } from "@/lib/playerok-order-utils"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -91,7 +92,7 @@ export async function POST(request: NextRequest) {
 
     for (const recipient of recipients) {
       const buyerUsername = recipient.buyerUsername.trim()
-      let chatId = recipient.chatId?.trim()
+      let chatId = sanitizeUuid(recipient.chatId) ?? undefined
 
       // Look up chatId in database if not passed
       if (!chatId && recipient.orderId) {
@@ -105,17 +106,19 @@ export async function POST(request: NextRequest) {
           )
           .limit(1)
 
-        chatId = orderRows[0]?.chatId || undefined
+        chatId = sanitizeUuid(orderRows[0]?.chatId) ?? undefined
       }
 
       if (!chatId) {
-        // Fallback: look up by buyerUsername case-insensitively for any recorded chatId
+        // Fallback: look up by buyerUsername case-insensitively for any valid recorded chatId
         const userRows = await db.select({ chatId: entries.chatId })
           .from(entries)
-          .where(sql`LOWER(${entries.buyerUsername}) = LOWER(${buyerUsername}) AND ${entries.chatId} IS NOT NULL AND ${entries.chatId} != ''`)
+          .where(
+            sql`LOWER(${entries.buyerUsername}) = LOWER(${buyerUsername}) AND ${entries.chatId} IS NOT NULL AND ${entries.chatId} ~* ${UUID_SQL_REGEX}`,
+          )
           .limit(1)
 
-        chatId = userRows[0]?.chatId || undefined
+        chatId = sanitizeUuid(userRows[0]?.chatId) ?? undefined
         if (chatId && recipient.orderId) {
           // Backfill this order's chatId for future lookups
           await db.update(entries)
@@ -179,7 +182,9 @@ export async function POST(request: NextRequest) {
               } else if (parsed?.message) {
                 errDetail = parsed.message
               }
-            } catch {}
+            } catch {
+              // Ignore non-JSON error body.
+            }
           }
 
           results.push({

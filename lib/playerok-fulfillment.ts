@@ -4,6 +4,7 @@ import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { entries, playerokSession } from "@/lib/db/schema"
 import { getBotMedia, mimeToExtension } from "@/lib/bot-media"
+import { sanitizeUuid, UUID_SQL_REGEX } from "@/lib/playerok-order-utils"
 
 export const PLAYEROK_COMPLETION_MESSAGE = "Готово ✅"
 
@@ -189,7 +190,7 @@ export async function fulfillOrderOnPlayerok(input: {
 
     messageSent = Boolean(order.playerokMessageSent)
     dealCompleted = Boolean(order.playerokDealCompleted)
-    chatId = order.chatId?.trim() || null
+    chatId = sanitizeUuid(order.chatId)
     dealId = (order.externalOrderId || order.u7buyOrderId || "").trim() || null
 
     const isPlayerok = order.source === "playerok" || order.platform === "PO"
@@ -255,10 +256,10 @@ export async function fulfillOrderOnPlayerok(input: {
           .select({ chatId: entries.chatId })
           .from(entries)
           .where(
-            sql`LOWER(${entries.buyerUsername}) = LOWER(${order.buyerUsername.trim()}) AND ${entries.chatId} IS NOT NULL AND ${entries.chatId} != ''`,
+            sql`LOWER(${entries.buyerUsername}) = LOWER(${order.buyerUsername.trim()}) AND ${entries.chatId} IS NOT NULL AND ${entries.chatId} ~* ${UUID_SQL_REGEX}`,
           )
           .limit(1)
-        resolvedChatId = userRows[0]?.chatId?.trim() || null
+        resolvedChatId = sanitizeUuid(userRows[0]?.chatId)
       }
 
       if (!resolvedChatId) {
@@ -282,7 +283,7 @@ export async function fulfillOrderOnPlayerok(input: {
             deal?: { id?: string; chat?: { id?: string } | null } | null
           }>(dealChatResp)
           if (dealChatParsed.ok) {
-            resolvedChatId = dealChatParsed.data.deal?.chat?.id?.trim() || null
+            resolvedChatId = sanitizeUuid(dealChatParsed.data.deal?.chat?.id)
           }
         } catch {
           // Fall through to missing chatId handling.

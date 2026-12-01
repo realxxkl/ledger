@@ -225,22 +225,29 @@ async function processDealsPayload(deals, tabId, forceSync) {
       console.error('[Playerok Bridge] Skipping malformed order without an ID');
       continue;
     }
-    const lastLoggedStatus = loggedDeals[deal.id];
-    if ((!forceSync && lastLoggedStatus === deal.status) || batchIds.has(deal.id) || inFlightDealIds.has(deal.id)) {
+    const isCompleteDeal =
+      deal.status === 'REFUNDED' ||
+      Boolean(deal.itemTitle && deal.itemTitle !== 'Playerok Order' && Number(deal.price) > 0);
+    const cacheState = `${deal.status}:${isCompleteDeal ? 'complete' : 'partial'}`;
+    const lastLoggedState = loggedDeals[deal.id];
+    const alreadyComplete = lastLoggedState === `${deal.status}:complete`;
+    const samePartial = !isCompleteDeal && (lastLoggedState === `${deal.status}:partial` || lastLoggedState === deal.status);
+
+    if ((!forceSync && (alreadyComplete || samePartial)) || batchIds.has(deal.id) || inFlightDealIds.has(deal.id)) {
       result.skipped += 1;
       continue;
     }
 
     batchIds.add(deal.id);
     inFlightDealIds.add(deal.id);
-    pendingDeals.push(deal);
+    pendingDeals.push({ deal, cacheState });
   }
 
   let nextDealIndex = 0;
   const workerCount = Math.min(MAX_CONCURRENT_WEBHOOKS, pendingDeals.length);
   const workers = Array.from({ length: workerCount }, async () => {
     while (nextDealIndex < pendingDeals.length) {
-      const deal = pendingDeals[nextDealIndex++];
+      const { deal, cacheState } = pendingDeals[nextDealIndex++];
       try {
         const res = await fetch(LEDGER_WEBHOOK_URL, {
           method: 'POST',
@@ -268,7 +275,7 @@ async function processDealsPayload(deals, tabId, forceSync) {
         }
 
         const webhookResult = await res.json();
-        loggedDeals[deal.id] = deal.status;
+        loggedDeals[deal.id] = cacheState;
         await persistLoggedDeals(loggedDeals);
         result.accepted += 1;
 

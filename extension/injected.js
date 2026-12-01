@@ -15,6 +15,7 @@
     'DISPUTE'
   ]);
   const MAX_SYNC_PAGES = 1000;
+  const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const originalFetch = window.fetch;
   let lastEmittedHash = '';
   let firstOrdersQuery = null;
@@ -43,9 +44,14 @@
     return String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
   }
 
+  function isValidUuid(value) {
+    return typeof value === 'string' && UUID_REGEX.test(value.trim());
+  }
+
   function recordChatMapping(username, chatId, dealId = null) {
     if (!chatId) return;
     const cleanChatId = String(chatId).trim();
+    if (!isValidUuid(cleanChatId)) return;
     if (dealId && username) {
       const entry = {
         chatId: cleanChatId,
@@ -71,6 +77,46 @@
     return node && typeof node === 'object' ? node : {};
   }
 
+  function readDealAmount(value, cache = {}) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed || !/\d/.test(trimmed)) return NaN;
+      const parsed = Number(trimmed.replace(/[^\d.-]/g, ''));
+      return Number.isFinite(parsed) ? parsed : NaN;
+    }
+    const resolved = resolveNode(value, cache);
+    if (resolved && typeof resolved === 'object' && !Array.isArray(resolved)) {
+      if ('amount' in resolved) return readDealAmount(resolved.amount, cache);
+      if ('value' in resolved) return readDealAmount(resolved.value, cache);
+    }
+    return NaN;
+  }
+
+  function mergeDealEntry(prev, next) {
+    if (!prev) return next;
+    const prevRealTitle = Boolean(prev.itemTitle && prev.itemTitle.toLowerCase() !== 'playerok order');
+    const nextRealTitle = Boolean(next.itemTitle && next.itemTitle.toLowerCase() !== 'playerok order');
+    const nextIsRefunded = next.status === 'REFUNDED';
+    const prevIsRefunded = prev.status === 'REFUNDED';
+    const nextChat = next.chatId && isValidUuid(next.chatId) ? next.chatId : null;
+    const prevChat = prev.chatId && isValidUuid(prev.chatId) ? prev.chatId : null;
+
+    return {
+      ...prev,
+      ...next,
+      id: prev.id || next.id,
+      status: nextIsRefunded ? 'REFUNDED' : (prevIsRefunded ? 'REFUNDED' : (next.status || prev.status)),
+      itemTitle: nextRealTitle ? next.itemTitle : (prevRealTitle ? prev.itemTitle : (next.itemTitle || prev.itemTitle)),
+      price: Number(next.price) > 0 ? next.price : prev.price,
+      rawPrice: Number(next.rawPrice) > 0 ? next.rawPrice : prev.rawPrice,
+      buyerUsername: next.buyerUsername || prev.buyerUsername || null,
+      chatId: nextChat || prevChat || null,
+      credentials: next.credentials || prev.credentials || null,
+      timestamp: prev.timestamp || next.timestamp
+    };
+  }
+
   function toLedgerDeal(deal, cache = {}) {
     const status = String(deal.status || '').toUpperCase();
     if (
@@ -92,7 +138,8 @@
     const normUser = buyerUsername ? normalizeUsername(buyerUsername) : null;
     const mappedFromDeal = dealChatMap.get(cleanDealId)?.chatId;
     const mappedFromBuyer = normUser ? Array.from(buyerChatMap.get(normUser) || [])[0] : null;
-    const chatId = chat?.id || deal.chatId || mappedFromDeal || mappedFromBuyer || null;
+    const rawChatId = chat?.id || deal.chatId || mappedFromDeal || mappedFromBuyer || null;
+    const chatId = rawChatId && isValidUuid(String(rawChatId)) ? String(rawChatId).trim() : null;
 
     if (chatId) {
       recordChatMapping(buyerUsername, chatId, deal.id);
@@ -102,10 +149,16 @@
       .map((field) => resolveNode(field, cache).value || field?.value)
       .filter(Boolean)
       .join(' : ');
-    const rawPrice = Number(item.price ?? item.rawPrice ?? 0);
-    const netAmountRub = transaction.value !== undefined && transaction.value !== null
-      ? Number(transaction.value)
-      : Number((rawPrice * 0.9).toFixed(2));
+
+    const parsedRawPrice = readDealAmount(item.rawPrice, cache);
+    const parsedPrice = readDealAmount(item.price, cache);
+    const rawPrice = Number.isFinite(parsedRawPrice) && parsedRawPrice > 0
+      ? parsedRawPrice
+      : (Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : 0);
+    const parsedTxValue = readDealAmount(transaction.value, cache);
+    const netAmountRub = Number.isFinite(parsedTxValue) && parsedTxValue > 0
+      ? parsedTxValue
+      : (rawPrice > 0 ? Number((rawPrice * 0.9).toFixed(2)) : 0);
 
     const isRefunded =
       status === 'REFUNDED' ||
@@ -116,15 +169,25 @@
       status === 'CANCELLED' ||
       status === 'CANCELED';
 
+    const rawTitle = (typeof item.name === 'string' && item.name.trim())
+      ? item.name.trim()
+      : ((typeof item.title === 'string' && item.title.trim()) ? item.title.trim() : '');
+    const hasRealTitle = Boolean(rawTitle && rawTitle.toLowerCase() !== 'playerok order');
+    const hasPositivePrice = netAmountRub > 0 || rawPrice > 0;
+
+    if (!isRefunded && !hasRealTitle && !hasPositivePrice) {
+      return null;
+    }
+
     return {
       id: String(deal.id),
       status: isRefunded ? 'REFUNDED' : (status === 'SENT' ? 'IN_PROGRESS' : status),
-      itemTitle: item.name || item.title || 'Playerok Order',
+      itemTitle: rawTitle || 'Playerok Order',
       price: isRefunded ? 0 : netAmountRub,
       currency: 'RUB',
       rawPrice: isRefunded ? 0 : rawPrice,
       buyerUsername,
-      chatId: chatId ? String(chatId) : null,
+      chatId,
       credentials: credentials || null,
       timestamp: deal.createdAt || transaction.createdAt || new Date().toISOString()
     };
@@ -132,9 +195,8 @@
 
   // Deep scan any GraphQL response or cache object for ItemDeal and Chat nodes
   function extractDealsAndChats(value, cache = {}) {
-    const deals = [];
+    const dealsById = new Map();
     const seenObjects = new WeakSet();
-    const seenIds = new Set();
 
     function visit(node) {
       if (!node || typeof node !== 'object' || seenObjects.has(node)) return;
@@ -176,22 +238,22 @@
       }
 
       const deal = toLedgerDeal(node, cache);
-      if (deal && !seenIds.has(deal.id)) {
-        seenIds.add(deal.id);
-        deals.push(deal);
+      if (deal) {
+        const dealKey = String(deal.id).trim().toLowerCase();
+        dealsById.set(dealKey, mergeDealEntry(dealsById.get(dealKey), deal));
       }
 
       Object.values(node).forEach(visit);
     }
 
     visit(value);
-    return deals;
+    return Array.from(dealsById.values());
   }
 
   function emitDeals(deals, forceEmit = false) {
     if (deals.length === 0) return;
     const currentHash = deals
-      .map((deal) => `${deal.id}:${deal.status}:${deal.credentials}:${deal.chatId || ''}`)
+      .map((deal) => `${deal.id}:${deal.status}:${deal.itemTitle || ''}:${deal.price || 0}:${deal.credentials}:${deal.chatId || ''}`)
       .sort()
       .join('|');
 
@@ -209,16 +271,7 @@
     const cache = window.__APOLLO_CLIENT__?.cache?.extract?.();
     if (!cache) return 0;
 
-    // Scan entire Apollo normalized cache for both deals and chat references
-    extractDealsAndChats(cache, cache);
-
-    const deals = Object.keys(cache)
-      .map((key) => {
-        const node = cache[key];
-        return node?.__typename === 'ItemDeal' ? toLedgerDeal(node, cache) : null;
-      })
-      .filter(Boolean);
-
+    const deals = extractDealsAndChats(cache, cache);
     emitDeals(deals, forceEmit);
     return deals.length;
   }
@@ -1989,11 +2042,10 @@
     const chatLinks = Array.from(document.querySelectorAll('a[href*="/chats/"], a[href*="/chat/"]'));
     for (const link of chatLinks) {
       const href = link.getAttribute('href') || link.href || '';
-      const match = href.match(/\/chats?\/([0-9a-zA-Z-]+)/);
+      const match = href.match(/\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
       if (!match) continue;
-      const slug = match[1];
-      const chatId = slug.split('-')[0];
-      if (!/^[0-9a-zA-Z-]{8,64}$/.test(chatId)) continue;
+      const chatId = match[1];
+      if (!isValidUuid(chatId)) continue;
 
       const textNodes = [];
       const walker = document.createTreeWalker(link, NodeFilter.SHOW_TEXT);
@@ -2020,8 +2072,8 @@
         const chatLink = document.querySelector('a[href*="/chats/"], a[href*="/chat/"]');
         if (chatLink) {
           const href = chatLink.getAttribute('href') || chatLink.href || '';
-          const m = href.match(/\/chats?\/([0-9a-zA-Z-]+)/);
-          if (m) dealChatId = m[1].split('-')[0];
+          const m = href.match(/\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+          if (m && isValidUuid(m[1])) dealChatId = m[1];
         }
 
         const userLink = document.querySelector('a[href*="/user/"], a[href*="/profile/"]');
