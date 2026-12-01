@@ -1,128 +1,248 @@
 import { NextRequest, NextResponse } from "next/server"
 import { headers } from "next/headers"
+import { eq } from "drizzle-orm"
 import { auth } from "@/lib/auth"
-import { saveEpicSession, saveDeviceAuth } from "@/lib/epic-sessions"
-import { getEpicVBucksBalance } from "@/lib/epic-balance"
-import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { db } from "@/lib/db"
 import { entries } from "@/lib/db/schema"
-import { eq } from "drizzle-orm"
+import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
+import { getEpicVBucksBalance } from "@/lib/epic-balance"
+import {
+  ACCOUNT_BASE,
+  getEpicClientBasicToken,
+  isEpicDeviceAuthClientKey,
+  OAUTH_BASE,
+} from "@/lib/epic-clients"
+import { provisionDeviceAuthFromAccessToken } from "@/lib/epic-device-auth"
+import {
+  acquireEpicRefreshLease,
+  clearExpiredEpicAuthLink,
+  getEpicSession,
+  hasUsableEpicSession,
+  releaseEpicRefreshLease,
+  saveEpicSession,
+} from "@/lib/epic-sessions"
 
-const OAUTH_BASE = "https://account-public-service-prod.ol.epicgames.com/account/api/oauth"
-const ACCOUNT_BASE = "https://account-public-service-prod.ol.epicgames.com/account/api/public/account"
-
-async function createDeviceAuth(accountId: string, accessToken: string): Promise<{ deviceId: string; secret: string } | null> {
-  try {
-    const response = await fetch(
-      `${ACCOUNT_BASE}/${encodeURIComponent(accountId)}/deviceAuth`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json",
-        },
-        cache: "no-store",
-      },
-    )
-    if (!response.ok) {
-      const errorText = await response.text()
-      console.error(`[Epic] Device auth creation failed for ${accountId}: HTTP ${response.status}`, errorText)
-      return null
-    }
-    const data = await response.json()
-    if (data.deviceId && data.secret) {
-      console.log(`[Epic] Device auth created for ${accountId}: deviceId=${data.deviceId}`)
-      return { deviceId: data.deviceId, secret: data.secret }
-    }
-    console.error(`[Epic] Device auth response missing deviceId/secret for ${accountId}`, data)
-    return null
-  } catch (error) {
-    console.error(`[Epic] Device auth creation error for ${accountId}`, error)
-    return null
-  }
-}
+export const runtime = "nodejs"
+export const dynamic = "force-dynamic"
 
 export async function POST(request: NextRequest) {
   try {
     const session = await auth.api.getSession({ headers: await headers() })
     if (!session?.user) return NextResponse.json({ status: "error", error: "Unauthorized" }, { status: 401 })
-    const { deviceCode, orderId } = await request.json()
-    if (!deviceCode || !Number.isInteger(Number(orderId))) {
-      return NextResponse.json({ status: "error", error: "Missing device code or order ID" }, { status: 400 })
-    }
-    const basicToken = process.env.EPIC_BASIC_TOKEN
-    if (!basicToken) return NextResponse.json({ status: "error", error: "Epic authentication is not configured" }, { status: 500 })
 
-    const tokenResponse = await fetch(`${OAUTH_BASE}/token`, {
-      method: "POST",
-      headers: { Authorization: `Basic ${basicToken}`, "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ grant_type: "device_code", device_code: deviceCode }),
-      cache: "no-store",
-    })
-    const tokenData = await tokenResponse.json()
-    if (!tokenResponse.ok) {
-      const errorCode = String(tokenData.errorCode || tokenData.error || "")
-      if (errorCode.includes("authorization_pending") || errorCode.includes("authorization_pending".replaceAll("_", "-"))) {
+    const body = await request.json().catch(() => null)
+    const numericOrderId = Number(body?.orderId)
+    if (!Number.isInteger(numericOrderId) || numericOrderId <= 0) {
+      return NextResponse.json({ status: "error", error: "Missing order ID" }, { status: 400 })
+    }
+
+    const switchBasicToken = getEpicClientBasicToken("switch")
+    if (!switchBasicToken) {
+      return NextResponse.json({ status: "error", error: "Epic authentication is not configured" }, { status: 500 })
+    }
+
+    await ensureOrderTrackingSchema()
+
+    const existing = await getEpicSession(numericOrderId)
+    const leaseId = crypto.randomUUID()
+    let leased: Awaited<ReturnType<typeof acquireEpicRefreshLease>> | null = null
+
+    if (existing) {
+      leased = await acquireEpicRefreshLease(numericOrderId, leaseId, 20_000)
+      if (!leased) {
         return NextResponse.json({ status: "pending" })
       }
-      if (errorCode.includes("slow_down")) return NextResponse.json({ status: "pending" })
-      return NextResponse.json({ status: "error", error: "Epic authorization was not completed" }, { status: 400 })
-    }
-    if (
-      typeof tokenData.account_id !== "string" ||
-      !tokenData.account_id ||
-      typeof tokenData.access_token !== "string" ||
-      !tokenData.access_token ||
-      typeof tokenData.refresh_token !== "string" ||
-      !tokenData.refresh_token.trim()
-    ) {
-      console.error("[Epic] Device authorization response did not contain a complete refreshable session")
-      return NextResponse.json({
-        status: "error",
-        error: "Epic did not provide a refresh token. This account was not saved; try authorizing it again.",
-      }, { status: 502 })
     }
 
-    const profileResponse = await fetch(`${ACCOUNT_BASE}/${encodeURIComponent(tokenData.account_id)}`, {
-      headers: { Authorization: `Bearer ${tokenData.access_token}` },
-      cache: "no-store",
-    })
-    const profileData = await profileResponse.json()
-    const numericOrderId = Number(orderId)
-
-    // Create device auth credentials for persistent access
-    const deviceAuth = await createDeviceAuth(tokenData.account_id, tokenData.access_token)
-
-    await saveEpicSession({
-      orderId: numericOrderId,
-      accountId: tokenData.account_id,
-      displayName: profileData.displayName || tokenData.displayName || "Epic account",
-      accessToken: tokenData.access_token,
-      refreshToken: tokenData.refresh_token,
-      expiresIn: tokenData.expires_in,
-      deviceAuthId: deviceAuth?.deviceId,
-      deviceAuthSecret: deviceAuth?.secret,
-    })
-
-    let vbucksBefore: number | undefined
-    let balanceWarning: string | undefined
     try {
-      await ensureOrderTrackingSchema()
-      const balance = await getEpicVBucksBalance(tokenData.account_id, tokenData.access_token)
-      vbucksBefore = balance.totalVBucks
-      await db.update(entries).set({ vbucksBefore }).where(eq(entries.id, numericOrderId))
-    } catch (error) {
-      console.error(`[Epic] Could not record starting VBucks balance for order ${numericOrderId}`, error)
-      balanceWarning = "Epic account connected, but the starting VBucks balance could not be saved."
+      const bodyDeviceCode =
+        typeof body?.deviceCode === "string" && body.deviceCode.trim() ? body.deviceCode.trim() : null
+
+      if (bodyDeviceCode && leased?.authDeviceCode && leased.authDeviceCode !== bodyDeviceCode) {
+        return NextResponse.json({ status: "superseded" })
+      }
+
+      if (bodyDeviceCode && hasUsableEpicSession(leased) && !leased?.authLink && !leased?.authDeviceCode) {
+        return NextResponse.json({
+          status: "completed",
+          displayName: leased?.displayName || "Epic account",
+          accountId: leased?.accountId ?? undefined,
+          deviceAuth: isEpicDeviceAuthClientKey(leased?.deviceAuthClient) ? "created" : "legacy",
+          deviceAuthClient: isEpicDeviceAuthClientKey(leased?.deviceAuthClient) ? leased.deviceAuthClient : null,
+        })
+      }
+
+      const resolvedDeviceCode = bodyDeviceCode || leased?.authDeviceCode || null
+      if (!resolvedDeviceCode) {
+        if (hasUsableEpicSession(leased) && !leased?.authLink) {
+          return NextResponse.json({
+            status: "completed",
+            displayName: leased?.displayName || "Epic account",
+            accountId: leased?.accountId ?? undefined,
+            deviceAuth: isEpicDeviceAuthClientKey(leased?.deviceAuthClient) ? "created" : "legacy",
+            deviceAuthClient: isEpicDeviceAuthClientKey(leased?.deviceAuthClient) ? leased.deviceAuthClient : null,
+          })
+        }
+        return NextResponse.json({
+          status: "expired",
+          error: "Epic auth link expired. Generate a new link.",
+        })
+      }
+
+      let tokenResponse: Response
+      try {
+        tokenResponse = await fetch(`${OAUTH_BASE}/token`, {
+          method: "POST",
+          headers: {
+            Authorization: `Basic ${switchBasicToken}`,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({ grant_type: "device_code", device_code: resolvedDeviceCode }),
+          cache: "no-store",
+        })
+      } catch {
+        return NextResponse.json({ status: "pending", transientError: true })
+      }
+
+      const tokenRaw = await tokenResponse.text()
+      let tokenData: Record<string, unknown> = {}
+      try {
+        tokenData = tokenRaw ? (JSON.parse(tokenRaw) as Record<string, unknown>) : {}
+      } catch {
+        /* Epic may return non-JSON upstream responses */
+      }
+
+      if (!tokenResponse.ok) {
+        const errorCode = String(tokenData.errorCode || tokenData.error || "").toLowerCase()
+        if (errorCode.includes("authorization_pending") || errorCode.includes("authorization-pending")) {
+          return NextResponse.json({ status: "pending" })
+        }
+        if (errorCode.includes("slow_down")) {
+          return NextResponse.json({ status: "pending", slowDown: true })
+        }
+        if (tokenResponse.status >= 500 || tokenResponse.status === 429) {
+          return NextResponse.json({ status: "pending", transientError: true })
+        }
+
+        await clearExpiredEpicAuthLink(numericOrderId, resolvedDeviceCode)
+        return NextResponse.json({
+          status: "expired",
+          error:
+            (typeof tokenData.errorMessage === "string" && tokenData.errorMessage) ||
+            "Epic authorization link expired. Generate a new one.",
+        })
+      }
+
+      if (
+        typeof tokenData.account_id !== "string" ||
+        !tokenData.account_id ||
+        typeof tokenData.access_token !== "string" ||
+        !tokenData.access_token
+      ) {
+        console.error("[Epic] Device authorization response missing account_id or access_token")
+        return NextResponse.json(
+          {
+            status: "error",
+            error: "Epic did not return an authenticated account session. Try authorizing again.",
+          },
+          { status: 502 },
+        )
+      }
+
+      let displayName = typeof tokenData.displayName === "string" ? tokenData.displayName : "Epic account"
+      try {
+        const profileResponse = await fetch(`${ACCOUNT_BASE}/${encodeURIComponent(tokenData.account_id)}`, {
+          headers: { Authorization: `Bearer ${tokenData.access_token}` },
+          cache: "no-store",
+        })
+        if (profileResponse.ok) {
+          const profileData = (await profileResponse.json()) as { displayName?: string }
+          if (profileData?.displayName) displayName = profileData.displayName
+        }
+      } catch {
+        // Non-fatal; fallback to displayName from tokenData
+      }
+
+      const provisioned = await provisionDeviceAuthFromAccessToken(
+        tokenData.account_id,
+        tokenData.access_token,
+      )
+
+      let activeAccessToken = tokenData.access_token
+      if (provisioned) {
+        await saveEpicSession({
+          orderId: numericOrderId,
+          accountId: tokenData.account_id,
+          displayName,
+          accessToken: provisioned.accessToken,
+          refreshToken: provisioned.refreshToken,
+          expiresIn: provisioned.expiresIn,
+          tokenClient: provisioned.tokenClient,
+          deviceAuthId: provisioned.deviceAuthId,
+          deviceAuthSecret: provisioned.deviceAuthSecret,
+          deviceAuthClient: provisioned.deviceAuthClient,
+        })
+        activeAccessToken = provisioned.accessToken
+      } else {
+        if (typeof tokenData.refresh_token !== "string" || !tokenData.refresh_token.trim()) {
+          console.error("[Epic] Device authorization response did not contain a refreshable session and deviceAuth provisioning failed")
+          return NextResponse.json(
+            {
+              status: "error",
+              error: "Epic did not provide a refresh token. This account was not saved; try authorizing it again.",
+            },
+            { status: 502 },
+          )
+        }
+
+        await saveEpicSession({
+          orderId: numericOrderId,
+          accountId: tokenData.account_id,
+          displayName,
+          accessToken: tokenData.access_token,
+          refreshToken: tokenData.refresh_token,
+          expiresIn: typeof tokenData.expires_in === "number" ? tokenData.expires_in : undefined,
+          tokenClient: "switch",
+          deviceAuthId: null,
+          deviceAuthSecret: null,
+          deviceAuthClient: null,
+        })
+      }
+
+      let vbucksBefore: number | undefined
+      let balanceWarning: string | undefined
+      try {
+        let balance
+        try {
+          balance = await getEpicVBucksBalance(tokenData.account_id, activeAccessToken)
+        } catch (primaryBalanceError) {
+          if (provisioned && activeAccessToken !== tokenData.access_token) {
+            balance = await getEpicVBucksBalance(tokenData.account_id, tokenData.access_token)
+          } else {
+            throw primaryBalanceError
+          }
+        }
+        vbucksBefore = balance.totalVBucks
+        await db.update(entries).set({ vbucksBefore }).where(eq(entries.id, numericOrderId))
+      } catch (error) {
+        console.error(`[Epic] Could not record starting VBucks balance for order ${numericOrderId}`, error)
+        balanceWarning = "Epic account connected, but the starting VBucks balance could not be saved."
+      }
+
+      return NextResponse.json({
+        status: "completed",
+        displayName,
+        accountId: tokenData.account_id,
+        vbucksBefore,
+        balanceWarning,
+        deviceAuth: provisioned ? "created" : "failed",
+        deviceAuthClient: provisioned?.deviceAuthClient ?? null,
+      })
+    } finally {
+      if (leased) {
+        await releaseEpicRefreshLease(numericOrderId, leaseId).catch(() => {})
+      }
     }
-    return NextResponse.json({
-      status: "completed",
-      displayName: profileData.displayName || tokenData.displayName,
-      accountId: tokenData.account_id,
-      vbucksBefore,
-      balanceWarning,
-      deviceAuth: deviceAuth ? "created" : "failed",
-    })
   } catch (error) {
     console.error("[v0] Epic authorization status failed:", error)
     return NextResponse.json({ status: "error", error: "Unable to check Epic authorization" }, { status: 500 })

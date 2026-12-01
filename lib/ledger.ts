@@ -1,6 +1,7 @@
 import { db } from "@/lib/db"
 import { entries, withdrawals, feeConfig, presets, epicOrderSessions, botSettings } from "@/lib/db/schema"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
+import { isEpicDeviceAuthClientKey } from "@/lib/epic-clients"
 import { desc, eq } from "drizzle-orm"
 
 const DEFAULT_PRESETS = [
@@ -26,7 +27,7 @@ export async function getLedger() {
     db.select().from(withdrawals).orderBy(desc(withdrawals.createdAt)),
     db.select().from(feeConfig),
     presetRows.length === 0 ? db.select().from(presets) : Promise.resolve(presetRows),
-    db.select({ orderId: epicOrderSessions.orderId, displayName: epicOrderSessions.displayName, accountId: epicOrderSessions.accountId, authLink: epicOrderSessions.authLink, authLinkExpiresAt: epicOrderSessions.authLinkExpiresAt, authUserCode: epicOrderSessions.authUserCode, refreshToken: epicOrderSessions.refreshToken, accessToken: epicOrderSessions.accessToken, deviceAuthId: epicOrderSessions.deviceAuthId, deviceAuthSecret: epicOrderSessions.deviceAuthSecret, updatedAt: epicOrderSessions.updatedAt, expiresAt: epicOrderSessions.expiresAt }).from(epicOrderSessions),
+    db.select({ orderId: epicOrderSessions.orderId, displayName: epicOrderSessions.displayName, accountId: epicOrderSessions.accountId, authLink: epicOrderSessions.authLink, authLinkExpiresAt: epicOrderSessions.authLinkExpiresAt, authUserCode: epicOrderSessions.authUserCode, authDeviceCode: epicOrderSessions.authDeviceCode, refreshToken: epicOrderSessions.refreshToken, accessToken: epicOrderSessions.accessToken, deviceAuthId: epicOrderSessions.deviceAuthId, deviceAuthSecret: epicOrderSessions.deviceAuthSecret, deviceAuthClient: epicOrderSessions.deviceAuthClient, updatedAt: epicOrderSessions.updatedAt, expiresAt: epicOrderSessions.expiresAt }).from(epicOrderSessions),
     db.select().from(botSettings).where(eq(botSettings.id, 1)).limit(1),
   ])
   const botSettingsRow = botSettingsRows[0]
@@ -91,6 +92,13 @@ export async function getLedger() {
       refreshTokenStored: Boolean(session.refreshToken),
       accessTokenStored: Boolean(session.accessToken),
       deviceAuthStored: Boolean(session.deviceAuthId && session.deviceAuthSecret && session.accountId),
+      persistentDeviceAuth: Boolean(
+        session.deviceAuthId &&
+          session.deviceAuthSecret &&
+          session.accountId &&
+          isEpicDeviceAuthClientKey(session.deviceAuthClient),
+      ),
+      authDeviceCodeStored: Boolean(session.authDeviceCode),
       tokenUpdatedAt: session.updatedAt?.toISOString(),
       tokenExpiresAt: session.expiresAt?.toISOString(),
     })),

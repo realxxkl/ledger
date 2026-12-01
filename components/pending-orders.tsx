@@ -1,6 +1,6 @@
 "use client"
 
-import { FormEvent, useEffect, useRef, useState } from "react"
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react"
 import Link from "next/link"
 import { Check, LoaderCircle, MessageCircle, PackageCheck, Plus, RefreshCw, Search } from "lucide-react"
 import type { Entry } from "@/lib/types"
@@ -245,6 +245,52 @@ function OrderSuccessCelebration({ title, description }: { title: string; descri
   )
 }
 
+type EpicSessionInfo = {
+  orderId: string
+  displayName: string
+  accountId?: string
+  refreshTokenStored?: boolean
+  accessTokenStored?: boolean
+  deviceAuthStored?: boolean
+  persistentDeviceAuth?: boolean
+  authDeviceCodeStored?: boolean
+  tokenUpdatedAt?: string
+  tokenExpiresAt?: string
+  authLink?: string
+  authLinkExpiresAt?: string
+  authUserCode?: string
+}
+
+type AuthLinkEntry = {
+  url: string
+  expiresAt: number
+  createdAt?: number
+}
+
+function isConnectedEpicSession(session: EpicSessionInfo) {
+  return Boolean(session.accessTokenStored || session.refreshTokenStored || session.deviceAuthStored)
+}
+
+function buildInitialAuthLinks(sessions?: EpicSessionInfo[]): Record<number, AuthLinkEntry> {
+  const currentNow = Date.now()
+  return Object.fromEntries(
+    (sessions ?? [])
+      .filter(
+        (session) =>
+          session.authLink &&
+          session.authLinkExpiresAt &&
+          new Date(session.authLinkExpiresAt).getTime() > currentNow,
+      )
+      .map((session) => [
+        Number(session.orderId),
+        {
+          url: session.authLink!,
+          expiresAt: new Date(session.authLinkExpiresAt!).getTime(),
+        },
+      ]),
+  )
+}
+
 export function PendingOrders({
   entries,
   presets,
@@ -256,19 +302,7 @@ export function PendingOrders({
   entries: Entry[]
   presets: { id: string; name: string; cost: number }[]
   feeConfig: Record<string, { name: string; percent: number; flat: number }>
-  epicSessions?: {
-    orderId: string
-    displayName: string
-    accountId?: string
-    refreshTokenStored?: boolean
-    accessTokenStored?: boolean
-    deviceAuthStored?: boolean
-    tokenUpdatedAt?: string
-    tokenExpiresAt?: string
-    authLink?: string
-    authLinkExpiresAt?: string
-    authUserCode?: string
-  }[]
+  epicSessions?: EpicSessionInfo[]
   onChange: () => void | Promise<unknown>
   focusedOrderId?: string
 }) {
@@ -294,7 +328,6 @@ export function PendingOrders({
   const [exchangeBusyOrderId, setExchangeBusyOrderId] = useState<string | null>(null)
   const [fortniteBusyOrderId, setFortniteBusyOrderId] = useState<string | null>(null)
   const [generatingAuthLinkOrderId, setGeneratingAuthLinkOrderId] = useState<string | null>(null)
-  const activeAuthOrderIdRef = useRef<string | null>(null)
   const [expiredAuthLinks, setExpiredAuthLinks] = useState<Record<number, boolean>>({})
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState<(typeof ORDER_STATUS_OPTIONS)[number]>("In Progress")
@@ -311,44 +344,129 @@ export function PendingOrders({
   const [sendingMessages, setSendingMessages] = useState(false)
   const [messageSendError, setMessageSendError] = useState("")
   const [messageSendResults, setMessageSendResults] = useState<PlayerokMessageResult[]>([])
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => {
-      window.clearInterval(timer)
-      if (celebrationTimer.current !== null) window.clearTimeout(celebrationTimer.current)
-    }
-  }, [])
-  useEffect(() => {
-    const savedSessions = epicSessions ?? []
-    setEpicAccounts(Object.fromEntries(savedSessions.filter((session) => session.accessTokenStored).map((session) => [Number(session.orderId), session.displayName])))
-    setAuthUserCodes(Object.fromEntries(savedSessions.filter((session) => session.authUserCode).map((session) => [Number(session.orderId), session.authUserCode!])))
-    const expiredSessions = savedSessions.filter((session) => session.authLink && session.authLinkExpiresAt && new Date(session.authLinkExpiresAt).getTime() <= Date.now())
-    setExpiredAuthLinks(Object.fromEntries(expiredSessions.map((session) => [Number(session.orderId), true])))
-    setAuthLinks(Object.fromEntries(
-      savedSessions
-        .filter((session) => session.authLink && session.authLinkExpiresAt && new Date(session.authLinkExpiresAt).getTime() > Date.now())
-        .map((session) => [Number(session.orderId), { url: session.authLink!, expiresAt: new Date(session.authLinkExpiresAt!).getTime() }]),
-    ))
-  }, [epicSessions])
   const [authError, setAuthError] = useState("")
   const [balanceWarning, setBalanceWarning] = useState("")
   const [balanceSyncError, setBalanceSyncError] = useState("")
   const [refreshingBalanceOrderId, setRefreshingBalanceOrderId] = useState<string | null>(null)
   const [epicAccounts, setEpicAccounts] = useState<Record<number, string>>(
-    () => Object.fromEntries((epicSessions ?? []).filter((session) => session.accessTokenStored).map((session) => [Number(session.orderId), session.displayName])),
+    () =>
+      Object.fromEntries(
+        (epicSessions ?? [])
+          .filter((session) => isConnectedEpicSession(session))
+          .map((session) => [Number(session.orderId), session.displayName]),
+      ),
   )
-  const [authLinks, setAuthLinks] = useState<Record<number, { url: string; expiresAt: number }>>(
-    () => Object.fromEntries((epicSessions ?? []).filter((session) => session.authLink && session.authLinkExpiresAt && new Date(session.authLinkExpiresAt).getTime() > Date.now()).map((session) => [Number(session.orderId), { url: session.authLink!, expiresAt: new Date(session.authLinkExpiresAt!).getTime() }])),
+  const [authLinks, setAuthLinks] = useState<Record<number, AuthLinkEntry>>(
+    () => buildInitialAuthLinks(epicSessions),
   )
+  const authLinksRef = useRef<Record<number, AuthLinkEntry>>(authLinks)
+  const authDeviceCodesRef = useRef<Record<number, string>>({})
+  const pollingInFlightRef = useRef<Set<number>>(new Set())
+  const slowDownUntilRef = useRef<Record<number, number>>({})
+  const mountedRef = useRef(true)
+  const onChangeRef = useRef(onChange)
+
   useEffect(() => {
-    const expiredIds = Object.entries(authLinks).filter(([, link]) => link.expiresAt <= now).map(([id]) => Number(id))
+    onChangeRef.current = onChange
+  }, [onChange])
+
+  useEffect(() => {
+    authLinksRef.current = authLinks
+  }, [authLinks])
+
+  useEffect(() => {
+    mountedRef.current = true
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => {
+      mountedRef.current = false
+      window.clearInterval(timer)
+      if (celebrationTimer.current !== null) window.clearTimeout(celebrationTimer.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    const savedSessions = epicSessions ?? []
+    setEpicAccounts(
+      Object.fromEntries(
+        savedSessions
+          .filter((session) => isConnectedEpicSession(session))
+          .map((session) => [Number(session.orderId), session.displayName]),
+      ),
+    )
+    setAuthUserCodes(
+      Object.fromEntries(
+        savedSessions
+          .filter((session) => session.authUserCode)
+          .map((session) => [Number(session.orderId), session.authUserCode!]),
+      ),
+    )
+    const currentNow = Date.now()
+    setExpiredAuthLinks((current) => {
+      const next = { ...current }
+      for (const session of savedSessions) {
+        const numericId = Number(session.orderId)
+        const expiresAtMs = session.authLinkExpiresAt ? new Date(session.authLinkExpiresAt).getTime() : 0
+        if (session.authLink && expiresAtMs > currentNow) {
+          next[numericId] = false
+        } else if (session.authLink && expiresAtMs > 0 && expiresAtMs <= currentNow) {
+          next[numericId] = true
+        }
+      }
+      return next
+    })
+    setAuthLinks((current) => {
+      const next: Record<number, AuthLinkEntry> = { ...current }
+      for (const session of savedSessions) {
+        const numericId = Number(session.orderId)
+        const existing = current[numericId]
+        const serverExpiresAt = session.authLinkExpiresAt ? new Date(session.authLinkExpiresAt).getTime() : 0
+
+        if (session.authLink && serverExpiresAt > currentNow) {
+          if (existing && existing.expiresAt > serverExpiresAt + 5000 && existing.url !== session.authLink) {
+            continue
+          }
+          next[numericId] = {
+            url: session.authLink,
+            expiresAt: serverExpiresAt,
+            createdAt: existing?.createdAt,
+          }
+        } else if (existing) {
+          const tokenUpdatedAtMs = session.tokenUpdatedAt ? new Date(session.tokenUpdatedAt).getTime() : 0
+          const completedAfterCreation =
+            isConnectedEpicSession(session) &&
+            !session.authLink &&
+            (!existing.createdAt || tokenUpdatedAtMs > existing.createdAt + 2000)
+          const explicitlyExpiredOnServer =
+            Boolean(session.authLink) && serverExpiresAt > 0 && serverExpiresAt <= currentNow && !existing.createdAt
+          if (completedAfterCreation || explicitlyExpiredOnServer) {
+            delete next[numericId]
+          }
+        }
+      }
+      authLinksRef.current = next
+      return next
+    })
+  }, [epicSessions])
+
+  useEffect(() => {
+    const expiredIds = Object.entries(authLinks)
+      .filter(([, link]) => link.expiresAt <= now)
+      .map(([id]) => Number(id))
     if (expiredIds.length === 0) return
+    expiredIds.forEach((id) => {
+      delete authDeviceCodesRef.current[id]
+      delete slowDownUntilRef.current[id]
+    })
     setAuthLinks((current) => {
       const next = { ...current }
       expiredIds.forEach((id) => delete next[id])
+      authLinksRef.current = next
       return next
     })
-    setExpiredAuthLinks((current) => ({ ...current, ...Object.fromEntries(expiredIds.map((id) => [id, true])) }))
+    setExpiredAuthLinks((current) => ({
+      ...current,
+      ...Object.fromEntries(expiredIds.map((id) => [id, true])),
+    }))
   }, [authLinks, now])
   const [exchangeLinks, setExchangeLinks] = useState<Record<number, string>>({})
   const [fortniteLoginLinks, setFortniteLoginLinks] = useState<Record<number, string>>({})
@@ -390,7 +508,7 @@ export function PendingOrders({
     }
   }
 
-  function showCelebration(orderId: string, type: "account" | "completed") {
+  const showCelebration = useCallback((orderId: string, type: "account" | "completed") => {
     setCelebration({ orderId, type })
     setCelebrationCollapsing(false)
     if (celebrationTimer.current !== null) window.clearTimeout(celebrationTimer.current)
@@ -402,7 +520,117 @@ export function PendingOrders({
         celebrationTimer.current = null
       }, 360)
     }, 2600)
-  }
+  }, [])
+
+  const hasActiveAuthLinks = Object.values(authLinks).some((link) => link.expiresAt > now)
+
+  useEffect(() => {
+    if (!hasActiveAuthLinks) return
+
+    let cancelled = false
+
+    async function pollOrder(numericId: number) {
+      if (cancelled || !mountedRef.current) return
+      if (pollingInFlightRef.current.has(numericId)) return
+
+      const entry = authLinksRef.current[numericId]
+      if (!entry || entry.expiresAt <= Date.now()) return
+      if ((slowDownUntilRef.current[numericId] ?? 0) > Date.now()) return
+
+      pollingInFlightRef.current.add(numericId)
+      try {
+        const deviceCode = authDeviceCodesRef.current[numericId]
+        const response = await fetch("/api/epic/status", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            orderId: numericId,
+            ...(deviceCode ? { deviceCode } : {}),
+          }),
+        })
+        if (!response.ok && response.status >= 500) {
+          return
+        }
+        const status = await response.json().catch(() => null)
+        if (!status || cancelled || !mountedRef.current) return
+
+        if (status.status === "pending") {
+          if (status.slowDown) {
+            slowDownUntilRef.current[numericId] = Date.now() + 10_000
+          }
+          return
+        }
+
+        if (status.status === "superseded") {
+          delete authDeviceCodesRef.current[numericId]
+          delete slowDownUntilRef.current[numericId]
+          await onChangeRef.current()
+          return
+        }
+
+        if (status.status === "expired") {
+          delete authDeviceCodesRef.current[numericId]
+          delete slowDownUntilRef.current[numericId]
+          setAuthLinks((current) => {
+            const next = { ...current }
+            delete next[numericId]
+            authLinksRef.current = next
+            return next
+          })
+          setExpiredAuthLinks((current) => ({ ...current, [numericId]: true }))
+          await onChangeRef.current()
+          return
+        }
+
+        if (status.status === "completed") {
+          delete authDeviceCodesRef.current[numericId]
+          delete slowDownUntilRef.current[numericId]
+          setEpicAccounts((current) => ({
+            ...current,
+            [numericId]: status.displayName || "Epic account",
+          }))
+          setBalanceWarning(status.balanceWarning || "")
+          setAuthError("")
+          setAuthLinks((current) => {
+            const next = { ...current }
+            delete next[numericId]
+            authLinksRef.current = next
+            return next
+          })
+          showCelebration(String(numericId), "account")
+          await onChangeRef.current()
+          return
+        }
+
+        if (!response.ok || status.status === "error") {
+          setAuthError(status.error || "Epic authorization was not completed")
+        }
+      } catch {
+        // Transient network error: keep polling until completion or expiration.
+      } finally {
+        pollingInFlightRef.current.delete(numericId)
+      }
+    }
+
+    function pollAllActive() {
+      if (cancelled || !mountedRef.current) return
+      const currentTime = Date.now()
+      for (const [idStr, link] of Object.entries(authLinksRef.current)) {
+        if (link.expiresAt > currentTime) {
+          void pollOrder(Number(idStr))
+        }
+      }
+    }
+
+    const initialTimer = window.setTimeout(pollAllActive, 1500)
+    const intervalId = window.setInterval(pollAllActive, 5000)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(initialTimer)
+      window.clearInterval(intervalId)
+    }
+  }, [hasActiveAuthLinks, showCelebration])
 
   const orders = entries.filter((entry) => {
     if (!entry.u7buyOrderId && !isBotOrderStatus(entry.orderStatus)) return false
@@ -433,8 +661,8 @@ export function PendingOrders({
     const dateOrder = aWaitingTime - bWaitingTime
 
     if (orderSort === "authorized" || orderSort === "unauthorized") {
-      const aAuthorized = Boolean(epicSessions?.some((session) => session.orderId === a.id && session.accessTokenStored))
-      const bAuthorized = Boolean(epicSessions?.some((session) => session.orderId === b.id && session.accessTokenStored))
+      const aAuthorized = Boolean(epicSessions?.some((session) => session.orderId === a.id && isConnectedEpicSession(session)))
+      const bAuthorized = Boolean(epicSessions?.some((session) => session.orderId === b.id && isConnectedEpicSession(session)))
       if (aAuthorized !== bAuthorized) {
         return orderSort === "authorized"
           ? Number(bAuthorized) - Number(aAuthorized)
@@ -656,9 +884,17 @@ export function PendingOrders({
         const result = await response.json().catch(() => null)
         throw new Error(result?.error || "Could not update the order status. Please try again.")
       }
-      if (orderStatus === "Refunded" && activeAuthOrderIdRef.current === order.u7buyOrderId) {
-        activeAuthOrderIdRef.current = null
-        setGeneratingAuthLinkOrderId(null)
+      if (orderStatus === "Refunded") {
+        const numericOrderId = Number(order.id)
+        delete authDeviceCodesRef.current[numericOrderId]
+        delete slowDownUntilRef.current[numericOrderId]
+        setAuthLinks((current) => {
+          if (!current[numericOrderId]) return current
+          const next = { ...current }
+          delete next[numericOrderId]
+          authLinksRef.current = next
+          return next
+        })
       }
       await onChange()
       if (orderStatus === "Completed") showCelebration(order.id, "completed")
@@ -693,11 +929,11 @@ export function PendingOrders({
   }
 
   async function handleGenerateLoginLink(order: Entry) {
-    if (!order.u7buyOrderId) return
+    if (!order.id) return
+    const numericId = Number(order.id)
     setAuthError("")
     setBalanceWarning("")
-    activeAuthOrderIdRef.current = order.u7buyOrderId
-    setGeneratingAuthLinkOrderId(order.u7buyOrderId)
+    setGeneratingAuthLinkOrderId(order.id)
     try {
       const response = await fetch("/api/epic/generate", {
         method: "POST",
@@ -706,64 +942,34 @@ export function PendingOrders({
       })
       const data = await response.json()
       if (!response.ok || !data.verification_uri_complete || !data.device_code) throw new Error(data.error)
-      const expiresInSeconds = Math.min(Math.max(Number(data.expires_in) || 300, 1), 300)
+      const expiresInSeconds = Math.min(Math.max(Number(data.expires_in) || 600, 60), 1800)
       const expiresAt = Date.now() + expiresInSeconds * 1000
-      setExpiredAuthLinks((current) => ({ ...current, [Number(order.id)]: false }))
-      setAuthUserCodes((current) => ({ ...current, [Number(order.id)]: data.user_code }))
-      setAuthLinks((current) => ({ ...current, [Number(order.id)]: { url: data.verification_uri_complete, expiresAt } }))
-      await navigator.clipboard.writeText(data.verification_uri_complete)
-      setCopiedOrderId(order.u7buyOrderId)
-      window.setTimeout(() => setCopiedOrderId(null), 1800)
-      setGeneratingAuthLinkOrderId(null)
-
-      const interval = Math.max(Number(data.interval || 5), 3) * 1000
-      while (Date.now() < expiresAt && activeAuthOrderIdRef.current === order.u7buyOrderId) {
-        await new Promise((resolve) => window.setTimeout(resolve, interval))
-        if (activeAuthOrderIdRef.current !== order.u7buyOrderId) break
-        const statusResponse = await fetch("/api/epic/status", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ orderId: order.id, deviceCode: data.device_code }),
-        })
-        const status = await statusResponse.json()
-        if (activeAuthOrderIdRef.current !== order.u7buyOrderId) break
-        if (status.status === "pending") continue
-        if (!statusResponse.ok || status.status === "error") {
-          throw new Error(status.error || "Epic authorization was not completed")
-        }
-        if (status.status === "completed") {
-          setEpicAccounts((current) => ({ ...current, [Number(order.id)]: status.displayName || "Epic account" }))
-          setBalanceWarning(status.balanceWarning || "")
-          setAuthError("")
-          activeAuthOrderIdRef.current = null
-          setGeneratingAuthLinkOrderId(null)
-          setAuthLinks((current) => {
-            const next = { ...current }
-            delete next[Number(order.id)]
-            return next
-          })
-          showCelebration(order.id, "account")
-          await onChange()
-          break
-        }
+      const createdAt = Date.now()
+      authDeviceCodesRef.current[numericId] = data.device_code
+      delete slowDownUntilRef.current[numericId]
+      setExpiredAuthLinks((current) => ({ ...current, [numericId]: false }))
+      if (data.user_code) {
+        setAuthUserCodes((current) => ({ ...current, [numericId]: data.user_code }))
       }
-      if (activeAuthOrderIdRef.current === order.u7buyOrderId) {
-        activeAuthOrderIdRef.current = null
-        setGeneratingAuthLinkOrderId(null)
-        setAuthLinks((current) => {
-          const next = { ...current }
-          delete next[Number(order.id)]
-          return next
-        })
-        setExpiredAuthLinks((current) => ({ ...current, [Number(order.id)]: true }))
+      setAuthLinks((current) => {
+        const next = {
+          ...current,
+          [numericId]: { url: data.verification_uri_complete, expiresAt, createdAt },
+        }
+        authLinksRef.current = next
+        return next
+      })
+      try {
+        await navigator.clipboard.writeText(data.verification_uri_complete)
+        setCopiedOrderId(order.u7buyOrderId ?? order.id)
+        window.setTimeout(() => setCopiedOrderId(null), 1800)
+      } catch {
+        // Browser clipboard may fail when unfocused; link remains copyable in input.
       }
     } catch (error) {
-      setAuthError(error instanceof Error ? error.message : "Could not complete Epic authorization.")
+      setAuthError(error instanceof Error ? error.message : "Could not generate Epic authorization link.")
     } finally {
-      if (activeAuthOrderIdRef.current === order.u7buyOrderId) {
-        activeAuthOrderIdRef.current = null
-        setGeneratingAuthLinkOrderId(null)
-      }
+      setGeneratingAuthLinkOrderId(null)
     }
   }
 
@@ -1151,10 +1357,25 @@ export function PendingOrders({
                         ? "Order marked refunded. The saved Epic session remains available."
                         : "Order marked complete. The saved Epic session remains available."}
                     </p>
-                  ) : <>
-                  {epicAccounts[Number(order.id)] ? (
+                  ) : (() => {
+                    const numericId = Number(order.id)
+                    const orderSession = epicSessions?.find((session) => session.orderId === order.id)
+                    const savedLink = authLinks[numericId]
+                    const linkIsActive = Boolean(savedLink && savedLink.expiresAt > now)
+                    const isAuthenticated = Boolean(epicAccounts[numericId])
+                    const showCopyTag = copiedOrderId === (order.u7buyOrderId ?? order.id)
+                    return <>
+                  {isAuthenticated ? (
                     <div className="flex flex-wrap items-center gap-3 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                      <span className="inline-flex items-center gap-1.5 border border-primary/50 bg-primary/10 px-2 py-1 text-primary"><Check className="size-3" aria-hidden="true" />Authenticated as {epicAccounts[Number(order.id)]}</span>
+                      <span className="inline-flex items-center gap-1.5 border border-primary/50 bg-primary/10 px-2 py-1 text-primary"><Check className="size-3" aria-hidden="true" />Authenticated as {epicAccounts[numericId]}</span>
+                      {orderSession?.persistentDeviceAuth && (
+                        <span
+                          className="border border-positive/50 bg-positive/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-positive"
+                          title="Persistent mobile device authorization stored"
+                        >
+                          Persistent
+                        </span>
+                      )}
                       {order.vbucksBefore !== undefined && (
                         <span className="inline-flex items-center border border-primary/50 bg-primary/10 px-2 py-1 text-primary">
                           Current balance: {order.vbucksBefore} VBucks
@@ -1169,74 +1390,79 @@ export function PendingOrders({
                         {refreshingBalanceOrderId === order.id && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
                         {order.vbucksBefore === undefined ? "Fetch balance" : "Refresh balance"}
                       </button>
-                      {authUserCodes[Number(order.id)] && <span>User code: {authUserCodes[Number(order.id)]}</span>}
-                      <button type="button" disabled={generatingAuthLinkOrderId === order.u7buyOrderId} onClick={() => handleGenerateLoginLink(order)} className="inline-flex items-center gap-2 border-2 border-border px-3 py-1.5 text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-wait disabled:opacity-60">
-                        {generatingAuthLinkOrderId === order.u7buyOrderId && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+                      {authUserCodes[numericId] && <span>User code: {authUserCodes[numericId]}</span>}
+                      <button type="button" disabled={generatingAuthLinkOrderId === order.id} onClick={() => handleGenerateLoginLink(order)} className="inline-flex items-center gap-2 border-2 border-border px-3 py-1.5 text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-wait disabled:opacity-60">
+                        {generatingAuthLinkOrderId === order.id && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
                         Regenerate auth link
                       </button>
                     </div>
-                  ) : (() => {
-                    const savedLink = authLinks[Number(order.id)]
-                    const linkIsActive = Boolean(savedLink && savedLink.expiresAt > now)
-                    return linkIsActive ? (
-                      <div className="flex w-full max-w-xl gap-2">
-                        <input readOnly value={savedLink.url} className="min-w-0 flex-1 border-2 border-border bg-background px-3 py-1.5 text-[10px] text-muted-foreground outline-none" aria-label={`Epic auth link for order ${order.u7buyOrderId}`} />
-                        <button type="button" disabled={copyingOrderId === order.id} onClick={() => copyOrderLink(order, savedLink.url)} className="inline-flex items-center gap-2 border-2 border-border px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-wait disabled:opacity-60">
-                          {copyingOrderId === order.id && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
-                          {copyingOrderId === order.id ? "Copying…" : copiedOrderId === order.u7buyOrderId ? "Copied" : "Copy"}
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="flex flex-col items-start gap-1">
-                        {(expiredAuthLinks[Number(order.id)] || (savedLink && savedLink.expiresAt <= now)) && <span className="text-[10px] font-bold uppercase tracking-wider text-destructive">Link expired, generate a new one</span>}
-                        <button type="button" disabled={generatingAuthLinkOrderId === order.u7buyOrderId} onClick={() => handleGenerateLoginLink(order)} className="inline-flex items-center gap-2 border-2 border-border px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-wait disabled:opacity-60">
-                          {generatingAuthLinkOrderId === order.u7buyOrderId && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
-                          {generatingAuthLinkOrderId === order.u7buyOrderId ? "Generating…" : "Generate Epic auth link"}
-                        </button>
-                      </div>
-                    )
-                  })()}
-                  {!epicAccounts[Number(order.id)] &&
-                    authLinks[Number(order.id)]?.expiresAt > now &&
-                    authUserCodes[Number(order.id)] && (
+                  ) : linkIsActive ? (
+                    <div className="flex w-full max-w-xl gap-2">
+                      <input readOnly value={savedLink.url} className="min-w-0 flex-1 border-2 border-border bg-background px-3 py-1.5 text-[10px] text-muted-foreground outline-none" aria-label={`Epic auth link for order ${order.u7buyOrderId || order.id}`} />
+                      <button type="button" disabled={copyingOrderId === order.id} onClick={() => copyOrderLink(order, savedLink.url)} className="inline-flex items-center gap-2 border-2 border-border px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-wait disabled:opacity-60">
+                        {copyingOrderId === order.id && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+                        {copyingOrderId === order.id ? "Copying…" : showCopyTag ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-start gap-1">
+                      {(expiredAuthLinks[numericId] || (savedLink && savedLink.expiresAt <= now)) && <span className="text-[10px] font-bold uppercase tracking-wider text-destructive">Link expired, generate a new one</span>}
+                      <button type="button" disabled={generatingAuthLinkOrderId === order.id} onClick={() => handleGenerateLoginLink(order)} className="inline-flex items-center gap-2 border-2 border-border px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-wait disabled:opacity-60">
+                        {generatingAuthLinkOrderId === order.id && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+                        {generatingAuthLinkOrderId === order.id ? "Generating…" : "Generate Epic auth link"}
+                      </button>
+                    </div>
+                  )}
+                  {isAuthenticated && linkIsActive && (
+                    <div className="flex w-full max-w-xl gap-2">
+                      <input readOnly value={savedLink.url} className="min-w-0 flex-1 border-2 border-border bg-background px-3 py-1.5 text-[10px] text-muted-foreground outline-none" aria-label={`Regenerated Epic auth link for order ${order.u7buyOrderId || order.id}`} />
+                      <button type="button" disabled={copyingOrderId === order.id} onClick={() => copyOrderLink(order, savedLink.url)} className="inline-flex items-center gap-2 border-2 border-border px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-wait disabled:opacity-60">
+                        {copyingOrderId === order.id && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+                        {copyingOrderId === order.id ? "Copying…" : showCopyTag ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                  )}
+                  {!isAuthenticated &&
+                    linkIsActive &&
+                    authUserCodes[numericId] && (
                       <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                        Epic verification code: <span className="text-foreground">{authUserCodes[Number(order.id)]}</span>
+                        Epic verification code: <span className="text-foreground">{authUserCodes[numericId]}</span>
                       </p>
                     )}
-                  {epicAccounts[Number(order.id)] && (
+                  {isAuthenticated && (
                     <>
                       <div className="flex w-full max-w-xl gap-2">
                         <input
                           readOnly
-                          value={exchangeLinks[Number(order.id)] || "Generate an exchange code link"}
+                          value={exchangeLinks[numericId] || "Generate an exchange code link"}
                           className="min-w-0 flex-1 border-2 border-border bg-background px-3 py-1.5 text-[10px] text-muted-foreground outline-none"
-                          aria-label={`Epic exchange link for order ${order.u7buyOrderId}`}
+                          aria-label={`Epic exchange link for order ${order.u7buyOrderId || order.id}`}
                         />
                         <button
                           type="button"
-                          onClick={() => copyOrderLink(order, exchangeLinks[Number(order.id)])}
-                          disabled={!exchangeLinks[Number(order.id)] || copyingOrderId === order.id}
+                          onClick={() => copyOrderLink(order, exchangeLinks[numericId])}
+                          disabled={!exchangeLinks[numericId] || copyingOrderId === order.id}
                           className="border-2 border-border px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:opacity-50"
                         >
                           {copyingOrderId === order.id && <LoaderCircle className="mr-1 inline size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
-                          {copyingOrderId === order.id ? "Copying…" : copiedOrderId === order.u7buyOrderId ? "Copied" : "Copy"}
+                          {copyingOrderId === order.id ? "Copying…" : showCopyTag ? "Copied" : "Copy"}
                         </button>
                       </div>
                       <div className="flex w-full max-w-xl gap-2">
                         <input
                           readOnly
-                          value={fortniteLoginLinks[Number(order.id)] || "Generate a Fortnite login link"}
+                          value={fortniteLoginLinks[numericId] || "Generate a Fortnite login link"}
                           className="min-w-0 flex-1 border-2 border-border bg-background px-3 py-1.5 text-[10px] text-muted-foreground outline-none"
-                          aria-label={`Fortnite login link for order ${order.u7buyOrderId}`}
+                          aria-label={`Fortnite login link for order ${order.u7buyOrderId || order.id}`}
                         />
                         <button
                           type="button"
-                          onClick={() => copyOrderLink(order, fortniteLoginLinks[Number(order.id)])}
-                          disabled={!fortniteLoginLinks[Number(order.id)] || copyingOrderId === order.id}
+                          onClick={() => copyOrderLink(order, fortniteLoginLinks[numericId])}
+                          disabled={!fortniteLoginLinks[numericId] || copyingOrderId === order.id}
                           className="border-2 border-border px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:opacity-50"
                         >
                           {copyingOrderId === order.id && <LoaderCircle className="mr-1 inline size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
-                          {copyingOrderId === order.id ? "Copying…" : copiedOrderId === order.u7buyOrderId ? "Copied" : "Copy"}
+                          {copyingOrderId === order.id ? "Copying…" : showCopyTag ? "Copied" : "Copy"}
                         </button>
                       </div>
                       <div className="flex flex-wrap gap-2">
@@ -1251,23 +1477,28 @@ export function PendingOrders({
                       </div>
                     </>
                   )}
-                  </>}
-                  {getOrderStatusGroup(order.orderStatus) === "In Progress" && !epicAccounts[Number(order.id)] && authLinks[Number(order.id)] && authLinks[Number(order.id)].expiresAt > now && (
+                  {getOrderStatusGroup(order.orderStatus) === "In Progress" && linkIsActive && (
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-bold text-primary">
                       <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                      <span role="status" aria-live="polite">Waiting for Epic authorization. Complete the link to continue.</span>
+                      <span role="status" aria-live="polite">
+                        {isAuthenticated
+                          ? "Waiting for Epic re-authorization. Complete the link to replace the saved account."
+                          : "Waiting for Epic authorization. Complete the link to continue."}
+                      </span>
                       <span className="text-[10px] uppercase tracking-wider text-muted-foreground" aria-live="off">
-                        Expires in {formatRemainingTime(authLinks[Number(order.id)].expiresAt - now)}
+                        Expires in {formatRemainingTime(savedLink.expiresAt - now)}
                       </span>
                     </div>
                   )}
+                  </>
+                  })()}
                 </div>}
               </div>
               <div className="flex min-w-0 flex-col items-start gap-3 sm:items-end">
-                <span className={`inline-flex items-center gap-1.5 border px-2 py-1 text-xs font-bold uppercase tracking-wider ${statusTone(getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && session.accessTokenStored))))}`}>
+                <span className={`inline-flex items-center gap-1.5 border px-2 py-1 text-xs font-bold uppercase tracking-wider ${statusTone(getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && isConnectedEpicSession(session)))))}`}>
                   {order.orderStatus === "BOT_PROCESSING" && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
-                  {getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && session.accessTokenStored))) === "Authenticated" && <Check className="size-3" aria-hidden="true" />}
-                  {getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && session.accessTokenStored)))}
+                  {getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && isConnectedEpicSession(session)))) === "Authenticated" && <Check className="size-3" aria-hidden="true" />}
+                  {getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && isConnectedEpicSession(session))))}
                 </span>
                 {focusedOrderId && getOrderStatusGroup(order.orderStatus) === "In Progress" && (
                   <div className="flex flex-wrap gap-2 sm:justify-end">
@@ -1309,9 +1540,7 @@ export function PendingOrders({
                       hasEpicSession={Boolean(
                         epicAccounts[Number(order.id)] ||
                           epicSessions?.some(
-                            (session) =>
-                              session.orderId === order.id &&
-                              (session.accessTokenStored || session.refreshTokenStored || session.deviceAuthStored),
+                            (session) => session.orderId === order.id && isConnectedEpicSession(session),
                           ),
                       )}
                       onChange={onChange}

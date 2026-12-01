@@ -1,7 +1,10 @@
 import { eq } from "drizzle-orm"
 import { db } from "@/lib/db"
 import { entries } from "@/lib/db/schema"
+import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { buildFortniteLoginLink } from "@/lib/bot-status"
+import { isEpicDeviceAuthClientKey } from "@/lib/epic-clients"
+import { ensurePersistentDeviceAuth } from "@/lib/epic-device-auth"
 import { getEpicSession, hasUsableEpicSession } from "@/lib/epic-sessions"
 import { EpicRefreshError, OAUTH_BASE, refreshEpicSession } from "@/lib/epic-refresh"
 
@@ -62,6 +65,8 @@ async function requestExchange(token: string) {
  * refreshing the session proactively or on 401/403 rejection.
  */
 export async function createEpicExchangeCode(orderId: number): Promise<string> {
+  await ensureOrderTrackingSchema()
+
   const account = await getEpicSession(orderId)
   if (!account || !hasUsableEpicSession(account)) {
     throw new EpicExchangeError("No authenticated Epic account for this order", 404)
@@ -183,6 +188,15 @@ export async function createEpicExchangeCode(orderId: number): Promise<string> {
     throw new EpicExchangeError("Epic did not return an exchange code", 502, {
       requiresReauthentication: false,
     })
+  }
+
+  const latest = await getEpicSession(orderId)
+  if (latest?.accountId && latest.accessToken && !isEpicDeviceAuthClientKey(latest.deviceAuthClient)) {
+    try {
+      await ensurePersistentDeviceAuth(orderId)
+    } catch {
+      // Non-fatal opportunistic upgrade; exchange code is already valid.
+    }
   }
 
   return result.data.code

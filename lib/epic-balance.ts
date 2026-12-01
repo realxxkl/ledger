@@ -14,6 +14,13 @@ type EpicProfileResponse = {
   }>
 }
 
+export class EpicBalanceError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+    this.name = "EpicBalanceError"
+  }
+}
+
 export async function getEpicVBucksBalance(accountId: string, accessToken: string) {
   const url = `https://fngw-mcp-gc-livefn.ol.epicgames.com/fortnite/api/game/v2/profile/${encodeURIComponent(accountId)}/client/QueryProfile?profileId=common_core&rvn=-1`
   const response = await fetch(url, {
@@ -25,7 +32,7 @@ export async function getEpicVBucksBalance(accountId: string, accessToken: strin
     body: "{}",
     cache: "no-store",
   })
-  if (!response.ok) throw new Error(`Epic profile query returned HTTP ${response.status}`)
+  if (!response.ok) throw new EpicBalanceError(`Epic profile query returned HTTP ${response.status}`, response.status)
 
   const data = await response.json() as EpicProfileResponse
   const profileItems = data.profileChanges?.[0]?.profile?.items

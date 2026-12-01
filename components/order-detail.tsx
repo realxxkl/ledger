@@ -15,7 +15,11 @@ export function OrderDetail({ orderId }: { orderId: string }) {
   const [savingDate, setSavingDate] = useState(false)
   const [dateError, setDateError] = useState("")
   const order = data?.entries.find((entry) => entry.id === orderId && (entry.u7buyOrderId || isBotOrderStatus(entry.orderStatus)))
-  const sessionExists = data?.epicSessions?.some((session) => session.orderId === orderId && session.accessTokenStored)
+  const sessionExists = data?.epicSessions?.some(
+    (session) =>
+      session.orderId === orderId &&
+      Boolean(session.accessTokenStored || session.refreshTokenStored || session.deviceAuthStored),
+  )
   const orderStatusGroup = getOrderStatusGroup(order?.orderStatus)
   const completed = orderStatusGroup === "Completed"
   const displayedProfit = orderStatusGroup === "In Progress"

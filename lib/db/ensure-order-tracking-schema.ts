@@ -25,6 +25,9 @@ export async function ensureOrderTrackingSchema() {
       ALTER TABLE playerok_session ADD COLUMN IF NOT EXISTS orders_variables text;
       ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS device_auth_id text;
       ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS device_auth_secret text;
+      ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS token_client text;
+      ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS device_auth_client text;
+      ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS auth_device_code text;
       UPDATE entries
       SET waiting_since = date
       WHERE waiting_since IS NULL

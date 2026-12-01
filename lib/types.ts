@@ -75,6 +75,8 @@ export type LedgerData = {
     refreshTokenStored?: boolean
     accessTokenStored?: boolean
     deviceAuthStored?: boolean
+    persistentDeviceAuth?: boolean
+    authDeviceCodeStored?: boolean
     tokenUpdatedAt?: string
     tokenExpiresAt?: string
     authLink?: string
