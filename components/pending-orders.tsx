@@ -5,7 +5,10 @@ import Link from "next/link"
 import { Check, LoaderCircle, MessageCircle, PackageCheck, Plus, RefreshCw, Search } from "lucide-react"
 import type { Entry } from "@/lib/types"
 import { currency, formatWaitingSince } from "@/lib/types"
-import { ConfirmOrderCompletionDialog } from "@/components/confirm-order-completion-dialog"
+import {
+  ConfirmOrderCompletionDialog,
+  type OrderCompletionSubmission,
+} from "@/components/confirm-order-completion-dialog"
 import { BotHandoffPanel } from "@/components/bot-handoff-panel"
 import { ProofViewer } from "@/components/proof-viewer"
 import {
@@ -194,6 +197,12 @@ function normalizeBuyerUsername(username: string) {
   return username.trim().replace(/\s+/g, " ").toLowerCase()
 }
 
+function isPlayerokEntry(entry: Entry) {
+  if (entry.source?.trim().toLowerCase() === "playerok") return true
+  const p = entry.platform?.trim().toLowerCase() ?? ""
+  return p === "po" || p === "playerok"
+}
+
 function formatRemainingTime(milliseconds: number) {
   const seconds = Math.max(0, Math.ceil(milliseconds / 1000))
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
@@ -322,7 +331,11 @@ export function PendingOrders({
   const [error, setError] = useState("")
   const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null)
   const [copyingOrderId, setCopyingOrderId] = useState<string | null>(null)
-  const [celebration, setCelebration] = useState<{ orderId: string; type: "account" | "completed" } | null>(null)
+  const [celebration, setCelebration] = useState<{
+    orderId: string
+    type: "account" | "completed"
+    description?: string
+  } | null>(null)
   const [celebrationCollapsing, setCelebrationCollapsing] = useState(false)
   const celebrationTimer = useRef<number | null>(null)
   const [exchangeBusyOrderId, setExchangeBusyOrderId] = useState<string | null>(null)
@@ -508,8 +521,8 @@ export function PendingOrders({
     }
   }
 
-  const showCelebration = useCallback((orderId: string, type: "account" | "completed") => {
-    setCelebration({ orderId, type })
+  const showCelebration = useCallback((orderId: string, type: "account" | "completed", description?: string) => {
+    setCelebration({ orderId, type, description })
     setCelebrationCollapsing(false)
     if (celebrationTimer.current !== null) window.clearTimeout(celebrationTimer.current)
     celebrationTimer.current = window.setTimeout(() => {
@@ -874,18 +887,48 @@ export function PendingOrders({
     }
   }
 
-  async function handleStatusChange(order: Entry, orderStatus: "Completed" | "Refunded") {
+  async function handleStatusChange(
+    order: Entry,
+    orderStatus: "Completed" | "Refunded",
+    completion?: OrderCompletionSubmission,
+  ): Promise<boolean> {
     setUpdatingOrderId(order.id)
     setUpdatingOrderStatus(orderStatus)
     setError("")
     try {
-      const response = await fetch("/api/entries", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: order.id, orderStatus }),
-      })
+      let response: Response
+      if (orderStatus === "Completed" && completion?.proofFile) {
+        const formData = new FormData()
+        formData.append("id", order.id)
+        formData.append("orderStatus", orderStatus)
+        formData.append("syncPlayerok", String(completion.syncPlayerok))
+        if (completion.completionMessage.trim()) {
+          formData.append("completionMessage", completion.completionMessage.trim())
+        }
+        formData.append("proof", completion.proofFile)
+        response = await fetch("/api/entries", {
+          method: "PATCH",
+          body: formData,
+        })
+      } else {
+        response = await fetch("/api/entries", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: order.id,
+            orderStatus,
+            ...(orderStatus === "Completed" && completion
+              ? {
+                  syncPlayerok: completion.syncPlayerok,
+                  completionMessage: completion.completionMessage.trim() || undefined,
+                }
+              : {}),
+          }),
+        })
+      }
+
+      const result = await response.json().catch(() => null)
       if (!response.ok) {
-        const result = await response.json().catch(() => null)
         throw new Error(result?.error || "Could not update the order status. Please try again.")
       }
       if (orderStatus === "Refunded") {
@@ -901,20 +944,42 @@ export function PendingOrders({
         })
       }
       await onChange()
-      if (orderStatus === "Completed") showCelebration(order.id, "completed")
+      if (orderStatus === "Completed") {
+        const pk = result?.playerok as
+          | { attempted?: boolean; messageSent?: boolean; dealCompleted?: boolean; error?: string | null }
+          | undefined
+        if (pk?.attempted && pk?.error) {
+          setError(`Order marked completed on Ledger, but PlayerOK sync failed: ${pk.error}`)
+        } else if (pk?.attempted && pk?.messageSent && pk?.dealCompleted) {
+          const sentWithShot = Boolean(completion?.proofFile || result?.proofImageUrl || order.proofImageUrl)
+          showCelebration(
+            order.id,
+            "completed",
+            sentWithShot
+              ? "Ledger updated, screenshot + done message sent to buyer, and PlayerOK deal marked complete."
+              : "Ledger updated, done message sent to buyer, and PlayerOK deal marked complete.",
+          )
+        } else {
+          showCelebration(order.id, "completed")
+        }
+      }
+      return true
     } catch (updateError) {
       setError(updateError instanceof Error ? updateError.message : "Could not update the order status. Please try again.")
+      return false
     } finally {
       setUpdatingOrderId(null)
       setUpdatingOrderStatus(null)
     }
   }
 
-  async function confirmCompletion() {
+  async function confirmCompletion(submission: OrderCompletionSubmission) {
     if (!completionConfirmOrder) return
     const order = completionConfirmOrder
-    setCompletionConfirmOrder(null)
-    await handleStatusChange(order, "Completed")
+    const ok = await handleStatusChange(order, "Completed", submission)
+    if (ok) {
+      setCompletionConfirmOrder(null)
+    }
   }
 
   async function handleRefreshBalance(order: Entry) {
@@ -1349,7 +1414,12 @@ export function PendingOrders({
                     <div className="min-h-0 overflow-hidden">
                       <OrderSuccessCelebration
                         title={celebration.type === "account" ? "Account authenticated" : "Order completed"}
-                        description={celebration.type === "account" ? "Epic account verified and securely stored for this order." : "Fulfillment is complete and the final profit is recorded."}
+                        description={
+                          celebration.description ||
+                          (celebration.type === "account"
+                            ? "Epic account verified and securely stored for this order."
+                            : "Fulfillment is complete and the final profit is recorded.")
+                        }
                       />
                     </div>
                   </div>
@@ -1509,7 +1579,10 @@ export function PendingOrders({
                     <button
                       type="button"
                       disabled={updatingOrderId === order.id}
-                      onClick={() => setCompletionConfirmOrder(order)}
+                      onClick={() => {
+                        setError("")
+                        setCompletionConfirmOrder(order)
+                      }}
                       className="border-2 border-primary bg-primary px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
                     >
                         {updatingOrderId === order.id && updatingOrderStatus === "Completed" && <LoaderCircle className="mr-1 inline size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
@@ -1535,7 +1608,10 @@ export function PendingOrders({
                   <p className="mt-1 font-display text-xl font-black text-primary">{currency(orderProfit(order))}</p>
                 </div>
               </div>
-              {(!isTerminalOrderStatus(order.orderStatus) || order.proofImageUrl || order.errorReason) && (
+              {(!isTerminalOrderStatus(order.orderStatus) ||
+                order.proofImageUrl ||
+                order.errorReason ||
+                (isPlayerokEntry(order) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
                 <div className={focusedOrderId ? "flex flex-col gap-3 md:col-span-2" : "flex flex-col gap-3 sm:col-span-2"}>
                   {!isTerminalOrderStatus(order.orderStatus) && (
                     <BotHandoffPanel
@@ -1550,13 +1626,14 @@ export function PendingOrders({
                       onChange={onChange}
                     />
                   )}
-                  {order.proofImageUrl && (
+                  {(order.proofImageUrl ||
+                    (isPlayerokEntry(order) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
                     <ProofViewer
                       proofImageUrl={order.proofImageUrl}
                       orderLabel={order.u7buyOrderId || order.id}
                       vbucksAfter={order.vbucksAfter}
                       orderId={order.id}
-                      isPlayerokOrder={order.source === "playerok" || order.platform === "PO"}
+                      isPlayerokOrder={isPlayerokEntry(order)}
                       playerokMessageSent={order.playerokMessageSent}
                       playerokDealCompleted={order.playerokDealCompleted}
                       playerokDeliveryError={order.playerokDeliveryError}
@@ -1577,8 +1654,15 @@ export function PendingOrders({
       <ConfirmOrderCompletionDialog
         open={Boolean(completionConfirmOrder)}
         orderLabel={completionConfirmOrder?.service ?? "this order"}
-        onCancel={() => setCompletionConfirmOrder(null)}
-        onConfirm={() => void confirmCompletion()}
+        isPlayerokOrder={completionConfirmOrder ? isPlayerokEntry(completionConfirmOrder) : false}
+        existingProofUrl={completionConfirmOrder?.proofImageUrl}
+        submitting={Boolean(completionConfirmOrder && updatingOrderId === completionConfirmOrder.id)}
+        submitError={completionConfirmOrder ? error : ""}
+        onCancel={() => {
+          setError("")
+          setCompletionConfirmOrder(null)
+        }}
+        onConfirm={(submission) => void confirmCompletion(submission)}
       />
     </section>
   )

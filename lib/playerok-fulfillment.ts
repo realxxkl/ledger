@@ -14,6 +14,15 @@ import {
 } from "@/lib/playerok-deal-fetch"
 import { sanitizeUuid, UUID_SQL_REGEX } from "@/lib/playerok-order-utils"
 
+export function isPlayerokOrderRecord(
+  source?: string | null,
+  platform?: string | null,
+): boolean {
+  if (source?.trim().toLowerCase() === "playerok") return true
+  const normalizedPlatform = platform?.trim().toLowerCase() ?? ""
+  return normalizedPlatform === "po" || normalizedPlatform === "playerok"
+}
+
 export const PLAYEROK_COMPLETION_MESSAGE = "Готово ✅"
 export const PLAYEROK_AUTH_MESSAGE =
   "Пожалуйста, подождите немного — я обрабатываю ваше пополнение ⌛\n\nПримечание: из-за высокой нагрузки на систему процесс пополнения может занять до 1 часа."
@@ -356,7 +365,7 @@ export async function sendPlayerokAuthMessage(orderId: number): Promise<Playerok
       .limit(1)
 
     const order = rows[0]
-    if (!order || !(order.source === "playerok" || order.platform === "PO")) {
+    if (!order || !isPlayerokOrderRecord(order.source, order.platform)) {
       return { attempted: false, sent: false, alreadySent: false, chatId: null, error: null }
     }
 
@@ -429,11 +438,15 @@ export async function fulfillOrderOnPlayerok(input: {
   orderId: number
   imageBuffer?: Buffer
   mimeType?: string
+  messageText?: string
+  allowWithoutImage?: boolean
+  forceSendMessage?: boolean
 }): Promise<PlayerokFulfillmentResult> {
   let messageSent = false
   let dealCompleted = false
   let chatId: string | null = null
   let dealId: string | null = null
+  const completionText = (input.messageText ?? PLAYEROK_COMPLETION_MESSAGE).trim() || PLAYEROK_COMPLETION_MESSAGE
 
   try {
     await ensureOrderTrackingSchema()
@@ -473,7 +486,7 @@ export async function fulfillOrderOnPlayerok(input: {
     chatId = sanitizeUuid(order.chatId)
     dealId = (order.externalOrderId || order.u7buyOrderId || "").trim() || null
 
-    const isPlayerok = order.source === "playerok" || order.platform === "PO"
+    const isPlayerok = isPlayerokOrderRecord(order.source, order.platform)
     if (!isPlayerok || !dealId) {
       return {
         attempted: false,
@@ -485,7 +498,7 @@ export async function fulfillOrderOnPlayerok(input: {
       }
     }
 
-    if (messageSent && dealCompleted) {
+    if (messageSent && dealCompleted && !input.forceSendMessage) {
       if (order.playerokDeliveryError) {
         await db
           .update(entries)
@@ -525,7 +538,7 @@ export async function fulfillOrderOnPlayerok(input: {
 
     const errors: string[] = []
 
-    if (!messageSent) {
+    if (!messageSent || Boolean(input.forceSendMessage)) {
       const chatResolution = await resolveOrderPlayerokChatId({
         orderId: input.orderId,
         existingChatId: order.chatId,
@@ -556,7 +569,31 @@ export async function fulfillOrderOnPlayerok(input: {
         }
 
         if (!imgBuffer || !imgMimeType) {
-          errors.push("Proof screenshot not found in storage.")
+          if (input.allowWithoutImage) {
+            try {
+              const msgResult = await sendPlayerokChatMessage({
+                cookieString,
+                chatId,
+                text: completionText,
+                imagesIds: [],
+              })
+              if (!msgResult.ok) {
+                errors.push(`Chat message failed: ${msgResult.error}`)
+              } else {
+                messageSent = true
+                await db
+                  .update(entries)
+                  .set({ playerokMessageSent: true })
+                  .where(eq(entries.id, input.orderId))
+              }
+            } catch (err) {
+              errors.push(
+                `Chat delivery error: ${err instanceof Error ? err.message : "Network error"}`,
+              )
+            }
+          } else {
+            errors.push("Proof screenshot not found in storage.")
+          }
         } else {
           try {
             const formData = new FormData()
@@ -609,7 +646,7 @@ export async function fulfillOrderOnPlayerok(input: {
                 const msgResult = await sendPlayerokChatMessage({
                   cookieString,
                   chatId,
-                  text: PLAYEROK_COMPLETION_MESSAGE,
+                  text: completionText,
                   imagesIds: [uploadedImageId],
                 })
 

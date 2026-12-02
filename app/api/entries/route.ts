@@ -1,8 +1,18 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { db } from "@/lib/db"
-import { botSettings, entries, epicOrderSessions } from "@/lib/db/schema"
+import { botMedia, botSettings, entries, epicOrderSessions } from "@/lib/db/schema"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { hasUsableEpicSession } from "@/lib/epic-sessions"
+import {
+  decodeBase64Image,
+  readUploadedImage,
+  type SupportedImageMimeType,
+  saveBotMedia,
+} from "@/lib/bot-media"
+import {
+  fulfillOrderOnPlayerok,
+  type PlayerokFulfillmentResult,
+} from "@/lib/playerok-fulfillment"
 import {
   isFulfilledOrCompletedStatus,
   isValidCardLast4,
@@ -107,7 +117,70 @@ export async function POST(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
-    const b = await req.json()
+    const contentType = req.headers.get("content-type") ?? ""
+    let b: Record<string, unknown> = {}
+    let decodedImage: { buffer: Buffer; mimeType: SupportedImageMimeType } | null = null
+
+    if (contentType.toLowerCase().includes("multipart/form-data")) {
+      let form: FormData
+      try {
+        form = await req.formData()
+      } catch {
+        throw new HttpError("Invalid multipart form-data payload", 400)
+      }
+
+      for (const [key, value] of form.entries()) {
+        if (typeof value === "string") {
+          b[key] = value
+        }
+      }
+
+      for (const fieldName of ["proof", "screenshot", "file", "image"]) {
+        const candidate = form.get(fieldName)
+        if (candidate instanceof Blob && candidate.size > 0) {
+          try {
+            decodedImage = await readUploadedImage(candidate)
+          } catch (imgErr) {
+            throw new HttpError(
+              imgErr instanceof Error ? imgErr.message : "Invalid proof screenshot",
+              400,
+            )
+          }
+          break
+        }
+      }
+    } else {
+      try {
+        const parsed = await req.json()
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new HttpError("Invalid JSON payload", 400)
+        }
+        b = parsed as Record<string, unknown>
+      } catch (err) {
+        if (err instanceof HttpError) throw err
+        throw new HttpError("Invalid JSON payload", 400)
+      }
+    }
+
+    if (!decodedImage) {
+      const rawProof =
+        typeof b.proofBase64 === "string"
+          ? b.proofBase64
+          : typeof b.proof_base64 === "string"
+            ? b.proof_base64
+            : ""
+      if (rawProof.trim()) {
+        try {
+          decodedImage = decodeBase64Image(rawProof)
+        } catch (imgErr) {
+          throw new HttpError(
+            imgErr instanceof Error ? imgErr.message : "Invalid proof screenshot",
+            400,
+          )
+        }
+      }
+    }
+
     const id = Number(b?.id)
     const orderStatus = b?.orderStatus
     const date = b?.date
@@ -117,8 +190,17 @@ export async function PATCH(req: NextRequest) {
     const hasCardLast4 = Object.prototype.hasOwnProperty.call(b ?? {}, "cardLast4")
     const hasGameLoginLink = Object.prototype.hasOwnProperty.call(b ?? {}, "gameLoginLink")
     const hasErrorReason = Object.prototype.hasOwnProperty.call(b ?? {}, "errorReason")
-    const hasClearError = b?.clearError === true
-    const hasUnlockQueue = b?.unlockQueue === true
+    const hasClearError = b?.clearError === true || b?.clearError === "true"
+    const hasUnlockQueue = b?.unlockQueue === true || b?.unlockQueue === "true"
+    const syncPlayerok = !(
+      b?.syncPlayerok === false ||
+      b?.syncPlayerok === "false" ||
+      b?.syncPlayerok === "0"
+    )
+    const completionMessage =
+      typeof b?.completionMessage === "string" && b.completionMessage.trim()
+        ? b.completionMessage.trim()
+        : undefined
 
     if (!Number.isInteger(id) || id <= 0) {
       return NextResponse.json({ error: "Missing or invalid entry id" }, { status: 400 })
@@ -129,6 +211,7 @@ export async function PATCH(req: NextRequest) {
     if (
       orderStatus === undefined &&
       date === undefined &&
+      !decodedImage &&
       !hasEpicUsername &&
       !hasVbucksAmount &&
       !hasPackCombination &&
@@ -167,139 +250,187 @@ export async function PATCH(req: NextRequest) {
 
     await ensureOrderTrackingSchema()
 
-    const result = await db.transaction(async (tx) => {
-      const current = await tx
-        .select({
-          service: entries.service,
-          orderStatus: entries.orderStatus,
-          orderAmount: entries.orderAmount,
-          orderCost: entries.orderCost,
-          orderFee: entries.orderFee,
-          epicUsername: entries.epicUsername,
-          vbucksAmount: entries.vbucksAmount,
-          packCombination: entries.packCombination,
-          cardLast4: entries.cardLast4,
-          gameLoginLink: entries.gameLoginLink,
-        })
+    let savedProof: { id: string; url: string } | null = null
+    if (decodedImage) {
+      const existingCheck = await db
+        .select({ id: entries.id })
         .from(entries)
         .where(eq(entries.id, id))
         .limit(1)
-
-      if (!current[0]) {
+      if (!existingCheck[0]) {
         throw new HttpError("Order not found", 404)
       }
+      savedProof = await saveBotMedia({
+        orderId: id,
+        kind: "proof",
+        buffer: decodedImage.buffer,
+        mimeType: decodedImage.mimeType,
+      })
+    }
 
-      const updates: Partial<typeof entries.$inferInsert> = {}
-      if (date !== undefined) updates.date = date
-      if (hasEpicUsername) updates.epicUsername = parsedEpicUsername ?? null
-      if (hasVbucksAmount) updates.vbucksAmount = parsedVbucksAmount ?? null
-      if (hasPackCombination) updates.packCombination = parsedPackCombination ?? null
-      if (hasCardLast4) updates.cardLast4 = parsedCardLast4 ?? null
-      if (hasGameLoginLink) updates.gameLoginLink = parsedGameLoginLink ?? null
-      if (hasErrorReason) updates.errorReason = parsedErrorReason ?? null
-      if (hasClearError) {
-        updates.errorReason = null
-        updates.errorImageUrl = null
-      }
+    let result: { queueUnlocked: boolean; markedCompleted: boolean; proofImageUrl: string | null }
+    try {
+      result = await db.transaction(async (tx) => {
+        const current = await tx
+          .select({
+            service: entries.service,
+            orderStatus: entries.orderStatus,
+            orderAmount: entries.orderAmount,
+            orderCost: entries.orderCost,
+            orderFee: entries.orderFee,
+            epicUsername: entries.epicUsername,
+            vbucksAmount: entries.vbucksAmount,
+            packCombination: entries.packCombination,
+            cardLast4: entries.cardLast4,
+            gameLoginLink: entries.gameLoginLink,
+          })
+          .from(entries)
+          .where(eq(entries.id, id))
+          .limit(1)
 
-      if (orderStatus !== undefined) {
-        const trimmedStatus = String(orderStatus).trim()
-        if (trimmedStatus === "READY_FOR_TOPUP") {
-          const epicSessionRows = await tx
-            .select({
-              accountId: epicOrderSessions.accountId,
-              displayName: epicOrderSessions.displayName,
-              accessToken: epicOrderSessions.accessToken,
-              refreshToken: epicOrderSessions.refreshToken,
-              deviceAuthId: epicOrderSessions.deviceAuthId,
-              deviceAuthSecret: epicOrderSessions.deviceAuthSecret,
-            })
-            .from(epicOrderSessions)
-            .where(eq(epicOrderSessions.orderId, id))
-            .limit(1)
-          const epicSession = epicSessionRows[0]
-          const canAutoGenerateLink = hasUsableEpicSession(epicSession)
+        if (!current[0]) {
+          throw new HttpError("Order not found", 404)
+        }
 
-          const resolvedEpicUsername =
-            (hasEpicUsername ? parsedEpicUsername : current[0].epicUsername)?.trim() ||
-            epicSession?.displayName?.trim() ||
-            null
-          const resolvedCardLast4 = hasCardLast4 ? parsedCardLast4 : current[0].cardLast4
-          const resolvedGameLoginLink = hasGameLoginLink ? parsedGameLoginLink : current[0].gameLoginLink
-          const resolvedVbucksAmount = hasVbucksAmount
-            ? parsedVbucksAmount
-            : (current[0].vbucksAmount ?? parseVbucksAmount(current[0].service))
-
-          const missing: string[] = []
-          if (!resolvedEpicUsername) missing.push("Epic username is required")
-          if (!resolvedCardLast4 || !isValidCardLast4(resolvedCardLast4)) {
-            missing.push("Card last 4 digits must be exactly 4 digits")
-          }
-          if (resolvedGameLoginLink) {
-            if (!isValidGameLoginLink(resolvedGameLoginLink)) {
-              missing.push("Valid Epic game login link (http/https) is required")
-            }
-          } else if (!canAutoGenerateLink) {
-            missing.push("Valid Epic game login link (http/https) is required (or connect an Epic session)")
-          }
-          if (!resolvedVbucksAmount || !Number.isSafeInteger(resolvedVbucksAmount) || resolvedVbucksAmount <= 0) {
-            missing.push("Positive V-Bucks amount is required")
-          }
-          if (missing.length > 0) {
-            throw new HttpError(missing.join("; "), 400)
-          }
-
-          updates.orderStatus = "READY_FOR_TOPUP"
-          updates.epicUsername = resolvedEpicUsername!
-          updates.cardLast4 = resolvedCardLast4!
-          updates.gameLoginLink = resolvedGameLoginLink ?? null
-          updates.vbucksAmount = resolvedVbucksAmount!
+        const updates: Partial<typeof entries.$inferInsert> = {}
+        if (date !== undefined) updates.date = date
+        if (savedProof) updates.proofImageUrl = savedProof.url
+        if (hasEpicUsername) updates.epicUsername = parsedEpicUsername ?? null
+        if (hasVbucksAmount) updates.vbucksAmount = parsedVbucksAmount ?? null
+        if (hasPackCombination) updates.packCombination = parsedPackCombination ?? null
+        if (hasCardLast4) updates.cardLast4 = parsedCardLast4 ?? null
+        if (hasGameLoginLink) updates.gameLoginLink = parsedGameLoginLink ?? null
+        if (hasErrorReason) updates.errorReason = parsedErrorReason ?? null
+        if (hasClearError) {
           updates.errorReason = null
           updates.errorImageUrl = null
-        } else if (isFulfilledOrCompletedStatus(trimmedStatus)) {
-          const orderAmount = Number(current[0].orderAmount ?? 0)
-          const orderCost = Number(current[0].orderCost ?? 0)
-          const orderFee = Number(current[0].orderFee ?? 0)
-          updates.orderStatus = trimmedStatus
-          if (orderAmount > 0 || orderCost > 0 || orderFee > 0) {
-            updates.earned = String(orderAmount)
-            updates.paid = String(orderCost)
-            updates.feeAmt = String(orderFee)
-            updates.profit = String(orderAmount - orderCost - orderFee)
-          }
-        } else {
-          updates.orderStatus = trimmedStatus
         }
+
+        if (orderStatus !== undefined) {
+          const trimmedStatus = String(orderStatus).trim()
+          if (trimmedStatus === "READY_FOR_TOPUP") {
+            const epicSessionRows = await tx
+              .select({
+                accountId: epicOrderSessions.accountId,
+                displayName: epicOrderSessions.displayName,
+                accessToken: epicOrderSessions.accessToken,
+                refreshToken: epicOrderSessions.refreshToken,
+                deviceAuthId: epicOrderSessions.deviceAuthId,
+                deviceAuthSecret: epicOrderSessions.deviceAuthSecret,
+              })
+              .from(epicOrderSessions)
+              .where(eq(epicOrderSessions.orderId, id))
+              .limit(1)
+            const epicSession = epicSessionRows[0]
+            const canAutoGenerateLink = hasUsableEpicSession(epicSession)
+
+            const resolvedEpicUsername =
+              (hasEpicUsername ? parsedEpicUsername : current[0].epicUsername)?.trim() ||
+              epicSession?.displayName?.trim() ||
+              null
+            const resolvedCardLast4 = hasCardLast4 ? parsedCardLast4 : current[0].cardLast4
+            const resolvedGameLoginLink = hasGameLoginLink ? parsedGameLoginLink : current[0].gameLoginLink
+            const resolvedVbucksAmount = hasVbucksAmount
+              ? parsedVbucksAmount
+              : (current[0].vbucksAmount ?? parseVbucksAmount(current[0].service))
+
+            const missing: string[] = []
+            if (!resolvedEpicUsername) missing.push("Epic username is required")
+            if (!resolvedCardLast4 || !isValidCardLast4(resolvedCardLast4)) {
+              missing.push("Card last 4 digits must be exactly 4 digits")
+            }
+            if (resolvedGameLoginLink) {
+              if (!isValidGameLoginLink(resolvedGameLoginLink)) {
+                missing.push("Valid Epic game login link (http/https) is required")
+              }
+            } else if (!canAutoGenerateLink) {
+              missing.push("Valid Epic game login link (http/https) is required (or connect an Epic session)")
+            }
+            if (!resolvedVbucksAmount || !Number.isSafeInteger(resolvedVbucksAmount) || resolvedVbucksAmount <= 0) {
+              missing.push("Positive V-Bucks amount is required")
+            }
+            if (missing.length > 0) {
+              throw new HttpError(missing.join("; "), 400)
+            }
+
+            updates.orderStatus = "READY_FOR_TOPUP"
+            updates.epicUsername = resolvedEpicUsername!
+            updates.cardLast4 = resolvedCardLast4!
+            updates.gameLoginLink = resolvedGameLoginLink ?? null
+            updates.vbucksAmount = resolvedVbucksAmount!
+            updates.errorReason = null
+            updates.errorImageUrl = null
+          } else if (isFulfilledOrCompletedStatus(trimmedStatus)) {
+            const orderAmount = Number(current[0].orderAmount ?? 0)
+            const orderCost = Number(current[0].orderCost ?? 0)
+            const orderFee = Number(current[0].orderFee ?? 0)
+            updates.orderStatus = trimmedStatus
+            if (orderAmount > 0 || orderCost > 0 || orderFee > 0) {
+              updates.earned = String(orderAmount)
+              updates.paid = String(orderCost)
+              updates.feeAmt = String(orderFee)
+              updates.profit = String(orderAmount - orderCost - orderFee)
+            }
+          } else {
+            updates.orderStatus = trimmedStatus
+          }
+        }
+
+        if (Object.keys(updates).length > 0) {
+          await tx.update(entries).set(updates).where(eq(entries.id, id))
+        }
+
+        const nextStatus = updates.orderStatus ?? current[0].orderStatus ?? null
+        const shouldUnlockQueue =
+          hasUnlockQueue ||
+          ((current[0].orderStatus === "HOLD_ESCALATION" ||
+            current[0].orderStatus === "USERNAME_MISMATCH") &&
+            nextStatus === "READY_FOR_TOPUP") ||
+          (current[0].orderStatus === "HOLD_ESCALATION" && nextStatus !== "HOLD_ESCALATION")
+
+        if (shouldUnlockQueue) {
+          await tx
+            .update(botSettings)
+            .set({
+              botQueueLocked: false,
+              botLockReason: null,
+              botLockErrorImageUrl: null,
+              botLockOrderId: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(botSettings.id, 1))
+        }
+
+        return {
+          queueUnlocked: shouldUnlockQueue,
+          markedCompleted:
+            orderStatus !== undefined && isFulfilledOrCompletedStatus(String(orderStatus).trim()),
+          proofImageUrl: savedProof?.url ?? null,
+        }
+      })
+    } catch (txErr) {
+      if (savedProof) {
+        await db.delete(botMedia).where(eq(botMedia.id, savedProof.id)).catch(() => {})
       }
+      throw txErr
+    }
 
-      if (Object.keys(updates).length > 0) {
-        await tx.update(entries).set(updates).where(eq(entries.id, id))
-      }
+    let playerok: PlayerokFulfillmentResult | undefined
+    if (result.markedCompleted && syncPlayerok) {
+      playerok = await fulfillOrderOnPlayerok({
+        orderId: id,
+        ...(decodedImage ? { imageBuffer: decodedImage.buffer, mimeType: decodedImage.mimeType } : {}),
+        ...(completionMessage ? { messageText: completionMessage } : {}),
+        allowWithoutImage: true,
+      })
+    }
 
-      const nextStatus = updates.orderStatus ?? current[0].orderStatus ?? null
-      const shouldUnlockQueue =
-        hasUnlockQueue ||
-        ((current[0].orderStatus === "HOLD_ESCALATION" ||
-          current[0].orderStatus === "USERNAME_MISMATCH") &&
-          nextStatus === "READY_FOR_TOPUP") ||
-        (current[0].orderStatus === "HOLD_ESCALATION" && nextStatus !== "HOLD_ESCALATION")
-
-      if (shouldUnlockQueue) {
-        await tx
-          .update(botSettings)
-          .set({
-            botQueueLocked: false,
-            botLockReason: null,
-            botLockErrorImageUrl: null,
-            botLockOrderId: null,
-            updatedAt: new Date(),
-          })
-          .where(eq(botSettings.id, 1))
-      }
-
-      return { queueUnlocked: shouldUnlockQueue }
+    return NextResponse.json({
+      ok: true,
+      queueUnlocked: result.queueUnlocked,
+      proofImageUrl: result.proofImageUrl,
+      ...(playerok ? { playerok } : {}),
     })
-    return NextResponse.json({ ok: true, queueUnlocked: result.queueUnlocked })
   } catch (err) {
     if (err instanceof HttpError) {
       return NextResponse.json({ error: err.message }, { status: err.status })

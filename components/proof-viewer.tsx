@@ -1,7 +1,8 @@
 "use client"
 
-import { useEffect, useRef, useState } from "react"
-import { Check, Copy, Download, Eye, LoaderCircle, Send, X } from "lucide-react"
+import { type ChangeEvent, useEffect, useRef, useState } from "react"
+import { Check, Copy, Download, Eye, ImagePlus, LoaderCircle, Send, X } from "lucide-react"
+import { prepareProofFile } from "@/components/confirm-order-completion-dialog"
 
 async function convertBlobToPng(blob: Blob): Promise<Blob> {
   if (blob.type === "image/png") return blob
@@ -43,7 +44,7 @@ export function ProofViewer({
   playerokDeliveryError,
   onChange,
 }: {
-  proofImageUrl: string
+  proofImageUrl?: string
   orderLabel: string
   vbucksAfter?: number
   orderId?: string
@@ -56,9 +57,11 @@ export function ProofViewer({
   const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "error">("idle")
   const [copyError, setCopyError] = useState("")
   const [sendingToPlayerok, setSendingToPlayerok] = useState(false)
+  const [uploadingProof, setUploadingProof] = useState(false)
   const [playerokActionError, setPlayerokActionError] = useState("")
   const [previewOpen, setPreviewOpen] = useState(false)
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -68,7 +71,7 @@ export function ProofViewer({
   }, [previewOpen])
 
   async function handleCopyImage() {
-    if (copyState === "copying") return
+    if (!proofImageUrl || copyState === "copying") return
     setCopyError("")
 
     if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
@@ -98,21 +101,23 @@ export function ProofViewer({
     }
   }
 
-  const downloadHref = `${proofImageUrl}?download=1`
+  const downloadHref = proofImageUrl ? `${proofImageUrl}?download=1` : undefined
   const playerokDone = Boolean(playerokMessageSent && playerokDealCompleted)
   const playerokStatusText = playerokMessageSent
-    ? "PlayerOK: Proof sent, deal not marked yet"
+    ? "PlayerOK: Message sent, deal not marked yet"
     : playerokDealCompleted
-      ? "PlayerOK: Deal marked, proof not sent"
+      ? "PlayerOK: Deal marked, message not sent"
       : "PlayerOK: Not delivered yet"
 
   async function handleDeliverToPlayerok() {
-    if (!orderId || sendingToPlayerok) return
+    if (!orderId || sendingToPlayerok || uploadingProof) return
     setSendingToPlayerok(true)
     setPlayerokActionError("")
     try {
       const response = await fetch(`/api/orders/${orderId}/playerok-deliver`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allowWithoutImage: !proofImageUrl }),
       })
       const payload = await response.json().catch(() => ({}))
       await onChange?.()
@@ -128,30 +133,86 @@ export function ProofViewer({
     }
   }
 
+  async function handleUploadAndSendProof(event: ChangeEvent<HTMLInputElement>) {
+    const selected = event.target.files?.[0]
+    event.target.value = ""
+    if (!selected || !orderId || uploadingProof || sendingToPlayerok) return
+    setUploadingProof(true)
+    setPlayerokActionError("")
+    try {
+      const prepared = await prepareProofFile(selected)
+      const formData = new FormData()
+      formData.append("proof", prepared)
+      formData.append("allowWithoutImage", "false")
+      const response = await fetch(`/api/orders/${orderId}/playerok-deliver`, {
+        method: "POST",
+        body: formData,
+      })
+      const payload = await response.json().catch(() => ({}))
+      await onChange?.()
+      if (!response.ok || payload?.error) {
+        throw new Error(payload?.error || "Could not upload proof and send to PlayerOK")
+      }
+    } catch (err) {
+      setPlayerokActionError(
+        err instanceof Error ? err.message : "Could not upload proof and send to PlayerOK",
+      )
+    } finally {
+      setUploadingProof(false)
+    }
+  }
+
   return (
     <div className="border-2 border-positive/40 bg-positive/5 p-3">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        disabled={uploadingProof || sendingToPlayerok}
+        onChange={handleUploadAndSendProof}
+        className="hidden"
+      />
       <div className="flex flex-wrap items-center gap-4">
-        <button
-          type="button"
-          onClick={() => setPreviewOpen(true)}
-          className="group relative shrink-0 border-2 border-border bg-background"
-          aria-label={`Preview fulfillment proof for order ${orderLabel}`}
-        >
-          <img
-            src={proofImageUrl}
-            alt={`Fulfillment lobby proof for ${orderLabel}`}
-            className="h-20 w-36 object-cover transition-opacity group-hover:opacity-85"
-          />
-          <span className="absolute right-1 bottom-1 inline-flex items-center gap-1 border border-border bg-background/90 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-foreground">
-            <Eye className="size-2.5" aria-hidden="true" />
-            Zoom
-          </span>
-        </button>
+        {proofImageUrl ? (
+          <button
+            type="button"
+            onClick={() => setPreviewOpen(true)}
+            className="group relative shrink-0 border-2 border-border bg-background"
+            aria-label={`Preview fulfillment proof for order ${orderLabel}`}
+          >
+            <img
+              src={proofImageUrl}
+              alt={`Fulfillment lobby proof for ${orderLabel}`}
+              className="h-20 w-36 object-cover transition-opacity group-hover:opacity-85"
+            />
+            <span className="absolute right-1 bottom-1 inline-flex items-center gap-1 border border-border bg-background/90 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-foreground">
+              <Eye className="size-2.5" aria-hidden="true" />
+              Zoom
+            </span>
+          </button>
+        ) : (
+          isPlayerokOrder &&
+          orderId && (
+            <button
+              type="button"
+              disabled={uploadingProof || sendingToPlayerok}
+              onClick={() => fileInputRef.current?.click()}
+              className="flex h-20 w-36 shrink-0 flex-col items-center justify-center gap-1 border-2 border-dashed border-border bg-background/70 px-2 text-center text-[10px] font-bold uppercase tracking-wider text-muted-foreground transition-colors hover:border-primary hover:text-primary disabled:opacity-50"
+            >
+              {uploadingProof ? (
+                <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              ) : (
+                <ImagePlus className="size-4" aria-hidden="true" />
+              )}
+              <span>{uploadingProof ? "Uploading…" : "Add screenshot"}</span>
+            </button>
+          )
+        )}
 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <p className="text-[10px] font-black uppercase tracking-[0.16em] text-positive">
-              Fulfillment Proof
+              {proofImageUrl ? "Fulfillment Proof" : "PlayerOK Delivery"}
             </p>
             {vbucksAfter !== undefined && (
               <span className="border border-positive/50 bg-positive/10 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-positive">
@@ -167,42 +228,69 @@ export function ProofViewer({
                 }`}
               >
                 {playerokDone && <Check className="size-3" aria-hidden="true" />}
-                {playerokDone ? "PlayerOK: Proof sent & marked completed" : playerokStatusText}
+                {playerokDone
+                  ? proofImageUrl
+                    ? "PlayerOK: Proof sent & marked completed"
+                    : "PlayerOK: Done message sent & marked completed"
+                  : playerokStatusText}
               </span>
             )}
           </div>
           <div className="mt-2.5 flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={copyState === "copying"}
-              onClick={handleCopyImage}
-              className="inline-flex items-center gap-1.5 border-2 border-primary bg-primary px-3 py-1.5 text-[10px] font-black uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
-            >
-              {copyState === "copying" ? (
-                <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-              ) : copyState === "copied" ? (
-                <Check className="size-3" aria-hidden="true" />
-              ) : (
-                <Copy className="size-3" aria-hidden="true" />
-              )}
-              {copyState === "copying"
-                ? "Copying…"
-                : copyState === "copied"
-                  ? "Copied!"
-                  : "Copy Image"}
-            </button>
-            <a
-              href={downloadHref}
-              download={`order-${orderLabel}-proof.png`}
-              className="inline-flex items-center gap-1.5 border-2 border-border bg-background px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary"
-            >
-              <Download className="size-3" aria-hidden="true" />
-              Download
-            </a>
+            {proofImageUrl && (
+              <>
+                <button
+                  type="button"
+                  disabled={copyState === "copying"}
+                  onClick={handleCopyImage}
+                  className="inline-flex items-center gap-1.5 border-2 border-primary bg-primary px-3 py-1.5 text-[10px] font-black uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
+                >
+                  {copyState === "copying" ? (
+                    <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                  ) : copyState === "copied" ? (
+                    <Check className="size-3" aria-hidden="true" />
+                  ) : (
+                    <Copy className="size-3" aria-hidden="true" />
+                  )}
+                  {copyState === "copying"
+                    ? "Copying…"
+                    : copyState === "copied"
+                      ? "Copied!"
+                      : "Copy Image"}
+                </button>
+                <a
+                  href={downloadHref}
+                  download={`order-${orderLabel}-proof.png`}
+                  className="inline-flex items-center gap-1.5 border-2 border-border bg-background px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary"
+                >
+                  <Download className="size-3" aria-hidden="true" />
+                  Download
+                </a>
+              </>
+            )}
+            {isPlayerokOrder && orderId && (!proofImageUrl || !playerokDone) && (
+              <button
+                type="button"
+                disabled={uploadingProof || sendingToPlayerok}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 border-2 border-border bg-background px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-wait disabled:opacity-60"
+              >
+                {uploadingProof ? (
+                  <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                ) : (
+                  <ImagePlus className="size-3" aria-hidden="true" />
+                )}
+                {uploadingProof
+                  ? "Uploading & sending…"
+                  : proofImageUrl
+                    ? "Replace proof & send"
+                    : "Add screenshot & send"}
+              </button>
+            )}
             {isPlayerokOrder && orderId && !playerokDone && (
               <button
                 type="button"
-                disabled={sendingToPlayerok}
+                disabled={sendingToPlayerok || uploadingProof}
                 onClick={handleDeliverToPlayerok}
                 className="inline-flex items-center gap-1.5 border-2 border-border bg-background px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-wait disabled:opacity-60"
               >
@@ -224,7 +312,7 @@ export function ProofViewer({
               {copyError}
             </p>
           )}
-          {isPlayerokOrder && !playerokDone && (playerokActionError || playerokDeliveryError) && (
+          {isPlayerokOrder && (playerokActionError || (!playerokDone && playerokDeliveryError)) && (
             <p role="alert" className="mt-2 text-xs font-bold text-destructive">
               {playerokActionError || playerokDeliveryError}
             </p>
@@ -232,7 +320,7 @@ export function ProofViewer({
         </div>
       </div>
 
-      {previewOpen && (
+      {proofImageUrl && previewOpen && (
         <dialog
           ref={dialogRef}
           onCancel={(event) => {
