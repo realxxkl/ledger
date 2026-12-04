@@ -5,7 +5,6 @@ import './globals.css'
 
 const archivo = Archivo({
   subsets: ['latin'],
-  weight: ['700', '800', '900'],
   variable: '--font-display',
 })
 
