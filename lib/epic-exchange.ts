@@ -3,12 +3,10 @@ import { db } from "@/lib/db"
 import { entries } from "@/lib/db/schema"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { buildFortniteLoginLink } from "@/lib/bot-status"
-import { isEpicDeviceAuthClientKey } from "@/lib/epic-clients"
+import { extractHtmlErrorSummary, fetchEpicAccount, isEpicDeviceAuthClientKey } from "@/lib/epic-clients"
 import { ensurePersistentDeviceAuth } from "@/lib/epic-device-auth"
 import { getEpicSession, hasUsableEpicSession } from "@/lib/epic-sessions"
-import { EpicRefreshError, OAUTH_BASE, refreshEpicSession } from "@/lib/epic-refresh"
-
-const EXCHANGE_URL = `${OAUTH_BASE}/exchange`
+import { EpicRefreshError, refreshEpicSession } from "@/lib/epic-refresh"
 
 type EpicExchangeResponse = {
   code?: string
@@ -35,13 +33,18 @@ export class EpicExchangeError extends Error {
 }
 
 async function requestExchange(token: string) {
-  let response: Response
   try {
-    response = await fetch(EXCHANGE_URL, {
+    const result = await fetchEpicAccount("/account/api/oauth/exchange", {
       method: "GET",
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-      cache: "no-store",
+      headers: { Authorization: `Bearer ${token}` },
     })
+    return {
+      response: result.response,
+      data: result.data as EpicExchangeResponse,
+      isJson: result.isJson,
+      raw: result.raw,
+      host: result.host,
+    }
   } catch (error) {
     throw new EpicExchangeError(
       error instanceof Error ? error.message : "Unable to reach Epic exchange service",
@@ -49,15 +52,6 @@ async function requestExchange(token: string) {
       { requiresReauthentication: false },
     )
   }
-
-  const raw = await response.text()
-  let data: EpicExchangeResponse = {}
-  try {
-    data = raw ? (JSON.parse(raw) as EpicExchangeResponse) : {}
-  } catch {
-    /* Epic may return non-JSON errors. */
-  }
-  return { response, data }
 }
 
 /**
@@ -110,7 +104,7 @@ export async function createEpicExchangeCode(orderId: number): Promise<string> {
   }
 
   let result = await requestExchange(accessToken)
-  let tokenRejected = result.response.status === 401 || result.response.status === 403
+  let tokenRejected = result.isJson && (result.response.status === 401 || result.response.status === 403)
 
   if (tokenRejected) {
     if (!hasRefreshCapability) {
@@ -133,7 +127,7 @@ export async function createEpicExchangeCode(orderId: number): Promise<string> {
       })
       accessToken = refreshed.accessToken
       result = await requestExchange(accessToken)
-      tokenRejected = result.response.status === 401 || result.response.status === 403
+      tokenRejected = result.isJson && (result.response.status === 401 || result.response.status === 403)
     } catch (refreshError) {
       const message = refreshError instanceof Error ? refreshError.message : "Epic session refresh failed"
       console.error(`[Epic] Order ${orderId}: refresh failed`, message)
@@ -150,6 +144,7 @@ export async function createEpicExchangeCode(orderId: number): Promise<string> {
 
   if (tokenRejected) {
     console.error(`[Epic] Exchange rejected after refresh for order ${orderId}`, {
+      host: result.host,
       status: result.response.status,
       error: result.data.error,
       errorMessage: result.data.errorMessage,
@@ -166,15 +161,22 @@ export async function createEpicExchangeCode(orderId: number): Promise<string> {
     )
   }
 
-  if (!result.response.ok) {
+  if (!result.response.ok || !result.isJson) {
+    const htmlSummary = !result.isJson ? extractHtmlErrorSummary(result.raw) : null
     console.error(`[Epic] Exchange failed for order ${orderId}`, {
+      host: result.host,
       status: result.response.status,
+      isJson: result.isJson,
       error: result.data.error,
       errorMessage: result.data.errorMessage,
       errorCode: result.data.errorCode,
+      htmlSummary: htmlSummary ?? undefined,
     })
+    const message = !result.isJson
+      ? `Epic exchange blocked upstream (HTTP ${result.response.status}${htmlSummary ? `: ${htmlSummary}` : ""})`
+      : result.data.errorMessage || result.data.error || `Epic exchange failed with HTTP ${result.response.status}`
     throw new EpicExchangeError(
-      result.data.errorMessage || result.data.error || `Epic exchange failed with HTTP ${result.response.status}`,
+      message,
       502,
       {
         requiresReauthentication: false,

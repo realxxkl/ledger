@@ -1,3 +1,5 @@
+import { EPIC_USER_AGENT, extractHtmlErrorSummary } from "@/lib/epic-clients"
+
 type EpicProfileItem = {
   templateId?: string
   quantity?: number
@@ -28,13 +30,34 @@ export async function getEpicVBucksBalance(accountId: string, accessToken: strin
     headers: {
       Authorization: `Bearer ${accessToken}`,
       "Content-Type": "application/json",
+      Accept: "application/json",
+      "User-Agent": EPIC_USER_AGENT,
     },
     body: "{}",
     cache: "no-store",
   })
-  if (!response.ok) throw new EpicBalanceError(`Epic profile query returned HTTP ${response.status}`, response.status)
 
-  const data = await response.json() as EpicProfileResponse
+  const raw = await response.text()
+  let parsed: unknown = null
+  let isJson = false
+  if (raw.trim()) {
+    try {
+      parsed = JSON.parse(raw)
+      isJson = Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed))
+    } catch {
+      isJson = false
+    }
+  }
+
+  if (!response.ok || !isJson) {
+    const htmlSummary = !isJson ? extractHtmlErrorSummary(raw) : null
+    throw new EpicBalanceError(
+      `Epic profile query returned HTTP ${response.status}${htmlSummary ? `: ${htmlSummary}` : !isJson ? " (non-JSON response)" : ""}`,
+      response.status,
+    )
+  }
+
+  const data = parsed as EpicProfileResponse
   const profileItems = data.profileChanges?.[0]?.profile?.items
   if (!profileItems || typeof profileItems !== "object") {
     throw new Error("Epic profile response did not contain profileChanges[0].profile.items")

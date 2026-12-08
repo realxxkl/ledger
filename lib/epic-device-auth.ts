@@ -1,9 +1,9 @@
 import {
-  ACCOUNT_BASE,
   DEVICE_AUTH_CLIENT_ORDER,
+  extractHtmlErrorSummary,
+  fetchEpicAccount,
   getEpicClientBasicToken,
   isEpicDeviceAuthClientKey,
-  OAUTH_BASE,
   type EpicDeviceAuthClientKey,
 } from "@/lib/epic-clients"
 import {
@@ -38,18 +38,6 @@ export type DeviceAuthTokenResult =
       message: string
     }
 
-function safeParseJson(raw: string): Record<string, unknown> {
-  if (!raw) return {}
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {}
-  } catch {
-    return {}
-  }
-}
-
 export async function requestDeviceAuthToken(input: {
   accountId: string
   deviceAuthId: string
@@ -67,7 +55,7 @@ export async function requestDeviceAuthToken(input: {
   }
 
   try {
-    const response = await fetch(`${OAUTH_BASE}/token`, {
+    const { response, raw, data, isJson, host } = await fetchEpicAccount("/account/api/oauth/token", {
       method: "POST",
       headers: {
         Authorization: `Basic ${basicToken}`,
@@ -80,31 +68,33 @@ export async function requestDeviceAuthToken(input: {
         device_id: input.deviceAuthId,
         secret: input.deviceAuthSecret,
       }),
-      cache: "no-store",
     })
 
-    const raw = await response.text()
-    const data = safeParseJson(raw)
-
-    if (!response.ok || typeof data.access_token !== "string" || !data.access_token) {
-      const errorCode = typeof data.errorCode === "string" ? data.errorCode : undefined
-      const errorName = typeof data.error === "string" ? data.error : ""
+    if (!response.ok || !isJson || typeof data.access_token !== "string" || !data.access_token) {
+      const htmlSummary = !isJson ? extractHtmlErrorSummary(raw) : null
+      const errorCode = isJson && typeof data.errorCode === "string" ? data.errorCode : undefined
+      const errorName = isJson && typeof data.error === "string" ? data.error : ""
       const combined = `${errorCode ?? ""} ${errorName}`.toLowerCase()
       const isClientUnauthorized =
-        combined.includes("unauthorized_client") ||
-        combined.includes("invalid_client") ||
-        combined.includes("unsupported_grant_type")
-      const isAuthFailure = response.status === 400 || response.status === 401 || response.status === 403
-      const message =
-        (typeof data.errorMessage === "string" && data.errorMessage) ||
-        errorName ||
-        `Epic device auth failed with HTTP ${response.status}`
+        isJson &&
+        (combined.includes("unauthorized_client") ||
+          combined.includes("invalid_client") ||
+          combined.includes("unsupported_grant_type"))
+      const isAuthFailure = isJson && (response.status === 400 || response.status === 401 || response.status === 403)
+      const message = !isJson
+        ? `Epic device auth blocked upstream (HTTP ${response.status}${htmlSummary ? `: ${htmlSummary}` : ""})`
+        : (typeof data.errorMessage === "string" && data.errorMessage) ||
+          errorName ||
+          `Epic device auth failed with HTTP ${response.status}`
 
       console.error(`[Epic] Device auth login failed (${input.client}) for ${input.accountId}:`, {
+        host,
         status: response.status,
+        isJson,
         error: data.error,
         errorCode,
         errorMessage: data.errorMessage,
+        htmlSummary: htmlSummary ?? undefined,
       })
 
       return {
@@ -140,21 +130,21 @@ export async function requestDeviceAuthToken(input: {
 
 async function fetchExchangeCodeForProvisioning(sourceAccessToken: string): Promise<string | null> {
   try {
-    const response = await fetch(`${OAUTH_BASE}/exchange`, {
+    const { response, raw, data, isJson, host } = await fetchEpicAccount("/account/api/oauth/exchange", {
       method: "GET",
       headers: {
         Authorization: `Bearer ${sourceAccessToken}`,
         Accept: "application/json",
       },
-      cache: "no-store",
     })
-    const raw = await response.text()
-    const data = safeParseJson(raw)
-    if (!response.ok || typeof data.code !== "string" || !data.code) {
+    if (!response.ok || !isJson || typeof data.code !== "string" || !data.code) {
       console.error("[Epic] Provisioning /oauth/exchange failed:", {
+        host,
         status: response.status,
+        isJson,
         error: data.error,
         errorCode: data.errorCode,
+        htmlSummary: !isJson ? extractHtmlErrorSummary(raw) : undefined,
       })
       return null
     }
@@ -187,7 +177,13 @@ export async function provisionDeviceAuthFromAccessToken(
     let mobileExpiresIn: number | undefined
 
     try {
-      const exchangeResp = await fetch(`${OAUTH_BASE}/token`, {
+      const {
+        response: exchangeResp,
+        raw: exchangeRaw,
+        data: exchangeData,
+        isJson: exchangeIsJson,
+        host: exchangeHost,
+      } = await fetchEpicAccount("/account/api/oauth/token", {
         method: "POST",
         headers: {
           Authorization: `Basic ${basicToken}`,
@@ -198,15 +194,20 @@ export async function provisionDeviceAuthFromAccessToken(
           grant_type: "exchange_code",
           exchange_code: exchangeCode,
         }),
-        cache: "no-store",
       })
-      const exchangeRaw = await exchangeResp.text()
-      const exchangeData = safeParseJson(exchangeRaw)
-      if (!exchangeResp.ok || typeof exchangeData.access_token !== "string" || !exchangeData.access_token) {
+      if (
+        !exchangeResp.ok ||
+        !exchangeIsJson ||
+        typeof exchangeData.access_token !== "string" ||
+        !exchangeData.access_token
+      ) {
         console.warn(`[Epic] Exchange code redemption failed for ${client} (${accountId}):`, {
+          host: exchangeHost,
           status: exchangeResp.status,
+          isJson: exchangeIsJson,
           error: exchangeData.error,
           errorCode: exchangeData.errorCode,
+          htmlSummary: !exchangeIsJson ? extractHtmlErrorSummary(exchangeRaw) : undefined,
         })
         continue
       }
@@ -225,29 +226,37 @@ export async function provisionDeviceAuthFromAccessToken(
     let secret: string
 
     try {
-      const deviceAuthResp = await fetch(
-        `${ACCOUNT_BASE}/${encodeURIComponent(accountId)}/deviceAuth`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${mobileAccessToken}`,
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          },
-          body: "{}",
-          cache: "no-store",
+      const {
+        response: deviceAuthResp,
+        raw: deviceAuthRaw,
+        data: deviceAuthData,
+        isJson: deviceAuthIsJson,
+        host: deviceAuthHost,
+      } = await fetchEpicAccount(`/account/api/public/account/${encodeURIComponent(accountId)}/deviceAuth`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${mobileAccessToken}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
         },
-      )
-      const deviceAuthRaw = await deviceAuthResp.text()
-      const deviceAuthData = safeParseJson(deviceAuthRaw)
+        body: "{}",
+      })
       if (
         !deviceAuthResp.ok ||
+        !deviceAuthIsJson ||
         typeof deviceAuthData.deviceId !== "string" ||
         !deviceAuthData.deviceId ||
         typeof deviceAuthData.secret !== "string" ||
         !deviceAuthData.secret
       ) {
-        console.warn(`[Epic] Device auth creation failed for ${client} (${accountId}): HTTP ${deviceAuthResp.status}`, deviceAuthRaw.slice(0, 300))
+        console.warn(`[Epic] Device auth creation failed for ${client} (${accountId}):`, {
+          host: deviceAuthHost,
+          status: deviceAuthResp.status,
+          isJson: deviceAuthIsJson,
+          summary: !deviceAuthIsJson
+            ? extractHtmlErrorSummary(deviceAuthRaw)
+            : deviceAuthRaw.slice(0, 300),
+        })
         continue
       }
       deviceId = deviceAuthData.deviceId

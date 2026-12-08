@@ -1,10 +1,13 @@
 import {
   DEVICE_AUTH_CLIENT_ORDER,
+  extractHtmlErrorSummary,
+  fetchEpicAccount,
   getEpicClientBasicToken,
   isEpicDeviceAuthClientKey,
   normalizeTokenClient,
   OAUTH_BASE,
   type EpicDeviceAuthClientKey,
+  type EpicFetchResult,
 } from "@/lib/epic-clients"
 import {
   provisionDeviceAuthFromAccessToken,
@@ -144,9 +147,9 @@ export async function refreshEpicSession(
       throw new EpicRefreshError("EPIC_BASIC_TOKEN is not configured", false)
     }
 
-    let response: Response
+    let result: EpicFetchResult
     try {
-      response = await fetch(`${OAUTH_BASE}/token`, {
+      result = await fetchEpicAccount("/account/api/oauth/token", {
         method: "POST",
         headers: {
           Authorization: `Basic ${refreshBasicToken}`,
@@ -157,7 +160,6 @@ export async function refreshEpicSession(
           grant_type: "refresh_token",
           refresh_token: refreshToken,
         }),
-        cache: "no-store",
       })
     } catch (error) {
       throw new EpicRefreshError(
@@ -166,32 +168,31 @@ export async function refreshEpicSession(
       )
     }
 
-    const raw = await response.text()
-    let data: {
+    const { response, raw, isJson, host } = result
+    const data = result.data as {
       access_token?: string
       refresh_token?: string
       expires_in?: number
       error?: string
       errorMessage?: string
       errorCode?: string
-    } = {}
-    try {
-      data = raw ? JSON.parse(raw) : {}
-    } catch {
-      console.error(`[Epic] Refresh response was not valid JSON for order ${orderId}`)
     }
-    if (!response.ok || !data.access_token) {
+    if (!response.ok || !isJson || !data.access_token) {
+      const htmlSummary = !isJson ? extractHtmlErrorSummary(raw) : null
       console.error(`[Epic] Refresh rejected for order ${orderId}`, {
+        host,
         status: response.status,
         client: refreshClient,
+        isJson,
         error: data.error,
         errorCode: data.errorCode,
+        htmlSummary: htmlSummary ?? undefined,
       })
-      const isAuthFailure = response.status === 400 || response.status === 401 || response.status === 403
-      throw new EpicRefreshError(
-        data.errorMessage || data.error || `Epic refresh failed with HTTP ${response.status}`,
-        isAuthFailure,
-      )
+      const isAuthFailure = isJson && (response.status === 400 || response.status === 401 || response.status === 403)
+      const message = !isJson
+        ? `Epic refresh blocked upstream (HTTP ${response.status}${htmlSummary ? `: ${htmlSummary}` : ""})`
+        : data.errorMessage || data.error || `Epic refresh failed with HTTP ${response.status}`
+      throw new EpicRefreshError(message, isAuthFailure)
     }
 
     const nextRefreshToken = data.refresh_token || refreshToken

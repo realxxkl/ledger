@@ -7,10 +7,11 @@ import { entries } from "@/lib/db/schema"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { getEpicVBucksBalance } from "@/lib/epic-balance"
 import {
-  ACCOUNT_BASE,
+  extractHtmlErrorSummary,
+  fetchEpicAccount,
   getEpicClientBasicToken,
   isEpicDeviceAuthClientKey,
-  OAUTH_BASE,
+  type EpicFetchResult,
 } from "@/lib/epic-clients"
 import { provisionDeviceAuthFromAccessToken } from "@/lib/epic-device-auth"
 import { sendPlayerokAuthMessage } from "@/lib/playerok-fulfillment"
@@ -90,30 +91,23 @@ export async function POST(request: NextRequest) {
         })
       }
 
-      let tokenResponse: Response
+      let tokenResult: EpicFetchResult
       try {
-        tokenResponse = await fetch(`${OAUTH_BASE}/token`, {
+        tokenResult = await fetchEpicAccount("/account/api/oauth/token", {
           method: "POST",
           headers: {
             Authorization: `Basic ${switchBasicToken}`,
             "Content-Type": "application/x-www-form-urlencoded",
           },
           body: new URLSearchParams({ grant_type: "device_code", device_code: resolvedDeviceCode }),
-          cache: "no-store",
         })
       } catch {
         return NextResponse.json({ status: "pending", transientError: true })
       }
 
-      const tokenRaw = await tokenResponse.text()
-      let tokenData: Record<string, unknown> = {}
-      try {
-        tokenData = tokenRaw ? (JSON.parse(tokenRaw) as Record<string, unknown>) : {}
-      } catch {
-        /* Epic may return non-JSON upstream responses */
-      }
+      const { response: tokenResponse, raw: tokenRaw, data: tokenData, isJson, host } = tokenResult
 
-      if (!tokenResponse.ok) {
+      if (!tokenResponse.ok || !isJson) {
         const errorCode = String(tokenData.errorCode || tokenData.error || "").toLowerCase()
         if (errorCode.includes("authorization_pending") || errorCode.includes("authorization-pending")) {
           return NextResponse.json({ status: "pending" })
@@ -121,7 +115,13 @@ export async function POST(request: NextRequest) {
         if (errorCode.includes("slow_down")) {
           return NextResponse.json({ status: "pending", slowDown: true })
         }
-        if (tokenResponse.status >= 500 || tokenResponse.status === 429) {
+        if (tokenResponse.status >= 500 || tokenResponse.status === 429 || !isJson) {
+          console.warn(`[Epic] Transient/non-JSON response while polling order ${numericOrderId}`, {
+            host,
+            status: tokenResponse.status,
+            isJson,
+            htmlSummary: !isJson ? extractHtmlErrorSummary(tokenRaw) : undefined,
+          })
           return NextResponse.json({ status: "pending", transientError: true })
         }
 
@@ -152,13 +152,15 @@ export async function POST(request: NextRequest) {
 
       let displayName = typeof tokenData.displayName === "string" ? tokenData.displayName : "Epic account"
       try {
-        const profileResponse = await fetch(`${ACCOUNT_BASE}/${encodeURIComponent(tokenData.account_id)}`, {
-          headers: { Authorization: `Bearer ${tokenData.access_token}` },
-          cache: "no-store",
-        })
-        if (profileResponse.ok) {
-          const profileData = (await profileResponse.json()) as { displayName?: string }
-          if (profileData?.displayName) displayName = profileData.displayName
+        const profileResult = await fetchEpicAccount(
+          `/account/api/public/account/${encodeURIComponent(tokenData.account_id)}`,
+          {
+            headers: { Authorization: `Bearer ${tokenData.access_token}` },
+          },
+        )
+        if (profileResult.response.ok && profileResult.isJson) {
+          const profileName = profileResult.data.displayName
+          if (typeof profileName === "string" && profileName) displayName = profileName
         }
       } catch {
         // Non-fatal; fallback to displayName from tokenData
