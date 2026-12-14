@@ -174,6 +174,7 @@ export const botSettings = pgTable("bot_settings", {
   botLockReason: text("bot_lock_reason"),
   botLockErrorImageUrl: text("bot_lock_error_image_url"),
   botLockOrderId: integer("bot_lock_order_id"),
+  nextOrderSort: text("next_order_sort").notNull().default("newest"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 

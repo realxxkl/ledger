@@ -1,10 +1,16 @@
 "use client"
 
 import { useRef, useState } from "react"
-import { Plus, Trash2, Download, Upload, LoaderCircle } from "lucide-react"
+import { Plus, Trash2, Download, Upload, LoaderCircle, Check } from "lucide-react"
 import type { LedgerData } from "@/lib/types"
 import { currency } from "@/lib/types"
 import { apiSend } from "@/lib/use-ledger"
+import {
+  ORDER_SORT_LABELS,
+  ORDER_SORT_OPTIONS,
+  normalizeOrderSort,
+  type OrderSortOption,
+} from "@/lib/order-sort"
 
 const inputCls =
   "w-full border-2 border-input bg-background px-3 py-2 text-sm outline-none transition-colors focus:border-primary"
@@ -16,10 +22,87 @@ const outlineBtn =
 export function SettingsPanel({ data, onChange }: { data: LedgerData; onChange: () => void | Promise<unknown> }) {
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-      <FeesSection data={data} onChange={onChange} />
+      <div className="flex flex-col gap-6">
+        <FeesSection data={data} onChange={onChange} />
+        <OrderNavigationSection data={data} onChange={onChange} />
+      </div>
       <div className="flex flex-col gap-6">
         <PresetsSection data={data} onChange={onChange} />
         <BackupSection data={data} onChange={onChange} />
+      </div>
+    </div>
+  )
+}
+
+function OrderNavigationSection({ data, onChange }: { data: LedgerData; onChange: () => void | Promise<unknown> }) {
+  const [optimisticSort, setOptimisticSort] = useState<OrderSortOption | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [error, setError] = useState("")
+
+  const value = optimisticSort ?? normalizeOrderSort(data.settings?.nextOrderSort)
+
+  const handleSortChange = async (event: React.ChangeEvent<HTMLSelectElement>) => {
+    const nextValue = normalizeOrderSort(event.target.value)
+    setOptimisticSort(nextValue)
+    setSaving(true)
+    setSaved(false)
+    setError("")
+    try {
+      await apiSend("/api/settings", "PATCH", { nextOrderSort: nextValue })
+      await onChange()
+      setSaved(true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save next-order sort setting.")
+    } finally {
+      setSaving(false)
+      setOptimisticSort(null)
+    }
+  }
+
+  return (
+    <div className="border-2 border-border bg-card">
+      <div className="border-b-2 border-border px-5 py-4">
+        <h2 className="font-display text-xl font-black uppercase tracking-tight">Order Navigation</h2>
+        <p className="mt-1 text-xs uppercase tracking-wider text-muted-foreground">
+          Choose how the Next Order arrow on order pages orders and advances through orders.
+        </p>
+      </div>
+      <div className="p-5">
+        <label className="flex flex-col gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground">
+          Next order sort by
+          <select
+            value={value}
+            disabled={saving}
+            onChange={handleSortChange}
+            className={`${inputCls} font-bold disabled:cursor-wait disabled:opacity-60`}
+          >
+            {ORDER_SORT_OPTIONS.map((option) => (
+              <option key={option} value={option}>
+                {ORDER_SORT_LABELS[option]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="mt-3 min-h-5">
+          {saving && (
+            <p className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground" role="status">
+              <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              Saving…
+            </p>
+          )}
+          {!saving && saved && !error && (
+            <p className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-positive" role="status">
+              <Check className="size-3.5" aria-hidden="true" />
+              Saved
+            </p>
+          )}
+          {error && (
+            <p className="text-xs font-bold text-destructive" role="alert">
+              {error}
+            </p>
+          )}
+        </div>
       </div>
     </div>
   )

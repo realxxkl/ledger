@@ -2,6 +2,7 @@ import { db } from "@/lib/db"
 import { entries, withdrawals, feeConfig, presets, epicOrderSessions, botSettings } from "@/lib/db/schema"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { isEpicDeviceAuthClientKey } from "@/lib/epic-clients"
+import { normalizeOrderSort } from "@/lib/order-sort"
 import { desc, eq } from "drizzle-orm"
 
 const DEFAULT_PRESETS = [
@@ -113,6 +114,9 @@ export async function getLedger() {
       errorImageUrl: botSettingsRow?.botLockErrorImageUrl ?? null,
       orderId: botSettingsRow?.botLockOrderId != null ? String(botSettingsRow.botLockOrderId) : null,
       updatedAt: botSettingsRow?.updatedAt?.toISOString() ?? null,
+    },
+    settings: {
+      nextOrderSort: normalizeOrderSort(botSettingsRow?.nextOrderSort),
     },
   }
 }

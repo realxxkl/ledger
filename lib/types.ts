@@ -1,3 +1,11 @@
+import type { OrderSortOption } from "@/lib/order-sort"
+
+export type { OrderSortOption }
+
+export type LedgerSettings = {
+  nextOrderSort: OrderSortOption
+}
+
 export type Entry = {
   id: string
   service: string
@@ -84,6 +92,7 @@ export type LedgerData = {
     authUserCode?: string
   }[]
   botQueue?: BotQueueState
+  settings?: LedgerSettings
 }
 
 export const currency = (n: number) =>

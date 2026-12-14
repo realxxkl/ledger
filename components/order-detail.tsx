@@ -1,14 +1,20 @@
 "use client"
 
 import Link from "next/link"
-import { Check, LoaderCircle, RefreshCw } from "lucide-react"
-import { useState } from "react"
+import { ArrowLeft, ArrowRight, Check, LoaderCircle, RefreshCw, SlidersHorizontal } from "lucide-react"
+import { useEffect, useMemo, useState } from "react"
 import { useLedger } from "@/lib/use-ledger"
 import { currency, formatWaitingSince } from "@/lib/types"
 import { getOrderStatusGroup, getOrderStatusLabel, PendingOrders } from "@/components/pending-orders"
 import { LoadingScreen } from "@/components/loading-screen"
 import { BotQueueBanner } from "@/components/bot-queue-banner"
 import { isBotOrderStatus } from "@/lib/bot-status"
+import {
+  normalizeOrderSort,
+  ORDER_SORT_LABELS,
+  sortOrders,
+  type OrderSortOption,
+} from "@/lib/order-sort"
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -19,7 +25,82 @@ export function OrderDetail({ orderId }: { orderId: string }) {
   const [syncingOrder, setSyncingOrder] = useState(false)
   const [syncNotice, setSyncNotice] = useState("")
   const [syncError, setSyncError] = useState("")
+  const [anchorGroup, setAnchorGroup] = useState<ReturnType<typeof getOrderStatusGroup> | null>(null)
+  const [lastNeighbors, setLastNeighbors] = useState<{
+    sort: OrderSortOption
+    prevId: string | null
+    nextId: string | null
+  } | null>(null)
+
   const order = data?.entries.find((entry) => entry.id === orderId && (entry.u7buyOrderId || isBotOrderStatus(entry.orderStatus)))
+  const nextOrderSort = normalizeOrderSort(data?.settings?.nextOrderSort)
+  const activeGroup = anchorGroup ?? (order ? getOrderStatusGroup(order.orderStatus) : "In Progress")
+
+  useEffect(() => {
+    if (order && anchorGroup === null) {
+      setAnchorGroup(getOrderStatusGroup(order.orderStatus))
+    }
+  }, [order, anchorGroup])
+
+  const authorizedOrderIds = useMemo(
+    () =>
+      new Set(
+        (data?.epicSessions ?? [])
+          .filter((session) =>
+            Boolean(session.accessTokenStored || session.refreshTokenStored || session.deviceAuthStored),
+          )
+          .map((session) => session.orderId),
+      ),
+    [data?.epicSessions],
+  )
+
+  const sortedGroupOrders = useMemo(() => {
+    const navigableGroupOrders = (data?.entries ?? []).filter((entry) => {
+      if (!entry.u7buyOrderId && !isBotOrderStatus(entry.orderStatus)) return false
+      if ((entry.orderStatus ?? "").trim().toLowerCase() === "cancelled") return false
+      return getOrderStatusGroup(entry.orderStatus) === activeGroup
+    })
+    return sortOrders(navigableGroupOrders, nextOrderSort, authorizedOrderIds)
+  }, [data?.entries, activeGroup, nextOrderSort, authorizedOrderIds])
+
+  const currentIndex = order ? sortedGroupOrders.findIndex((entry) => entry.id === order.id) : -1
+  const directPrevOrder = currentIndex > 0 ? sortedGroupOrders[currentIndex - 1] : null
+  const directNextOrder =
+    currentIndex >= 0 && currentIndex < sortedGroupOrders.length - 1
+      ? sortedGroupOrders[currentIndex + 1]
+      : null
+
+  useEffect(() => {
+    if (currentIndex < 0) return
+    const nextPrevId = directPrevOrder?.id ?? null
+    const nextNextId = directNextOrder?.id ?? null
+    setLastNeighbors((current) => {
+      if (
+        current &&
+        current.sort === nextOrderSort &&
+        current.prevId === nextPrevId &&
+        current.nextId === nextNextId
+      ) {
+        return current
+      }
+      return { sort: nextOrderSort, prevId: nextPrevId, nextId: nextNextId }
+    })
+  }, [currentIndex, directPrevOrder?.id, directNextOrder?.id, nextOrderSort])
+
+  let prevOrder = directPrevOrder
+  let nextOrder = directNextOrder
+  if (currentIndex === -1 && order) {
+    const savedNext =
+      lastNeighbors?.sort === nextOrderSort && lastNeighbors.nextId
+        ? sortedGroupOrders.find((entry) => entry.id === lastNeighbors.nextId) ?? null
+        : null
+    nextOrder = savedNext ?? sortedGroupOrders[0] ?? null
+    const savedPrev =
+      lastNeighbors?.sort === nextOrderSort && lastNeighbors.prevId
+        ? sortedGroupOrders.find((entry) => entry.id === lastNeighbors.prevId) ?? null
+        : null
+    prevOrder = savedPrev && savedPrev.id !== nextOrder?.id ? savedPrev : null
+  }
   const sessionExists = data?.epicSessions?.some(
     (session) =>
       session.orderId === orderId &&
@@ -102,10 +183,68 @@ export function OrderDetail({ orderId }: { orderId: string }) {
         compactWhenActive
       />
       <section className="border-2 border-border bg-card">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b-2 border-border bg-background/40 px-5 py-3">
+        <Link href="/?tab=pending-orders" className="text-xs font-bold uppercase tracking-wider text-primary underline">
+          ← All orders
+        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono text-xs font-bold uppercase tracking-wider text-muted-foreground">
+            {currentIndex >= 0
+              ? `${currentIndex + 1} / ${sortedGroupOrders.length}`
+              : `${sortedGroupOrders.length} ${activeGroup.toLowerCase()} left`}
+          </span>
+          <Link
+            href="/?tab=settings"
+            className="inline-flex items-center gap-1.5 border border-border bg-background px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground transition-colors hover:border-primary hover:text-primary"
+            title="Change next-order sort in Settings"
+          >
+            <SlidersHorizontal className="size-3" aria-hidden="true" />
+            Sort: {ORDER_SORT_LABELS[nextOrderSort]}
+          </Link>
+          {prevOrder ? (
+            <Link
+              href={`/orders/${prevOrder.id}`}
+              aria-label={`Previous order: ${prevOrder.service}`}
+              title={`Previous: ${prevOrder.service} (#${prevOrder.id})`}
+              className="inline-flex h-8 w-8 items-center justify-center border-2 border-border bg-background text-foreground transition-colors hover:border-primary hover:text-primary"
+            >
+              <ArrowLeft className="size-3.5" aria-hidden="true" />
+            </Link>
+          ) : (
+            <button
+              type="button"
+              disabled
+              aria-label="No previous order"
+              className="inline-flex h-8 w-8 cursor-not-allowed items-center justify-center border-2 border-border bg-background/50 text-muted-foreground opacity-40"
+            >
+              <ArrowLeft className="size-3.5" aria-hidden="true" />
+            </button>
+          )}
+          {nextOrder ? (
+            <Link
+              href={`/orders/${nextOrder.id}`}
+              title={`Next: ${nextOrder.service} (#${nextOrder.id}) — sorted by ${ORDER_SORT_LABELS[nextOrderSort]}`}
+              className="inline-flex h-8 items-center gap-1.5 border-2 border-primary bg-primary px-3 text-xs font-black uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90"
+            >
+              Next order
+              <ArrowRight className="size-3.5" aria-hidden="true" />
+            </Link>
+          ) : (
+            <button
+              type="button"
+              disabled
+              title="No next order in this list"
+              className="inline-flex h-8 cursor-not-allowed items-center gap-1.5 border-2 border-border bg-background/50 px-3 text-xs font-bold uppercase tracking-wider text-muted-foreground opacity-50"
+            >
+              Next order
+              <ArrowRight className="size-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </div>
       <header className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-border p-5">
         <div>
-          <Link href="/?tab=pending-orders" className="text-xs font-bold uppercase tracking-wider text-primary underline">← All orders</Link>
-          <p className="mt-5 text-xs font-bold uppercase tracking-[0.2em] text-muted-foreground">
+          <p className="mt-0 text-xs font-bold uppercase tracking-[0.2em] text-muted-foreground">
             Order{" "}
             {playerokDealUrl ? (
               <a

@@ -17,6 +17,13 @@ import {
   isFulfilledOrCompletedStatus,
   isTerminalOrderStatus,
 } from "@/lib/bot-status"
+import {
+  DEFAULT_ORDER_SORT,
+  ORDER_SORT_LABELS,
+  ORDER_SORT_OPTIONS,
+  sortOrders,
+  type OrderSortOption,
+} from "@/lib/order-sort"
 
 const COMPLETED_STATUSES = new Set(["completed", "cancelled", "delivered", "fulfilled", "refunded"])
 const ORDER_STATUS_OPTIONS = [
@@ -307,6 +314,7 @@ export function PendingOrders({
   epicSessions,
   onChange,
   focusedOrderId,
+  defaultOrderSort,
 }: {
   entries: Entry[]
   presets: { id: string; name: string; cost: number }[]
@@ -314,6 +322,7 @@ export function PendingOrders({
   epicSessions?: EpicSessionInfo[]
   onChange: () => void | Promise<unknown>
   focusedOrderId?: string
+  defaultOrderSort?: OrderSortOption
 }) {
   const [productName, setProductName] = useState("")
   const [platform, setPlatform] = useState("")
@@ -344,7 +353,8 @@ export function PendingOrders({
   const [expiredAuthLinks, setExpiredAuthLinks] = useState<Record<number, boolean>>({})
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState<(typeof ORDER_STATUS_OPTIONS)[number]>("In Progress")
-  const [orderSort, setOrderSort] = useState<"newest" | "oldest" | "authorized" | "unauthorized">("newest")
+  const [orderSort, setOrderSort] = useState<OrderSortOption>(defaultOrderSort ?? DEFAULT_ORDER_SORT)
+  const userChangedSortRef = useRef(false)
   const [authUserCodes, setAuthUserCodes] = useState<Record<number, string>>({})
   const [now, setNow] = useState(() => Date.now())
   const [selectedPresenceOrderIds, setSelectedPresenceOrderIds] = useState<Set<string>>(() => new Set())
@@ -386,6 +396,12 @@ export function PendingOrders({
   useEffect(() => {
     authLinksRef.current = authLinks
   }, [authLinks])
+
+  useEffect(() => {
+    if (!userChangedSortRef.current && defaultOrderSort) {
+      setOrderSort(defaultOrderSort)
+    }
+  }, [defaultOrderSort])
 
   useEffect(() => {
     mountedRef.current = true
@@ -649,7 +665,7 @@ export function PendingOrders({
     }
   }, [hasActiveAuthLinks, showCelebration])
 
-  const orders = entries.filter((entry) => {
+  const filteredOrders = entries.filter((entry) => {
     if (!entry.u7buyOrderId && !isBotOrderStatus(entry.orderStatus)) return false
     if (focusedOrderId) return entry.id === focusedOrderId
     const normalizedStatus = (entry.orderStatus ?? "").trim().toLowerCase()
@@ -672,24 +688,13 @@ export function PendingOrders({
         value?.toLowerCase().includes(query),
       )
     )
-  }).sort((a, b) => {
-    const aWaitingTime = Date.parse(a.waitingSince ?? a.date)
-    const bWaitingTime = Date.parse(b.waitingSince ?? b.date)
-    const dateOrder = aWaitingTime - bWaitingTime
-
-    if (orderSort === "authorized" || orderSort === "unauthorized") {
-      const aAuthorized = Boolean(epicSessions?.some((session) => session.orderId === a.id && isConnectedEpicSession(session)))
-      const bAuthorized = Boolean(epicSessions?.some((session) => session.orderId === b.id && isConnectedEpicSession(session)))
-      if (aAuthorized !== bAuthorized) {
-        return orderSort === "authorized"
-          ? Number(bAuthorized) - Number(aAuthorized)
-          : Number(aAuthorized) - Number(bAuthorized)
-      }
-      return -dateOrder
-    }
-
-    return orderSort === "oldest" ? dateOrder : -dateOrder
   })
+  const authorizedOrderIds = new Set(
+    (epicSessions ?? [])
+      .filter((session) => isConnectedEpicSession(session))
+      .map((session) => session.orderId),
+  )
+  const orders = sortOrders(filteredOrders, orderSort, authorizedOrderIds)
   const presenceCheckableOrders = orders.filter(
     (order) => order.source === "playerok" && Boolean(order.buyerUsername?.trim()),
   )
@@ -1207,11 +1212,19 @@ export function PendingOrders({
         </label>
         <label className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground">
           Sort by
-          <select value={orderSort} onChange={(event) => setOrderSort(event.target.value as typeof orderSort)} className="h-10 border-2 border-border bg-background px-3 text-sm font-bold text-foreground outline-none focus:border-primary">
-            <option value="newest">Newest first</option>
-            <option value="oldest">Waiting longest</option>
-            <option value="authorized">Authorized first</option>
-            <option value="unauthorized">Unauthorized first</option>
+          <select
+            value={orderSort}
+            onChange={(event) => {
+              userChangedSortRef.current = true
+              setOrderSort(event.target.value as OrderSortOption)
+            }}
+            className="h-10 border-2 border-border bg-background px-3 text-sm font-bold text-foreground outline-none focus:border-primary"
+          >
+            {ORDER_SORT_OPTIONS.map((option) => (
+              <option key={option} value={option}>
+                {ORDER_SORT_LABELS[option]}
+              </option>
+            ))}
           </select>
         </label>
         <Search className="size-4 text-muted-foreground" aria-hidden="true" />

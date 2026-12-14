@@ -30,6 +30,7 @@ export async function ensureBotSchema() {
       );
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS bot_lock_error_image_url text;
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS bot_lock_order_id integer;
+      ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS next_order_sort text NOT NULL DEFAULT 'newest';
       INSERT INTO bot_settings (id, bot_queue_locked)
       VALUES (1, false)
       ON CONFLICT (id) DO NOTHING;
