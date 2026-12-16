@@ -1,9 +1,81 @@
 const LEDGER_WEBHOOK_URL = 'https://ledger-one-gules.vercel.app/api/orders/playerok';
 const WEBHOOK_SECRET = '62c1194930525e81e4a1daddfb5a89971a6cfafcc70ff12b6b507c40713748f3'; // Must match WEBHOOK_SECRET in .env.local
 const MAX_CONCURRENT_WEBHOOKS = 4;
+const COOKIE_KEEPALIVE_ALARM = 'playerok-cookie-keepalive';
+const COOKIE_KEEPALIVE_MINUTES = 4;
+const COOKIE_REFRESH_SKIP_MS = 10 * 60 * 1000;
+const ANALYTICS_COOKIE_PATTERN = /^(_ga|_gid|_ym_|_fbp|_tt_|utm|amplitude|intercom|crisp)/i;
 const inFlightDealIds = new Set();
 let storageWriteQueue = Promise.resolve();
 let activeMessageBatch = false;
+let inFlightCookieSync = null;
+let cookieChangeDebounceTimer = null;
+
+function ensureKeepaliveAlarm() {
+  if (!chrome.alarms) return;
+  chrome.alarms.get(COOKIE_KEEPALIVE_ALARM, (existing) => {
+    if (!existing || existing.periodInMinutes !== COOKIE_KEEPALIVE_MINUTES) {
+      chrome.alarms.create(COOKIE_KEEPALIVE_ALARM, {
+        periodInMinutes: COOKIE_KEEPALIVE_MINUTES
+      });
+    }
+  });
+}
+
+if (chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    ensureKeepaliveAlarm();
+    collectPlayerokCookieData()
+      .then(({ count, hasNonAnalyticsCookie }) => {
+        if (count > 0 && hasNonAnalyticsCookie) {
+          return syncPlayerokCookiesToLedger(undefined, undefined, { auto: true });
+        }
+      })
+      .catch(() => {});
+  });
+}
+
+if (chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    ensureKeepaliveAlarm();
+  });
+}
+
+if (chrome.alarms) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm?.name !== COOKIE_KEEPALIVE_ALARM) return;
+    collectPlayerokCookieData()
+      .then(({ count, hasNonAnalyticsCookie }) => {
+        if (count > 0 && hasNonAnalyticsCookie) {
+          return syncPlayerokCookiesToLedger(undefined, undefined, {
+            auto: true,
+            refreshFirst: true
+          });
+        }
+      })
+      .catch(() => {});
+  });
+}
+
+if (chrome.cookies?.onChanged) {
+  chrome.cookies.onChanged.addListener((changeInfo) => {
+    const domain = String(changeInfo?.cookie?.domain || '')
+      .replace(/^\.+/, '')
+      .toLowerCase();
+    if (domain !== 'playerok.com' && !domain.endsWith('.playerok.com')) return;
+    if (changeInfo.removed && changeInfo.cause === 'overwrite') return;
+
+    if (cookieChangeDebounceTimer) {
+      clearTimeout(cookieChangeDebounceTimer);
+    }
+    cookieChangeDebounceTimer = setTimeout(() => {
+      cookieChangeDebounceTimer = null;
+      syncPlayerokCookiesToLedger(undefined, undefined, { auto: true }).catch(() => {});
+    }, 2000);
+  });
+}
+
+ensureKeepaliveAlarm();
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'LEDGER_PLAYEROK_PRESENCE_SCAN') {
@@ -29,6 +101,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
     return true;
   }
+  if (message?.type === 'LEDGER_PLAYEROK_SYNC_COOKIES') {
+    if (!isLedgerSender(sender)) {
+      sendResponse({ error: 'Cookie sync requests are only accepted from the Ledger app.' });
+      return false;
+    }
+
+    syncPlayerokCookiesToLedger(undefined, undefined, {
+      force: true,
+      refreshFirst: message.refreshFirst !== false
+    })
+      .then(sendResponse)
+      .catch((err) => {
+        console.error('[Playerok Bridge] Could not sync cookies to Ledger:', err);
+        sendResponse({ error: err.message || 'Failed to sync cookies to Ledger.' });
+      });
+    return true;
+  }
   if (message?.type === 'SYNC_OFFERS_TO_LEDGER') {
     syncOffersToLedger(message.offers)
       .then(sendResponse)
@@ -39,7 +128,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.type === 'SYNC_COOKIES_TO_LEDGER') {
-    syncPlayerokCookiesToLedger(message.ordersQuery, message.ordersVariables)
+    syncPlayerokCookiesToLedger(message.ordersQuery, message.ordersVariables, { force: true })
       .then(sendResponse)
       .catch((err) => {
         console.error('[Playerok Bridge] Could not sync cookies to Ledger:', err);
@@ -311,6 +400,9 @@ async function processDealsPayload(deals, tabId, forceSync) {
   });
 
   await Promise.all(workers);
+  if (result.accepted > 0 || result.repaired > 0 || result.alreadyLogged > 0) {
+    syncPlayerokCookiesToLedger(undefined, undefined, { auto: true }).catch(() => {});
+  }
   return result;
 }
 
@@ -322,12 +414,26 @@ function persistLoggedDeals(loggedDeals) {
   return write;
 }
 
+async function getLedgerBaseUrl() {
+  const prodTabs = await chrome.tabs.query({
+    url: ['https://ledger-one-gules.vercel.app/*']
+  });
+  if (prodTabs[0]?.url) {
+    return new URL(prodTabs[0].url).origin;
+  }
+  const localTabs = await chrome.tabs.query({
+    url: ['http://localhost/*', 'http://127.0.0.1/*']
+  });
+  const ledgerLocalTab = localTabs.find((tab) => /ledger/i.test(tab.title || ''));
+  if (ledgerLocalTab?.url) {
+    return new URL(ledgerLocalTab.url).origin;
+  }
+  return 'https://ledger-one-gules.vercel.app';
+}
+
 async function syncOffersToLedger(offers) {
   if (!Array.isArray(offers) || offers.length === 0) return { count: 0 };
-  const ledgerTabs = await chrome.tabs.query({
-    url: ['http://localhost/*', 'http://127.0.0.1/*', 'https://ledger-one-gules.vercel.app/*']
-  });
-  const baseUrl = ledgerTabs[0]?.url ? new URL(ledgerTabs[0].url).origin : 'https://ledger-one-gules.vercel.app';
+  const baseUrl = await getLedgerBaseUrl();
   const targetUrl = `${baseUrl}/api/offers/batch`;
 
   const response = await fetch(targetUrl, {
@@ -348,59 +454,168 @@ async function syncOffersToLedger(offers) {
     const errorText = await response.text();
     throw new Error(`Ledger error (HTTP ${response.status}): ${errorText.slice(0, 200)}`);
   }
+  syncPlayerokCookiesToLedger(undefined, undefined, { auto: true }).catch(() => {});
   return { success: true, count: offers.length };
 }
 
-async function syncPlayerokCookiesToLedger(ordersQuery, ordersVariables) {
+async function collectPlayerokCookieData() {
+  const [graphqlCookies, rootCookies] = await Promise.all([
+    chrome.cookies.getAll({ url: 'https://playerok.com/graphql' }),
+    chrome.cookies.getAll({ url: 'https://playerok.com/' })
+  ]);
+
+  const nowMs = Date.now();
+  const byName = new Map();
+
+  for (const cookie of [...rootCookies, ...graphqlCookies]) {
+    if (!cookie?.name || !cookie?.value) continue;
+    if (cookie.expirationDate && cookie.expirationDate * 1000 <= nowMs) continue;
+    byName.set(cookie.name, cookie.value);
+  }
+
+  const sortedEntries = Array.from(byName.entries()).sort(([a], [b]) => a.localeCompare(b));
+  const cookieString = sortedEntries.map(([name, value]) => `${name}=${value}`).join('; ');
+  const hasNonAnalyticsCookie = sortedEntries.some(([name]) => !ANALYTICS_COOKIE_PATTERN.test(name));
+
+  return {
+    cookieString,
+    count: sortedEntries.length,
+    hasNonAnalyticsCookie
+  };
+}
+
+async function refreshPlayerokCookiesInBrowser() {
   try {
-    const cookies = await chrome.cookies.getAll({ domain: 'playerok.com' });
-    if (!cookies || cookies.length === 0) {
-      return { error: 'No Playerok cookies found in Chrome. Make sure you are logged in to Playerok.' };
-    }
-
-    const cookieString = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-    const ledgerTabs = await chrome.tabs.query({
-      url: ['http://localhost/*', 'http://127.0.0.1/*', 'https://ledger-one-gules.vercel.app/*']
-    });
-    const baseUrl = ledgerTabs[0]?.url ? new URL(ledgerTabs[0].url).origin : 'https://ledger-one-gules.vercel.app';
-    const targetUrl = `${baseUrl}/api/playerok/session`;
-
-    const res = await fetch(targetUrl, {
+    const resp = await fetch('https://playerok.com/graphql', {
       method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
-        'x-webhook-secret': WEBHOOK_SECRET
+        'apollo-require-preflight': 'true',
+        'apollographql-client-name': 'web'
       },
       body: JSON.stringify({
-        cookies: cookieString,
-        ordersQuery: typeof ordersQuery === 'string' && ordersQuery.trim() ? ordersQuery.trim() : undefined,
-        ordersVariables: typeof ordersVariables === 'string' && ordersVariables.trim() ? ordersVariables.trim() : undefined
+        operationName: 'viewer',
+        query: 'query viewer { viewer { id } }'
       })
     });
 
-    if (!res.ok) {
-      const errText = await res.text();
-      return { error: `Ledger error (HTTP ${res.status}): ${errText.slice(0, 200)}` };
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || (Array.isArray(data?.errors) && data.errors.length > 0)) {
+      await fetch('https://playerok.com/chats', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store'
+      });
     }
-
-    const data = await res.json();
-    return {
-      success: true,
-      count: cookies.length,
-      hasOrdersQuery: Boolean(ordersQuery && ordersQuery.trim()),
-      updatedAt: data.updatedAt
-    };
-  } catch (err) {
-    return { error: err.message || 'Failed to sync cookies to Ledger.' };
+  } catch {
+    // Non-fatal keepalive network failure; cookie jar collection still runs.
   }
+}
+
+async function runCookieSync(ordersQuery, ordersVariables, options = {}) {
+  if (options.refreshFirst) {
+    await refreshPlayerokCookiesInBrowser();
+  }
+
+  const { cookieString, count, hasNonAnalyticsCookie } = await collectPlayerokCookieData();
+  if (count === 0) {
+    if (options.auto) return { skipped: true };
+    return { error: 'No Playerok cookies found in Chrome. Make sure you are logged in to Playerok.' };
+  }
+
+  if (options.auto && !hasNonAnalyticsCookie) {
+    return { skipped: true };
+  }
+
+  const trimmedQuery = typeof ordersQuery === 'string' && ordersQuery.trim() ? ordersQuery.trim() : undefined;
+  const trimmedVars =
+    typeof ordersVariables === 'string' && ordersVariables.trim() ? ordersVariables.trim() : undefined;
+
+  if (options.auto && !options.force && !trimmedQuery) {
+    const { lastSyncedCookieString, lastSyncedCookieAt } = await chrome.storage.local.get([
+      'lastSyncedCookieString',
+      'lastSyncedCookieAt'
+    ]);
+    if (
+      lastSyncedCookieString === cookieString &&
+      typeof lastSyncedCookieAt === 'number' &&
+      Date.now() - lastSyncedCookieAt < COOKIE_REFRESH_SKIP_MS
+    ) {
+      return {
+        success: true,
+        skipped: true,
+        count,
+        updatedAt: new Date(lastSyncedCookieAt).toISOString()
+      };
+    }
+  }
+
+  const baseUrl = await getLedgerBaseUrl();
+  const targetUrl = `${baseUrl}/api/playerok/session`;
+
+  const res = await fetch(targetUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-webhook-secret': WEBHOOK_SECRET
+    },
+    body: JSON.stringify({
+      cookies: cookieString,
+      userAgent: navigator.userAgent,
+      ordersQuery: trimmedQuery,
+      ordersVariables: trimmedVars
+    })
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    return { error: `Ledger error (HTTP ${res.status}): ${errText.slice(0, 200)}` };
+  }
+
+  const data = await res.json();
+  await chrome.storage.local.set({
+    lastSyncedCookieString: cookieString,
+    lastSyncedCookieAt: Date.now()
+  });
+
+  return {
+    success: true,
+    count,
+    hasOrdersQuery: Boolean(data.hasOrdersQuery ?? trimmedQuery),
+    updatedAt: data.updatedAt
+  };
+}
+
+async function syncPlayerokCookiesToLedger(ordersQuery, ordersVariables, options = {}) {
+  const hasExplicitQuery = typeof ordersQuery === 'string' && ordersQuery.trim().length > 0;
+  if (inFlightCookieSync) {
+    if (!options.force && !hasExplicitQuery) {
+      return inFlightCookieSync;
+    }
+    await inFlightCookieSync.catch(() => {});
+  }
+
+  const syncPromise = (async () => {
+    try {
+      return await runCookieSync(ordersQuery, ordersVariables, options);
+    } catch (err) {
+      return { error: err.message || 'Failed to sync cookies to Ledger.' };
+    } finally {
+      if (inFlightCookieSync === syncPromise) {
+        inFlightCookieSync = null;
+      }
+    }
+  })();
+
+  inFlightCookieSync = syncPromise;
+  return syncPromise;
 }
 
 async function syncChatsToLedger(mappings) {
   if (!Array.isArray(mappings) || mappings.length === 0) return { updated: 0 };
-  const ledgerTabs = await chrome.tabs.query({
-    url: ['http://localhost/*', 'http://127.0.0.1/*', 'https://ledger-one-gules.vercel.app/*']
-  });
-  const baseUrl = ledgerTabs[0]?.url ? new URL(ledgerTabs[0].url).origin : 'https://ledger-one-gules.vercel.app';
+  const baseUrl = await getLedgerBaseUrl();
   const targetUrl = `${baseUrl}/api/playerok/chats`;
 
   const response = await fetch(targetUrl, {

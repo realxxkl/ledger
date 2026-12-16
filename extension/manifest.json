@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Playerok Ledger & Auth Bridge",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "Syncs Playerok offers and orders with the Ledger and sends reviewed messages to selected buyers.",
   "permissions": [
     "storage",
     "scripting",
-    "cookies"
+    "cookies",
+    "alarms"
   ],
   "host_permissions": [
     "*://*.playerok.com/*",

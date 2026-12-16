@@ -1,9 +1,15 @@
 import { NextRequest, NextResponse } from "next/server"
-import { desc, eq, inArray } from "drizzle-orm"
+import { eq, inArray } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOffersSchema } from "@/lib/db/ensure-offers-schema"
-import { offers, playerokSession } from "@/lib/db/schema"
+import { offers } from "@/lib/db/schema"
+import {
+  DEFAULT_PLAYEROK_USER_AGENT,
+  getLatestPlayerokSession,
+  playerokFetch,
+  type PlayerokSessionRecord,
+} from "@/lib/playerok-session"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -137,28 +143,25 @@ const ITEM_STATUS_QUERIES = [
 
 async function fetchPlayerokItemLiveStatus(
   itemId: string,
-  cookieString: string,
+  session: PlayerokSessionRecord,
 ): Promise<RemoteItemStatus | null> {
-  const userAgent =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-
-  const gqlHeaders: Record<string, string> = {
-    Accept: "*/*",
-    "Content-Type": "application/json",
-    Cookie: cookieString,
-    "User-Agent": userAgent,
-    Origin: "https://playerok.com",
-    Referer: "https://playerok.com/",
-    "apollo-require-preflight": "true",
-    "apollographql-client-name": "web",
-    "x-gql-op": "item",
-  }
+  const userAgent = session.userAgent || DEFAULT_PLAYEROK_USER_AGENT
 
   for (const query of ITEM_STATUS_QUERIES) {
     try {
-      const resp = await fetch("https://playerok.com/graphql", {
+      const resp = await playerokFetch(session, "https://playerok.com/graphql", {
         method: "POST",
-        headers: gqlHeaders,
+        headers: {
+          Accept: "*/*",
+          "Content-Type": "application/json",
+          Cookie: session.cookies,
+          "User-Agent": userAgent,
+          Origin: "https://playerok.com",
+          Referer: "https://playerok.com/",
+          "apollo-require-preflight": "true",
+          "apollographql-client-name": "web",
+          "x-gql-op": "item",
+        },
         body: JSON.stringify({
           operationName: "item",
           query,
@@ -183,13 +186,14 @@ async function fetchPlayerokItemLiveStatus(
   }
 
   try {
-    const restResp = await fetch(
+    const restResp = await playerokFetch(
+      session,
       `https://playerok.com/rest-api/public/item/${encodeURIComponent(itemId)}`,
       {
         method: "GET",
         headers: {
           Accept: "application/json",
-          Cookie: cookieString,
+          Cookie: session.cookies,
           "User-Agent": userAgent,
           Origin: "https://playerok.com",
           Referer: "https://playerok.com/",
@@ -269,14 +273,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "No offer ID(s) provided." }, { status: 400 })
     }
 
-    const sessionRows = await db
-      .select()
-      .from(playerokSession)
-      .orderBy(desc(playerokSession.updatedAt))
-      .limit(1)
-
-    const cookieString = sessionRows[0]?.cookies?.trim()
-    if (!cookieString) {
+    const playerokSessionRecord = await getLatestPlayerokSession()
+    if (!playerokSessionRecord) {
       return NextResponse.json(
         {
           error:
@@ -298,11 +296,9 @@ export async function POST(request: NextRequest) {
     const alreadyInStateIds: string[] = []
     const failedIds: FailedOfferResult[] = []
 
-    const requestHeaders: Record<string, string> = {
+    const baseHeaders: Record<string, string> = {
       Accept: "*/*",
-      Cookie: cookieString,
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+      "User-Agent": playerokSessionRecord.userAgent || DEFAULT_PLAYEROK_USER_AGENT,
       Origin: "https://playerok.com",
       Referer: "https://playerok.com/",
       "Cache-Control": "no-cache",
@@ -316,9 +312,12 @@ export async function POST(request: NextRequest) {
 
       for (let attempt = 0; attempt < maxRateLimitAttempts; attempt += 1) {
         try {
-          const response = await fetch(url, {
+          const response = await playerokFetch(playerokSessionRecord, url, {
             method: "POST",
-            headers: requestHeaders,
+            headers: {
+              ...baseHeaders,
+              Cookie: playerokSessionRecord.cookies,
+            },
           })
 
           if (response.ok) {
@@ -363,7 +362,7 @@ export async function POST(request: NextRequest) {
           const parsedMessage = parsePlayerokErrorBody(errText, response.status)
 
           if (response.status === 400) {
-            const live = await fetchPlayerokItemLiveStatus(itemId, cookieString)
+            const live = await fetchPlayerokItemLiveStatus(itemId, playerokSessionRecord)
             const now = new Date()
 
             if (live && live.onSale === onSale) {

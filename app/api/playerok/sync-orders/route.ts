@@ -3,8 +3,15 @@ import { and, desc, eq, inArray, or, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
-import { entries, playerokSession, presets } from "@/lib/db/schema"
+import { entries, presets } from "@/lib/db/schema"
 import { parseVbucksAmount } from "@/lib/bot-status"
+import {
+  DEFAULT_PLAYEROK_USER_AGENT,
+  getLatestPlayerokSession,
+  isPlayerokGraphqlAuthError,
+  playerokFetch,
+  refreshPlayerokSessionCookies,
+} from "@/lib/playerok-session"
 import {
   PLAYEROK_GRAPHQL_URL,
   type DealFetchContext,
@@ -57,21 +64,15 @@ export async function POST(request: NextRequest) {
 
     await ensureOrderTrackingSchema()
 
-    const sessionRows = await db
-      .select()
-      .from(playerokSession)
-      .orderBy(desc(playerokSession.updatedAt))
-      .limit(1)
-
-    const cookieString = sessionRows[0]?.cookies?.trim()
-    if (!cookieString) {
+    const playerokSessionRecord = await getLatestPlayerokSession()
+    if (!playerokSessionRecord) {
       return NextResponse.json(
         { error: "No Playerok cookies saved on Ledger yet. Click [Sync Cookies] in the extension widget first." },
         { status: 400 },
       )
     }
 
-    const query = sessionRows[0]?.ordersQuery
+    const query = playerokSessionRecord.ordersQuery
     if (!query || isInvalidOrdersQuery(query)) {
       return NextResponse.json(
         {
@@ -85,19 +86,21 @@ export async function POST(request: NextRequest) {
     const cleanQuery = deduplicateGraphQLFragments(query)
 
     let parsedVariables: Record<string, unknown> = {}
-    if (sessionRows[0]?.ordersVariables) {
+    if (playerokSessionRecord.ordersVariables) {
       try {
-        parsedVariables = JSON.parse(sessionRows[0].ordersVariables) as Record<string, unknown>
+        parsedVariables = JSON.parse(playerokSessionRecord.ordersVariables) as Record<string, unknown>
       } catch {
         // Ignore malformed cached variables JSON.
       }
     }
 
     const operationName = extractOperationName(cleanQuery)
-    const requestHeaders = buildPlayerokRequestHeaders(cookieString, {
-      op: operationName,
-      referer: "https://playerok.com/",
-    })
+    const getOrdersRequestHeaders = () =>
+      buildPlayerokRequestHeaders(playerokSessionRecord.cookies, {
+        op: operationName,
+        referer: "https://playerok.com/",
+        userAgent: playerokSessionRecord.userAgent,
+      })
 
     const savedPresets = await db.select({ name: presets.name, cost: presets.cost }).from(presets)
     let accepted = 0
@@ -114,12 +117,13 @@ export async function POST(request: NextRequest) {
     const maxPages = 10
     const seenCursors = new Set<string>()
     let lastResponseData: unknown = null
+    let retriedPage1Auth = false
 
     while (pageCount < maxPages) {
       pageCount++
-      const response = await fetch(PLAYEROK_GRAPHQL_URL, {
+      const response = await playerokFetch(playerokSessionRecord, PLAYEROK_GRAPHQL_URL, {
         method: "POST",
-        headers: requestHeaders,
+        headers: getOrdersRequestHeaders(),
         body: JSON.stringify({
           ...(operationName ? { operationName } : {}),
           query: cleanQuery,
@@ -145,9 +149,23 @@ export async function POST(request: NextRequest) {
         break
       }
 
-      const data = (await response.json()) as { data?: unknown; errors?: Array<{ message?: string }> }
+      const data = (await response.json()) as {
+        data?: unknown
+        errors?: Array<{ message?: string; extensions?: { code?: string } }>
+      }
       lastResponseData = data
       if (data.errors && data.errors.length > 0) {
+        if (
+          pageCount === 1 &&
+          !retriedPage1Auth &&
+          isPlayerokGraphqlAuthError(data.errors) &&
+          !playerokSessionRecord.refreshAttempted &&
+          (await refreshPlayerokSessionCookies(playerokSessionRecord))
+        ) {
+          retriedPage1Auth = true
+          pageCount = 0
+          continue
+        }
         if (pageCount === 1) {
           const msg = data.errors.map((e) => e.message).join("; ")
           return NextResponse.json(
@@ -187,9 +205,9 @@ export async function POST(request: NextRequest) {
       const rbVars = buildStatusVariantVariables(parsedVariables, [rbStatus])
       if (!rbVars) continue
       try {
-        const rbResp = await fetch(PLAYEROK_GRAPHQL_URL, {
+        const rbResp = await playerokFetch(playerokSessionRecord, PLAYEROK_GRAPHQL_URL, {
           method: "POST",
-          headers: requestHeaders,
+          headers: getOrdersRequestHeaders(),
           body: JSON.stringify({
             ...(operationName ? { operationName } : {}),
             query: cleanQuery,
@@ -229,12 +247,13 @@ export async function POST(request: NextRequest) {
       }
       const profileUserId = findUserId(parsedVariables)
       if (profileUserId) {
-        const htmlResp = await fetch(
+        const htmlResp = await playerokFetch(
+          playerokSessionRecord,
           `https://playerok.com/profile/${encodeURIComponent(profileUserId)}/sales?status=rolled-back`,
           {
             headers: {
-              Cookie: cookieString,
-              "User-Agent": requestHeaders["User-Agent"] || "Mozilla/5.0",
+              Cookie: playerokSessionRecord.cookies,
+              "User-Agent": playerokSessionRecord.userAgent || DEFAULT_PLAYEROK_USER_AGENT,
               Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
               Referer: "https://playerok.com/",
             },
@@ -345,7 +364,8 @@ export async function POST(request: NextRequest) {
     let sharedAuthError: string | null = null
     if (neededRepairIds.size > 0) {
       const historyScan = await scanOrdersQueryForDeals({
-        cookieString,
+        cookieString: playerokSessionRecord.cookies,
+        session: playerokSessionRecord,
         ordersQuery: cleanQuery,
         ordersVariables: parsedVariables,
         neededIds: neededRepairIds,
@@ -409,7 +429,7 @@ export async function POST(request: NextRequest) {
       if (fetchCtx.authFailedError) break
       const batch = fetchList.slice(i, i + DETAIL_CONCURRENCY)
       const fetchedBatch = await Promise.all(
-        batch.map((dealId) => fetchPlayerokDealDetails(dealId, cookieString, fetchCtx)),
+        batch.map((dealId) => fetchPlayerokDealDetails(dealId, playerokSessionRecord, fetchCtx)),
       )
       for (const res of fetchedBatch) {
         if (res.authError && !sharedAuthError) {

@@ -165,6 +165,7 @@ export const playerokSession = pgTable("playerok_session", {
   cookies: text("cookies").notNull(),
   ordersQuery: text("orders_query"),
   ordersVariables: text("orders_variables"),
+  userAgent: text("user_agent"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 

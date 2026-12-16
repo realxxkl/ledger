@@ -1,8 +1,8 @@
 import crypto from "node:crypto"
-import { desc, eq, sql } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
-import { entries, playerokSession } from "@/lib/db/schema"
+import { entries } from "@/lib/db/schema"
 import { getBotMedia, mimeToExtension } from "@/lib/bot-media"
 import {
   type DealFetchContext,
@@ -13,6 +13,14 @@ import {
   scanOrdersQueryForDeals,
 } from "@/lib/playerok-deal-fetch"
 import { sanitizeUuid, UUID_SQL_REGEX } from "@/lib/playerok-order-utils"
+import {
+  DEFAULT_PLAYEROK_USER_AGENT,
+  getLatestPlayerokSession,
+  isPlayerokGraphqlAuthError,
+  playerokFetch,
+  refreshPlayerokSessionCookies,
+  type PlayerokSessionRecord,
+} from "@/lib/playerok-session"
 
 export function isPlayerokOrderRecord(
   source?: string | null,
@@ -42,12 +50,6 @@ export type PlayerokAuthMessageResult = {
   alreadySent: boolean
   chatId: string | null
   error: string | null
-}
-
-type PlayerokSessionSnapshot = {
-  cookies: string
-  ordersQuery: string | null
-  ordersVariables: string | null
 }
 
 const UPLOAD_CHAT_IMAGE_MUTATION = `
@@ -92,7 +94,7 @@ const UPDATE_DEAL_MUTATION = `
 `
 
 function buildPlayerokHeaders(
-  cookieString: string,
+  session: PlayerokSessionRecord,
   op: string,
   path: string,
   referer: string,
@@ -101,9 +103,8 @@ function buildPlayerokHeaders(
   return {
     Accept: "*/*",
     ...(includeJsonContentType ? { "Content-Type": "application/json" } : {}),
-    Cookie: cookieString,
-    "User-Agent":
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    Cookie: session.cookies,
+    "User-Agent": session.userAgent || DEFAULT_PLAYEROK_USER_AGENT,
     Origin: "https://playerok.com",
     Referer: referer,
     "apollo-require-preflight": "true",
@@ -116,11 +117,12 @@ function buildPlayerokHeaders(
 
 async function parsePlayerokGraphqlResponse<T>(
   response: Response,
-): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
+): Promise<{ ok: true; data: T } | { ok: false; error: string; isAuthError?: boolean }> {
   if (!response.ok) {
-    if (response.status === 403) {
+    if (response.status === 401 || response.status === 403) {
       return {
         ok: false,
+        isAuthError: true,
         error:
           "Cloudflare blocked the request (403) or Playerok cookies expired. Click [Sync Cookies] in the extension and retry.",
       }
@@ -143,44 +145,31 @@ async function parsePlayerokGraphqlResponse<T>(
     return { ok: false, error: detail }
   }
 
-  let json: { data?: T; errors?: Array<{ message?: string }> }
+  let json: { data?: T; errors?: Array<{ message?: string; extensions?: { code?: string } }> }
   try {
-    json = (await response.json()) as { data?: T; errors?: Array<{ message?: string }> }
+    json = (await response.json()) as {
+      data?: T
+      errors?: Array<{ message?: string; extensions?: { code?: string } }>
+    }
   } catch {
     return { ok: false, error: "Invalid JSON response from Playerok" }
   }
 
   if (Array.isArray(json.errors) && json.errors.length > 0) {
     const msg = json.errors.map((e) => e?.message || "GraphQL error").join("; ")
-    return { ok: false, error: msg || "GraphQL error returned by Playerok" }
+    return {
+      ok: false,
+      isAuthError: isPlayerokGraphqlAuthError(json.errors),
+      error: msg || "GraphQL error returned by Playerok",
+    }
   }
 
   return { ok: true, data: (json.data ?? {}) as T }
 }
 
-async function getLatestPlayerokSession(): Promise<PlayerokSessionSnapshot | null> {
-  const sessionRows = await db
-    .select({
-      cookies: playerokSession.cookies,
-      ordersQuery: playerokSession.ordersQuery,
-      ordersVariables: playerokSession.ordersVariables,
-    })
-    .from(playerokSession)
-    .orderBy(desc(playerokSession.updatedAt))
-    .limit(1)
-
-  const cookies = sessionRows[0]?.cookies?.trim()
-  if (!cookies) return null
-  return {
-    cookies,
-    ordersQuery: sessionRows[0]?.ordersQuery ?? null,
-    ordersVariables: sessionRows[0]?.ordersVariables ?? null,
-  }
-}
-
 function createPlayerokDealResolver(
   dealId: string | null,
-  session: PlayerokSessionSnapshot,
+  session: PlayerokSessionRecord,
 ): () => Promise<{ deal: DealNode | null; error: string | null }> {
   let cachedResolution: Promise<{ deal: DealNode | null; error: string | null }> | null = null
 
@@ -192,7 +181,7 @@ function createPlayerokDealResolver(
         preferredVariantIndex: null,
         authFailedError: null,
       }
-      const direct = await fetchPlayerokDealDetails(dealId, session.cookies, ctx)
+      const direct = await fetchPlayerokDealDetails(dealId, session, ctx)
       let deal = direct.deal
       let firstError = direct.authError || direct.errors[0] || null
 
@@ -217,6 +206,7 @@ function createPlayerokDealResolver(
         }
         const scanResult = await scanOrdersQueryForDeals({
           cookieString: session.cookies,
+          session,
           ordersQuery: session.ordersQuery,
           ordersVariables: parsedVars,
           neededIds: new Set([dealId.toLowerCase()]),
@@ -303,36 +293,48 @@ async function resolveOrderPlayerokChatId(params: {
 }
 
 async function sendPlayerokChatMessage(params: {
-  cookieString: string
+  session: PlayerokSessionRecord
   chatId: string
   text: string
   imagesIds?: string[]
 }): Promise<{ ok: true; messageId: string } | { ok: false; error: string }> {
-  const msgResp = await fetch("https://playerok.com/graphql", {
-    method: "POST",
-    headers: buildPlayerokHeaders(
-      params.cookieString,
-      "createChatMessage",
-      "/chats/[id]",
-      `https://playerok.com/chats/${encodeURIComponent(params.chatId)}`,
-      true,
-    ),
-    body: JSON.stringify({
-      operationName: "createChatMessage",
-      variables: {
-        input: {
-          chatId: params.chatId,
-          imagesIds: params.imagesIds ?? [],
-          text: params.text,
+  const execute = () =>
+    playerokFetch(params.session, "https://playerok.com/graphql", {
+      method: "POST",
+      headers: buildPlayerokHeaders(
+        params.session,
+        "createChatMessage",
+        "/chats/[id]",
+        `https://playerok.com/chats/${encodeURIComponent(params.chatId)}`,
+        true,
+      ),
+      body: JSON.stringify({
+        operationName: "createChatMessage",
+        variables: {
+          input: {
+            chatId: params.chatId,
+            imagesIds: params.imagesIds ?? [],
+            text: params.text,
+          },
         },
-      },
-      query: CREATE_CHAT_MESSAGE_MUTATION,
-    }),
-  })
+        query: CREATE_CHAT_MESSAGE_MUTATION,
+      }),
+    })
 
-  const msgParsed = await parsePlayerokGraphqlResponse<{
+  let msgParsed = await parsePlayerokGraphqlResponse<{
     createChatMessage?: { id?: string } | null
-  }>(msgResp)
+  }>(await execute())
+
+  if (
+    !msgParsed.ok &&
+    msgParsed.isAuthError &&
+    !params.session.refreshAttempted &&
+    (await refreshPlayerokSessionCookies(params.session))
+  ) {
+    msgParsed = await parsePlayerokGraphqlResponse<{
+      createChatMessage?: { id?: string } | null
+    }>(await execute())
+  }
 
   if (!msgParsed.ok) {
     return { ok: false, error: msgParsed.error }
@@ -404,7 +406,7 @@ export async function sendPlayerokAuthMessage(orderId: number): Promise<Playerok
     }
 
     const sentResult = await sendPlayerokChatMessage({
-      cookieString: session.cookies,
+      session,
       chatId,
       text: PLAYEROK_AUTH_MESSAGE,
       imagesIds: [],
@@ -533,7 +535,6 @@ export async function fulfillOrderOnPlayerok(input: {
       }
     }
 
-    const cookieString = session.cookies
     const resolveDealFromPlayerok = createPlayerokDealResolver(dealId, session)
 
     const errors: string[] = []
@@ -572,7 +573,7 @@ export async function fulfillOrderOnPlayerok(input: {
           if (input.allowWithoutImage) {
             try {
               const msgResult = await sendPlayerokChatMessage({
-                cookieString,
+                session,
                 chatId,
                 text: completionText,
                 imagesIds: [],
@@ -596,45 +597,64 @@ export async function fulfillOrderOnPlayerok(input: {
           }
         } else {
           try {
-            const formData = new FormData()
-            formData.append(
-              "operations",
-              JSON.stringify({
-                operationName: "uploadChatImageIntoTemporaryStore",
-                variables: {
-                  file: null,
-                  input: {
-                    chatId,
-                    clientAttachmentId: crypto.randomUUID(),
+            const resolvedBuffer = imgBuffer
+            const resolvedMimeType = imgMimeType
+            const ext = mimeToExtension(resolvedMimeType)
+            const targetChatId = chatId
+            const buildUploadFormData = () => {
+              const formData = new FormData()
+              formData.append(
+                "operations",
+                JSON.stringify({
+                  operationName: "uploadChatImageIntoTemporaryStore",
+                  variables: {
+                    file: null,
+                    input: {
+                      chatId: targetChatId,
+                      clientAttachmentId: crypto.randomUUID(),
+                    },
                   },
-                },
-                query: UPLOAD_CHAT_IMAGE_MUTATION,
-              }),
-            )
-            formData.append("map", JSON.stringify({ "1": ["variables.file"] }))
-            const ext = mimeToExtension(imgMimeType)
-            formData.append(
-              "1",
-              new File([new Uint8Array(imgBuffer)], `chat-image-${Date.now()}.${ext}`, {
-                type: imgMimeType,
-              }),
-            )
+                  query: UPLOAD_CHAT_IMAGE_MUTATION,
+                }),
+              )
+              formData.append("map", JSON.stringify({ "1": ["variables.file"] }))
+              formData.append(
+                "1",
+                new File([new Uint8Array(resolvedBuffer)], `chat-image-${Date.now()}.${ext}`, {
+                  type: resolvedMimeType,
+                }),
+              )
+              return formData
+            }
 
-            const uploadResp = await fetch("https://playerok.com/graphql", {
-              method: "POST",
-              headers: buildPlayerokHeaders(
-                cookieString,
-                "uploadChatImageIntoTemporaryStore",
-                "/chats/[id]",
-                `https://playerok.com/chats/${encodeURIComponent(chatId)}`,
-                false,
-              ),
-              body: formData,
-            })
+            const runUpload = () =>
+              playerokFetch(session, "https://playerok.com/graphql", {
+                method: "POST",
+                headers: buildPlayerokHeaders(
+                  session,
+                  "uploadChatImageIntoTemporaryStore",
+                  "/chats/[id]",
+                  `https://playerok.com/chats/${encodeURIComponent(targetChatId)}`,
+                  false,
+                ),
+                body: buildUploadFormData(),
+                retryBodyFactory: buildUploadFormData,
+              })
 
-            const uploadParsed = await parsePlayerokGraphqlResponse<{
+            let uploadParsed = await parsePlayerokGraphqlResponse<{
               uploadChatImageIntoTemporaryStore?: { id?: string } | null
-            }>(uploadResp)
+            }>(await runUpload())
+
+            if (
+              !uploadParsed.ok &&
+              uploadParsed.isAuthError &&
+              !session.refreshAttempted &&
+              (await refreshPlayerokSessionCookies(session))
+            ) {
+              uploadParsed = await parsePlayerokGraphqlResponse<{
+                uploadChatImageIntoTemporaryStore?: { id?: string } | null
+              }>(await runUpload())
+            }
 
             if (!uploadParsed.ok) {
               errors.push(`Proof upload failed: ${uploadParsed.error}`)
@@ -644,7 +664,7 @@ export async function fulfillOrderOnPlayerok(input: {
                 errors.push("Proof upload failed: Playerok did not return an attachment ID.")
               } else {
                 const msgResult = await sendPlayerokChatMessage({
-                  cookieString,
+                  session,
                   chatId,
                   text: completionText,
                   imagesIds: [uploadedImageId],
@@ -672,30 +692,43 @@ export async function fulfillOrderOnPlayerok(input: {
 
     if (!dealCompleted) {
       try {
-        const dealResp = await fetch("https://playerok.com/graphql", {
-          method: "POST",
-          headers: buildPlayerokHeaders(
-            cookieString,
-            "updateDeal",
-            "/deal/[id]",
-            `https://playerok.com/deal/${encodeURIComponent(dealId)}`,
-            true,
-          ),
-          body: JSON.stringify({
-            operationName: "updateDeal",
-            variables: {
-              input: {
-                id: dealId,
-                status: "SENT",
+        const targetDealId = dealId
+        const runDealUpdate = () =>
+          playerokFetch(session, "https://playerok.com/graphql", {
+            method: "POST",
+            headers: buildPlayerokHeaders(
+              session,
+              "updateDeal",
+              "/deal/[id]",
+              `https://playerok.com/deal/${encodeURIComponent(targetDealId)}`,
+              true,
+            ),
+            body: JSON.stringify({
+              operationName: "updateDeal",
+              variables: {
+                input: {
+                  id: targetDealId,
+                  status: "SENT",
+                },
               },
-            },
-            query: UPDATE_DEAL_MUTATION,
-          }),
-        })
+              query: UPDATE_DEAL_MUTATION,
+            }),
+          })
 
-        const dealParsed = await parsePlayerokGraphqlResponse<{
+        let dealParsed = await parsePlayerokGraphqlResponse<{
           updateDeal?: { id?: string; status?: string } | null
-        }>(dealResp)
+        }>(await runDealUpdate())
+
+        if (
+          !dealParsed.ok &&
+          dealParsed.isAuthError &&
+          !session.refreshAttempted &&
+          (await refreshPlayerokSessionCookies(session))
+        ) {
+          dealParsed = await parsePlayerokGraphqlResponse<{
+            updateDeal?: { id?: string; status?: string } | null
+          }>(await runDealUpdate())
+        }
 
         if (dealParsed.ok && dealParsed.data.updateDeal?.id) {
           dealCompleted = true

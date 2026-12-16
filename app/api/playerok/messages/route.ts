@@ -1,10 +1,17 @@
 import { NextRequest, NextResponse } from "next/server"
-import { desc, eq, or, sql } from "drizzle-orm"
+import { eq, or, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
-import { entries, playerokSession } from "@/lib/db/schema"
+import { entries } from "@/lib/db/schema"
 import { sanitizeUuid, UUID_SQL_REGEX } from "@/lib/playerok-order-utils"
+import {
+  DEFAULT_PLAYEROK_USER_AGENT,
+  getLatestPlayerokSession,
+  isPlayerokGraphqlAuthError,
+  playerokFetch,
+  refreshPlayerokSessionCookies,
+} from "@/lib/playerok-session"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -72,13 +79,8 @@ export async function POST(request: NextRequest) {
     await ensureOrderTrackingSchema()
 
     // 1. Get saved cookies
-    const sessionRow = await db.select()
-      .from(playerokSession)
-      .orderBy(desc(playerokSession.updatedAt))
-      .limit(1)
-
-    const cookieString = sessionRow[0]?.cookies
-    if (!cookieString) {
+    const playerokSessionRecord = await getLatestPlayerokSession()
+    if (!playerokSessionRecord) {
       return NextResponse.json(
         {
           error: "No Playerok session cookies saved on Ledger. Use the extension widget to sync your cookies first.",
@@ -143,89 +145,104 @@ export async function POST(request: NextRequest) {
 
       // 2. Send via Playerok GraphQL with stored cookie
       try {
-        const response = await fetch("https://playerok.com/graphql", {
-          method: "POST",
-          headers: {
-            "Accept": "*/*",
-            "Content-Type": "application/json",
-            "Cookie": cookieString,
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-            "Origin": "https://playerok.com",
-            "Referer": `https://playerok.com/chats/${chatId}`,
-            "apollo-require-preflight": "true",
-            "apollographql-client-name": "web",
-            "x-gql-op": "createChatMessage",
-            "x-gql-path": `/chats/${chatId}`,
-          },
-          body: JSON.stringify({
-            operationName: "createChatMessage",
-            variables: {
-              input: {
-                chatId,
-                text: messageText,
-              },
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const response = await playerokFetch(playerokSessionRecord, "https://playerok.com/graphql", {
+            method: "POST",
+            headers: {
+              Accept: "*/*",
+              "Content-Type": "application/json",
+              Cookie: playerokSessionRecord.cookies,
+              "User-Agent": playerokSessionRecord.userAgent || DEFAULT_PLAYEROK_USER_AGENT,
+              Origin: "https://playerok.com",
+              Referer: `https://playerok.com/chats/${chatId}`,
+              "apollo-require-preflight": "true",
+              "apollographql-client-name": "web",
+              "x-gql-op": "createChatMessage",
+              "x-gql-path": `/chats/${chatId}`,
             },
-            query: CREATE_CHAT_MESSAGE_MUTATION,
-          }),
-        })
+            body: JSON.stringify({
+              operationName: "createChatMessage",
+              variables: {
+                input: {
+                  chatId,
+                  text: messageText,
+                },
+              },
+              query: CREATE_CHAT_MESSAGE_MUTATION,
+            }),
+          })
 
-        if (!response.ok) {
-          let errDetail = `HTTP ${response.status}`
-          if (response.status === 403) {
-            errDetail = "Cloudflare blocked the server request (403). Session cookies may have expired or need renewal via extension."
-          } else {
-            try {
-              const text = await response.text()
-              const parsed = JSON.parse(text)
-              if (parsed?.errors?.length > 0) {
-                errDetail = parsed.errors.map((e: { message?: string }) => e.message).join("; ")
-              } else if (parsed?.message) {
-                errDetail = parsed.message
+          if (!response.ok) {
+            let errDetail = `HTTP ${response.status}`
+            if (response.status === 401 || response.status === 403) {
+              errDetail = "Cloudflare blocked the server request (403). Session cookies may have expired or need renewal via extension."
+            } else {
+              try {
+                const text = await response.text()
+                const parsed = JSON.parse(text)
+                if (parsed?.errors?.length > 0) {
+                  errDetail = parsed.errors.map((e: { message?: string }) => e.message).join("; ")
+                } else if (parsed?.message) {
+                  errDetail = parsed.message
+                }
+              } catch {
+                // Ignore non-JSON error body.
               }
-            } catch {
-              // Ignore non-JSON error body.
             }
+
+            results.push({
+              buyerUsername,
+              status: response.status >= 500 ? "uncertain" : "failed",
+              detail: errDetail,
+            })
+            stopped = true
+            break
+          }
+
+          const data = (await response.json()) as {
+            data?: { createChatMessage?: { id?: string } | null } | null
+            errors?: Array<{ message?: string; extensions?: { code?: string } }>
+          }
+          if (data.errors && data.errors.length > 0) {
+            if (
+              attempt === 0 &&
+              isPlayerokGraphqlAuthError(data.errors) &&
+              !playerokSessionRecord.refreshAttempted &&
+              (await refreshPlayerokSessionCookies(playerokSessionRecord))
+            ) {
+              continue
+            }
+            const msg = data.errors.map((e) => e.message).join("; ")
+            results.push({
+              buyerUsername,
+              status: "failed",
+              detail: msg || "GraphQL error returned by Playerok",
+            })
+            stopped = true
+            break
+          }
+
+          const createdId = data?.data?.createChatMessage?.id
+          if (!createdId) {
+            results.push({
+              buyerUsername,
+              status: "uncertain",
+              detail: "No message ID returned by Playerok",
+            })
+            stopped = true
+            break
           }
 
           results.push({
             buyerUsername,
-            status: response.status >= 500 ? "uncertain" : "failed",
-            detail: errDetail,
+            status: "sent",
+            detail: "Message sent directly by Ledger server.",
           })
-          stopped = true
+
+          await delay(1000)
           break
         }
-
-        const data = await response.json()
-        if (data.errors && data.errors.length > 0) {
-          const msg = data.errors.map((e: { message?: string }) => e.message).join("; ")
-          results.push({
-            buyerUsername,
-            status: "failed",
-            detail: msg || "GraphQL error returned by Playerok",
-          })
-          stopped = true
-          break
-        }
-
-        const createdId = data?.data?.createChatMessage?.id
-        if (!createdId) {
-          results.push({
-            buyerUsername,
-            status: "uncertain",
-            detail: "No message ID returned by Playerok",
-          })
-          stopped = true
-          break
-        }
-
-        results.push({
-          buyerUsername,
-          status: "sent",
-          detail: "Message sent directly by Ledger server.",
-        })
-
-        await delay(1000)
+        if (stopped) break
       } catch (err) {
         results.push({
           buyerUsername,

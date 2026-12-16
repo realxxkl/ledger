@@ -324,13 +324,34 @@
         </button>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid rgba(255,255,255,0.12);padding-top:6px;">
-        <span id="pk-cookies-status" style="color:#e2e8f0;font-weight:500;">Cookies: Ready</span>
+        <span id="pk-cookies-status" style="color:#a7f3d0;font-weight:500;">Cookies: Auto-sync ON</span>
         <button id="pk-sync-cookies-btn" style="background:#8b5cf6;color:#fff;border:none;padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;">
           Sync Cookies
         </button>
       </div>
     `;
     document.body.appendChild(bar);
+
+    function renderSyncedCookiesTimestamp(timestampMs) {
+      const cookiesStatusEl = document.getElementById('pk-cookies-status');
+      if (!cookiesStatusEl || typeof timestampMs !== 'number' || !Number.isFinite(timestampMs)) return;
+      const timeLabel = new Date(timestampMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      cookiesStatusEl.innerText = `Cookies: Auto-synced ${timeLabel}`;
+      cookiesStatusEl.style.color = '#10b981';
+    }
+
+    if (chrome.storage?.local) {
+      chrome.storage.local.get('lastSyncedCookieAt', (stored) => {
+        if (stored?.lastSyncedCookieAt) {
+          renderSyncedCookiesTimestamp(stored.lastSyncedCookieAt);
+        }
+      });
+      chrome.storage.onChanged?.addListener((changes, areaName) => {
+        if (areaName === 'local' && typeof changes?.lastSyncedCookieAt?.newValue === 'number') {
+          renderSyncedCookiesTimestamp(changes.lastSyncedCookieAt.newValue);
+        }
+      });
+    }
 
     document.getElementById('pk-sync-offers-btn').onclick = (event) => {
       const statusEl = document.getElementById('pk-offers-status');

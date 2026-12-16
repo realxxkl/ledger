@@ -3,7 +3,8 @@ import { desc, eq, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
-import { entries, playerokSession, presets } from "@/lib/db/schema"
+import { entries, presets } from "@/lib/db/schema"
+import { getLatestPlayerokSession } from "@/lib/playerok-session"
 import {
   type DealFetchContext,
   type DealNode,
@@ -93,18 +94,8 @@ export async function POST(
       )
     }
 
-    const sessionRows = await db
-      .select({
-        cookies: playerokSession.cookies,
-        ordersQuery: playerokSession.ordersQuery,
-        ordersVariables: playerokSession.ordersVariables,
-      })
-      .from(playerokSession)
-      .orderBy(desc(playerokSession.updatedAt))
-      .limit(1)
-
-    const cookieString = sessionRows[0]?.cookies?.trim()
-    if (!cookieString) {
+    const playerokSessionRecord = await getLatestPlayerokSession()
+    if (!playerokSessionRecord) {
       return NextResponse.json(
         {
           ok: false,
@@ -116,9 +107,9 @@ export async function POST(
     }
 
     let parsedVariables: Record<string, unknown> = {}
-    if (sessionRows[0]?.ordersVariables) {
+    if (playerokSessionRecord.ordersVariables) {
       try {
-        parsedVariables = JSON.parse(sessionRows[0].ordersVariables) as Record<string, unknown>
+        parsedVariables = JSON.parse(playerokSessionRecord.ordersVariables) as Record<string, unknown>
       } catch {
         // Ignore malformed cached variables JSON.
       }
@@ -129,13 +120,13 @@ export async function POST(
       authFailedError: null,
     }
 
-    const directResult = await fetchPlayerokDealDetails(dealId, cookieString, fetchCtx)
+    const directResult = await fetchPlayerokDealDetails(dealId, playerokSessionRecord, fetchCtx)
     let resolvedDeal: DealNode | null = directResult.deal
     let source = directResult.source
     let authError = directResult.authError
     const errors = [...directResult.errors]
 
-    const savedOrdersQuery = sessionRows[0]?.ordersQuery
+    const savedOrdersQuery = playerokSessionRecord.ordersQuery
     if (
       (!resolvedDeal || !isCompleteDealNode(resolvedDeal)) &&
       !authError &&
@@ -143,7 +134,8 @@ export async function POST(
       !isInvalidOrdersQuery(savedOrdersQuery)
     ) {
       const scanResult = await scanOrdersQueryForDeals({
-        cookieString,
+        cookieString: playerokSessionRecord.cookies,
+        session: playerokSessionRecord,
         ordersQuery: savedOrdersQuery,
         ordersVariables: parsedVariables,
         neededIds: new Set([dealId.toLowerCase()]),

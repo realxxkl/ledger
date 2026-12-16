@@ -24,6 +24,10 @@ import {
   sortOrders,
   type OrderSortOption,
 } from "@/lib/order-sort"
+import {
+  isPlayerokCookieErrorMessage,
+  requestExtensionCookieSync,
+} from "@/lib/playerok-extension-bridge"
 
 const COMPLETED_STATUSES = new Set(["completed", "cancelled", "delivered", "fulfilled", "refunded"])
 const ORDER_STATUS_OPTIONS = [
@@ -509,8 +513,15 @@ export function PendingOrders({
     setServerSyncNotice("")
     setServerSyncError("")
     try {
-      const response = await fetch("/api/playerok/sync-orders", { method: "POST" })
-      const data = await response.json()
+      let response = await fetch("/api/playerok/sync-orders", { method: "POST" })
+      let data = await response.json().catch(() => ({}))
+      if (!response.ok && isPlayerokCookieErrorMessage(data?.error)) {
+        const synced = await requestExtensionCookieSync({ refreshFirst: true })
+        if (synced.ok) {
+          response = await fetch("/api/playerok/sync-orders", { method: "POST" })
+          data = await response.json().catch(() => ({}))
+        }
+      }
       if (!response.ok) {
         throw new Error(data.error || `Server error (HTTP ${response.status})`)
       }

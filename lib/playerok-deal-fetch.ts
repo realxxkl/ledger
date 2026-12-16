@@ -3,6 +3,13 @@ import {
   isPlaceholderPlayerokTitle,
   sanitizeUuid,
 } from "@/lib/playerok-order-utils"
+import {
+  DEFAULT_PLAYEROK_USER_AGENT,
+  isPlayerokGraphqlAuthError,
+  playerokFetch,
+  refreshPlayerokSessionCookies,
+  type PlayerokSessionRecord,
+} from "@/lib/playerok-session"
 
 export type DealItemNode = {
   id?: string
@@ -60,9 +67,6 @@ export type DealFetchResult = {
 
 export const PLAYEROK_GRAPHQL_URL = "https://playerok.com/graphql"
 
-const DEFAULT_USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value))
 }
@@ -106,13 +110,13 @@ export function isCompleteDealNode(deal: DealNode | null | undefined): boolean {
 
 export function buildPlayerokRequestHeaders(
   cookieString: string,
-  opts?: { op?: string | null; path?: string; referer?: string },
+  opts?: { op?: string | null; path?: string; referer?: string; userAgent?: string | null },
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: "*/*",
     "Content-Type": "application/json",
     Cookie: cookieString,
-    "User-Agent": DEFAULT_USER_AGENT,
+    "User-Agent": opts?.userAgent || DEFAULT_PLAYEROK_USER_AGENT,
     Origin: "https://playerok.com",
     Referer: opts?.referer || "https://playerok.com/",
     "apollo-require-preflight": "true",
@@ -991,7 +995,7 @@ function buildAuthStatusError(status: number): string {
 
 export async function fetchPlayerokDealDetails(
   dealId: string,
-  cookieString: string,
+  sessionOrCookie: string | PlayerokSessionRecord,
   ctx?: DealFetchContext,
 ): Promise<DealFetchResult> {
   const trimmedId = dealId.trim()
@@ -1008,6 +1012,13 @@ export async function fetchPlayerokDealDetails(
     }
   }
 
+  const sessionRecord = typeof sessionOrCookie === "string" ? null : sessionOrCookie
+  const getCookieString = () =>
+    sessionRecord?.cookies ?? (typeof sessionOrCookie === "string" ? sessionOrCookie : "")
+  const userAgent = sessionRecord?.userAgent || DEFAULT_PLAYEROK_USER_AGENT
+  const performFetch = (url: string, init: RequestInit) =>
+    sessionRecord ? playerokFetch(sessionRecord, url, init) : fetch(url, init)
+
   const errors: string[] = []
   let bestDeal: DealNode | null = null
   let bestSource: string | null = null
@@ -1019,20 +1030,23 @@ export async function fetchPlayerokDealDetails(
   for (const idx of order) {
     const variant = DEAL_QUERY_VARIANTS[idx]
     try {
-      const resp = await fetch(PLAYEROK_GRAPHQL_URL, {
-        method: "POST",
-        headers: buildPlayerokRequestHeaders(cookieString, {
-          op: variant.operationName,
-          path: "/deal/[id]",
-          referer,
-        }),
-        body: JSON.stringify({
-          operationName: variant.operationName,
-          query: variant.query,
-          variables: { id: trimmedId },
-        }),
-      })
+      const executeVariant = () =>
+        performFetch(PLAYEROK_GRAPHQL_URL, {
+          method: "POST",
+          headers: buildPlayerokRequestHeaders(getCookieString(), {
+            op: variant.operationName,
+            path: "/deal/[id]",
+            referer,
+            userAgent,
+          }),
+          body: JSON.stringify({
+            operationName: variant.operationName,
+            query: variant.query,
+            variables: { id: trimmedId },
+          }),
+        })
 
+      let resp = await executeVariant()
       if (resp.status === 401 || resp.status === 403) {
         authError = buildAuthStatusError(resp.status)
         if (ctx) ctx.authFailedError = authError
@@ -1040,17 +1054,39 @@ export async function fetchPlayerokDealDetails(
         break
       }
 
-      const rawText = await resp.text().catch(() => "")
       type DealGqlPayload = {
         data?: Record<string, unknown> | null
-        errors?: Array<{ message?: string }>
+        errors?: Array<{ message?: string; extensions?: { code?: string } }>
         message?: string
       }
-      let payload: DealGqlPayload | null = null
-      try {
-        payload = rawText ? (JSON.parse(rawText) as DealGqlPayload) : null
-      } catch {
-        payload = null
+
+      const readPayload = async (r: Response): Promise<DealGqlPayload | null> => {
+        const rawText = await r.text().catch(() => "")
+        try {
+          return rawText ? (JSON.parse(rawText) as DealGqlPayload) : null
+        } catch {
+          return null
+        }
+      }
+
+      let payload = await readPayload(resp)
+
+      if (
+        Array.isArray(payload?.errors) &&
+        payload.errors.length > 0 &&
+        isPlayerokGraphqlAuthError(payload.errors) &&
+        sessionRecord &&
+        !sessionRecord.refreshAttempted &&
+        (await refreshPlayerokSessionCookies(sessionRecord))
+      ) {
+        resp = await executeVariant()
+        if (resp.status === 401 || resp.status === 403) {
+          authError = buildAuthStatusError(resp.status)
+          if (ctx) ctx.authFailedError = authError
+          errors.push(`${variant.name}: ${authError}`)
+          break
+        }
+        payload = await readPayload(resp)
       }
 
       if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
@@ -1096,11 +1132,11 @@ export async function fetchPlayerokDealDetails(
   // Fallback to fetching /deal/[id] HTML (__NEXT_DATA__ / RSC chunks) if still missing or incomplete.
   if (!authError && (!bestDeal || !isCompleteDealNode(bestDeal))) {
     try {
-      const htmlResp = await fetch(referer, {
+      const htmlResp = await performFetch(referer, {
         method: "GET",
         headers: {
-          Cookie: cookieString,
-          "User-Agent": DEFAULT_USER_AGENT,
+          Cookie: getCookieString(),
+          "User-Agent": userAgent,
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           Referer: "https://playerok.com/",
         },
@@ -1144,6 +1180,7 @@ export async function fetchPlayerokDealDetails(
 
 export async function scanOrdersQueryForDeals(params: {
   cookieString: string
+  session?: PlayerokSessionRecord
   ordersQuery: string
   ordersVariables: Record<string, unknown>
   neededIds: Set<string>
@@ -1169,10 +1206,11 @@ export async function scanOrdersQueryForDeals(params: {
 
   const cleanQuery = deduplicateGraphQLFragments(params.ordersQuery)
   const operationName = extractOperationName(cleanQuery)
-  const requestHeaders = buildPlayerokRequestHeaders(params.cookieString, {
-    op: operationName,
-    referer: "https://playerok.com/",
-  })
+  const sessionRecord = params.session
+  const getCookieString = () => sessionRecord?.cookies ?? params.cookieString
+  const userAgent = sessionRecord?.userAgent || DEFAULT_PLAYEROK_USER_AGENT
+  const performFetch = (url: string, init: RequestInit) =>
+    sessionRecord ? playerokFetch(sessionRecord, url, init) : fetch(url, init)
 
   const defaultMaxPages = Math.max(1, params.maxPagesPerVariant ?? 5)
   const variants: Array<{ label: string; variables: Record<string, unknown>; maxPages: number }> = []
@@ -1207,6 +1245,11 @@ export async function scanOrdersQueryForDeals(params: {
     return true
   }
 
+  type ScanGqlPayload = {
+    data?: unknown
+    errors?: Array<{ message?: string; extensions?: { code?: string } }>
+  } | null
+
   for (const variant of variants) {
     if (allNeededComplete() || authError) break
 
@@ -1217,16 +1260,22 @@ export async function scanOrdersQueryForDeals(params: {
     while (page < variant.maxPages) {
       page++
       try {
-        const resp = await fetch(PLAYEROK_GRAPHQL_URL, {
-          method: "POST",
-          headers: requestHeaders,
-          body: JSON.stringify({
-            ...(operationName ? { operationName } : {}),
-            query: cleanQuery,
-            variables: currentVars,
-          }),
-        })
+        const executePage = () =>
+          performFetch(PLAYEROK_GRAPHQL_URL, {
+            method: "POST",
+            headers: buildPlayerokRequestHeaders(getCookieString(), {
+              op: operationName,
+              referer: "https://playerok.com/",
+              userAgent,
+            }),
+            body: JSON.stringify({
+              ...(operationName ? { operationName } : {}),
+              query: cleanQuery,
+              variables: currentVars,
+            }),
+          })
 
+        let resp = await executePage()
         if (resp.status === 401 || resp.status === 403) {
           authError = buildAuthStatusError(resp.status)
           errors.push(`ordersQuery(${variant.label}): ${authError}`)
@@ -1238,10 +1287,28 @@ export async function scanOrdersQueryForDeals(params: {
           break
         }
 
-        const payload = (await resp.json().catch(() => null)) as {
-          data?: unknown
-          errors?: Array<{ message?: string }>
-        } | null
+        let payload = (await resp.json().catch(() => null)) as ScanGqlPayload
+
+        if (
+          Array.isArray(payload?.errors) &&
+          payload.errors.length > 0 &&
+          isPlayerokGraphqlAuthError(payload.errors) &&
+          sessionRecord &&
+          !sessionRecord.refreshAttempted &&
+          (await refreshPlayerokSessionCookies(sessionRecord))
+        ) {
+          resp = await executePage()
+          if (resp.status === 401 || resp.status === 403) {
+            authError = buildAuthStatusError(resp.status)
+            errors.push(`ordersQuery(${variant.label}): ${authError}`)
+            break
+          }
+          if (!resp.ok) {
+            errors.push(`ordersQuery(${variant.label}): HTTP ${resp.status}`)
+            break
+          }
+          payload = (await resp.json().catch(() => null)) as ScanGqlPayload
+        }
 
         if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
           const msg = payload.errors.map((e) => e?.message || "GraphQL error").join("; ")

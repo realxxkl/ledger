@@ -5,6 +5,10 @@
   const MESSAGE_RESPONSE_SOURCE = 'LEDGER_PLAYEROK_SEND_MESSAGES_RESULT';
   const OFFERS_REQUEST_SOURCE = 'LEDGER_PLAYEROK_OFFERS_REQUEST';
   const OFFERS_RESPONSE_SOURCE = 'LEDGER_PLAYEROK_OFFERS_RESULT';
+  const COOKIES_SYNC_REQUEST_SOURCE = 'LEDGER_PLAYEROK_SYNC_COOKIES_REQUEST';
+  const COOKIES_SYNC_RESPONSE_SOURCE = 'LEDGER_PLAYEROK_SYNC_COOKIES_RESULT';
+
+  document.documentElement.dataset.playerokBridge = '1';
 
   window.addEventListener('message', (event) => {
     if (
@@ -114,6 +118,35 @@
       const error = chrome.runtime.lastError;
       window.postMessage({
         source: OFFERS_RESPONSE_SOURCE,
+        requestId,
+        payload: error
+          ? { error: 'Could not reach the Playerok extension. Check that it is enabled and reloaded.' }
+          : response || { error: 'The Playerok extension returned no result.' }
+      }, window.location.origin);
+    });
+  });
+
+  window.addEventListener('message', (event) => {
+    if (
+      event.source !== window ||
+      event.origin !== window.location.origin ||
+      event.data?.source !== COOKIES_SYNC_REQUEST_SOURCE
+    ) {
+      return;
+    }
+
+    const { requestId, refreshFirst } = event.data;
+    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(requestId)) {
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'LEDGER_PLAYEROK_SYNC_COOKIES',
+      refreshFirst: refreshFirst !== false
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      window.postMessage({
+        source: COOKIES_SYNC_RESPONSE_SOURCE,
         requestId,
         payload: error
           ? { error: 'Could not reach the Playerok extension. Check that it is enabled and reloaded.' }

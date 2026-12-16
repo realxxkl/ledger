@@ -15,6 +15,10 @@ import {
   sortOrders,
   type OrderSortOption,
 } from "@/lib/order-sort"
+import {
+  isPlayerokCookieErrorMessage,
+  requestExtensionCookieSync,
+} from "@/lib/playerok-extension-bridge"
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -137,10 +141,19 @@ export function OrderDetail({ orderId }: { orderId: string }) {
     setSyncNotice("")
     setSyncError("")
     try {
-      const response = await fetch(`/api/orders/${order.id}/playerok-sync`, {
+      let response = await fetch(`/api/orders/${order.id}/playerok-sync`, {
         method: "POST",
       })
-      const payload = await response.json().catch(() => ({}))
+      let payload = await response.json().catch(() => ({}))
+      if ((!response.ok || !payload?.ok) && isPlayerokCookieErrorMessage(payload?.error)) {
+        const synced = await requestExtensionCookieSync({ refreshFirst: true })
+        if (synced.ok) {
+          response = await fetch(`/api/orders/${order.id}/playerok-sync`, {
+            method: "POST",
+          })
+          payload = await response.json().catch(() => ({}))
+        }
+      }
       if (!response.ok || !payload?.ok) {
         throw new Error(payload?.error || `Sync failed (HTTP ${response.status})`)
       }
