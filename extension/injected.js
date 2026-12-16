@@ -2670,6 +2670,107 @@
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
 
+    if (event.data?.source === 'PLAYEROK_REFRESH_AUTH_REQUEST') {
+      if (event.origin !== window.location.origin) return;
+      const requestId = event.data.requestId;
+      if (typeof requestId !== 'string' || !requestId.trim()) return;
+      const forceRefresh = event.data.forceRefresh === true;
+
+      const runRefresh = async () => {
+        const nowMs = Date.now();
+        if (!forceRefresh) {
+          try {
+            const rawStore = localStorage.getItem('auth-access-refresh');
+            if (rawStore) {
+              const parsed = JSON.parse(rawStore);
+              if (
+                typeof parsed?.accessExpiresAt === 'number' &&
+                Number.isFinite(parsed.accessExpiresAt) &&
+                parsed.accessExpiresAt - nowMs > 4 * 60 * 1000
+              ) {
+                return {
+                  ok: true,
+                  status: 204,
+                  alreadyFresh: true,
+                  accessExpiresAt: parsed.accessExpiresAt,
+                  refreshExpiresAt:
+                    typeof parsed?.refreshExpiresAt === 'number' && Number.isFinite(parsed.refreshExpiresAt)
+                      ? parsed.refreshExpiresAt
+                      : null
+                };
+              }
+            }
+          } catch {}
+        }
+
+        const resp = await originalFetch.call(window, 'https://sapi.playerok.com/auth/v1/auth/refresh', {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store'
+        });
+
+        const serverDate = resp.headers.get('Date');
+        const parsedDate = serverDate ? Date.parse(serverDate) : NaN;
+        const clockNow = Date.now();
+        const clockOffset = Number.isFinite(parsedDate) ? clockNow - parsedDate : 0;
+        const parseExpiryHeader = (headerName) => {
+          const raw = resp.headers.get(headerName);
+          if (!raw) return null;
+          const seconds = Number(raw);
+          return Number.isFinite(seconds) && seconds > 0 ? 1000 * seconds + clockOffset : null;
+        };
+        const accessExpiresAt = parseExpiryHeader('X-Auth-Access-Expires-At');
+        const refreshExpiresAt = parseExpiryHeader('X-Auth-Refresh-Expires-At');
+        const xAuthRefresh = resp.headers.get('X-Auth-Refresh') || null;
+
+        if (resp.status === 204 && accessExpiresAt !== null && accessExpiresAt > clockNow + 60000) {
+          try {
+            const rawStore = localStorage.getItem('auth-access-refresh');
+            const currentStore = rawStore ? JSON.parse(rawStore) : null;
+            const prevGen =
+              typeof currentStore?.generation === 'number' && Number.isInteger(currentStore.generation)
+                ? currentStore.generation
+                : 0;
+            localStorage.setItem(
+              'auth-access-refresh',
+              JSON.stringify({
+                generation: prevGen + 1,
+                accessExpiresAt,
+                refreshExpiresAt
+              })
+            );
+          } catch {}
+        }
+
+        return {
+          ok: resp.status === 204,
+          status: resp.status,
+          xAuthRefresh,
+          accessExpiresAt,
+          refreshExpiresAt
+        };
+      };
+
+      const lockedRefresh = () =>
+        navigator.locks?.request
+          ? navigator.locks.request('auth-refresh', runRefresh)
+          : runRefresh();
+
+      lockedRefresh()
+        .catch((err) => ({ ok: false, error: err?.message || 'Refresh failed' }))
+        .then((payload) => {
+          window.postMessage(
+            {
+              source: 'PLAYEROK_REFRESH_AUTH_RESULT',
+              requestId,
+              payload
+            },
+            window.location.origin
+          );
+        });
+      return;
+    }
+
     if (event.data?.source === 'PLAYEROK_REQUEST_SESSION_DATA') {
       emitChatMappings();
       let queryPayload = firstOrdersQuery?.request?.payload || null;

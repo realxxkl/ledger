@@ -2,7 +2,7 @@ const LEDGER_WEBHOOK_URL = 'https://ledger-one-gules.vercel.app/api/orders/playe
 const WEBHOOK_SECRET = '62c1194930525e81e4a1daddfb5a89971a6cfafcc70ff12b6b507c40713748f3'; // Must match WEBHOOK_SECRET in .env.local
 const MAX_CONCURRENT_WEBHOOKS = 4;
 const COOKIE_KEEPALIVE_ALARM = 'playerok-cookie-keepalive';
-const COOKIE_KEEPALIVE_MINUTES = 4;
+const COOKIE_KEEPALIVE_MINUTES = 3;
 const COOKIE_REFRESH_SKIP_MS = 10 * 60 * 1000;
 const ANALYTICS_COOKIE_PATTERN = /^(_ga|_gid|_ym_|_fbp|_tt_|utm|amplitude|intercom|crisp)/i;
 const inFlightDealIds = new Set();
@@ -28,7 +28,11 @@ if (chrome.runtime.onInstalled) {
     collectPlayerokCookieData()
       .then(({ count, hasNonAnalyticsCookie }) => {
         if (count > 0 && hasNonAnalyticsCookie) {
-          return syncPlayerokCookiesToLedger(undefined, undefined, { auto: true });
+          return syncPlayerokCookiesToLedger(undefined, undefined, {
+            auto: true,
+            force: true,
+            refreshFirst: true
+          });
         }
       })
       .catch(() => {});
@@ -49,7 +53,8 @@ if (chrome.alarms) {
         if (count > 0 && hasNonAnalyticsCookie) {
           return syncPlayerokCookiesToLedger(undefined, undefined, {
             auto: true,
-            refreshFirst: true
+            refreshFirst: true,
+            forceRefresh: false
           });
         }
       })
@@ -107,9 +112,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
 
+    const shouldRefresh = message.refreshFirst !== false;
     syncPlayerokCookiesToLedger(undefined, undefined, {
       force: true,
-      refreshFirst: message.refreshFirst !== false
+      refreshFirst: shouldRefresh,
+      forceRefresh: shouldRefresh
     })
       .then(sendResponse)
       .catch((err) => {
@@ -128,7 +135,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.type === 'SYNC_COOKIES_TO_LEDGER') {
-    syncPlayerokCookiesToLedger(message.ordersQuery, message.ordersVariables, { force: true })
+    syncPlayerokCookiesToLedger(message.ordersQuery, message.ordersVariables, {
+      force: true,
+      refreshFirst: message.refreshFirst !== false,
+      forceRefresh: true,
+      tabId: sender.tab?.id
+    })
       .then(sendResponse)
       .catch((err) => {
         console.error('[Playerok Bridge] Could not sync cookies to Ledger:', err);
@@ -459,68 +471,124 @@ async function syncOffersToLedger(offers) {
 }
 
 async function collectPlayerokCookieData() {
-  const [graphqlCookies, rootCookies] = await Promise.all([
+  const [graphqlCookies, rootCookies, authRefreshCookies] = await Promise.all([
     chrome.cookies.getAll({ url: 'https://playerok.com/graphql' }),
-    chrome.cookies.getAll({ url: 'https://playerok.com/' })
+    chrome.cookies.getAll({ url: 'https://playerok.com/' }),
+    chrome.cookies.getAll({ url: 'https://sapi.playerok.com/auth/v1/auth/refresh' })
   ]);
 
   const nowMs = Date.now();
-  const byName = new Map();
+  const mainByName = new Map();
+  const authByName = new Map();
 
   for (const cookie of [...rootCookies, ...graphqlCookies]) {
     if (!cookie?.name || !cookie?.value) continue;
     if (cookie.expirationDate && cookie.expirationDate * 1000 <= nowMs) continue;
-    byName.set(cookie.name, cookie.value);
+    mainByName.set(cookie.name, cookie.value);
   }
 
-  const sortedEntries = Array.from(byName.entries()).sort(([a], [b]) => a.localeCompare(b));
-  const cookieString = sortedEntries.map(([name, value]) => `${name}=${value}`).join('; ');
-  const hasNonAnalyticsCookie = sortedEntries.some(([name]) => !ANALYTICS_COOKIE_PATTERN.test(name));
+  for (const cookie of authRefreshCookies) {
+    if (!cookie?.name || !cookie?.value) continue;
+    if (cookie.expirationDate && cookie.expirationDate * 1000 <= nowMs) continue;
+    authByName.set(cookie.name, cookie.value);
+  }
+
+  const mainEntries = Array.from(mainByName.entries()).sort(([a], [b]) => a.localeCompare(b));
+  const authEntries = Array.from(authByName.entries()).sort(([a], [b]) => a.localeCompare(b));
+  const cookieString = mainEntries.map(([name, value]) => `${name}=${value}`).join('; ');
+  const authCookieString = authEntries.map(([name, value]) => `${name}=${value}`).join('; ');
+
+  const uniqueNames = new Set([...mainByName.keys(), ...authByName.keys()]);
+  const hasNonAnalyticsCookie = Array.from(uniqueNames).some((name) => !ANALYTICS_COOKIE_PATTERN.test(name));
 
   return {
     cookieString,
-    count: sortedEntries.length,
+    authCookieString,
+    combinedCacheKey: `${cookieString}\n${authCookieString}`,
+    count: uniqueNames.size,
     hasNonAnalyticsCookie
   };
 }
 
-async function refreshPlayerokCookiesInBrowser() {
+async function refreshPlayerokCookiesInBrowser(options = {}) {
   try {
-    const resp = await fetch('https://playerok.com/graphql', {
-      method: 'POST',
-      credentials: 'include',
-      cache: 'no-store',
-      headers: {
-        'Content-Type': 'application/json',
-        'apollo-require-preflight': 'true',
-        'apollographql-client-name': 'web'
-      },
-      body: JSON.stringify({
-        operationName: 'viewer',
-        query: 'query viewer { viewer { id } }'
-      })
-    });
-
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok || (Array.isArray(data?.errors) && data.errors.length > 0)) {
-      await fetch('https://playerok.com/chats', {
-        method: 'GET',
-        credentials: 'include',
-        cache: 'no-store'
-      });
+    if (!options.forceRefresh) {
+      const { lastAccessExpiresAt } = await chrome.storage.local.get('lastAccessExpiresAt');
+      if (
+        typeof lastAccessExpiresAt === 'number' &&
+        Number.isFinite(lastAccessExpiresAt) &&
+        lastAccessExpiresAt - Date.now() > 4 * 60 * 1000
+      ) {
+        return { ok: true, skipped: true };
+      }
     }
+
+    const playerokTabs = await chrome.tabs.query({
+      url: ['https://playerok.com/*']
+    });
+    const candidates = [];
+    const seenIds = new Set();
+
+    if (typeof options.tabId === 'number') {
+      const senderTab = playerokTabs.find((tab) => tab.id === options.tabId);
+      if (senderTab?.id !== undefined) {
+        seenIds.add(senderTab.id);
+        candidates.push(senderTab);
+      }
+    }
+    for (const tab of playerokTabs) {
+      if (tab.id !== undefined && tab.active && !seenIds.has(tab.id)) {
+        seenIds.add(tab.id);
+        candidates.push(tab);
+      }
+    }
+    for (const tab of playerokTabs) {
+      if (tab.id !== undefined && !seenIds.has(tab.id)) {
+        seenIds.add(tab.id);
+        candidates.push(tab);
+      }
+    }
+
+    for (const tab of candidates) {
+      try {
+        const res = await chrome.tabs.sendMessage(tab.id, {
+          type: 'REFRESH_PLAYEROK_SESSION',
+          requestId: crypto.randomUUID(),
+          forceRefresh: options.forceRefresh === true
+        });
+        if (typeof res?.accessExpiresAt === 'number' && Number.isFinite(res.accessExpiresAt)) {
+          await chrome.storage.local.set({ lastAccessExpiresAt: res.accessExpiresAt });
+        }
+        if (res && typeof res === 'object') {
+          return res;
+        }
+      } catch {
+        // Tab might not be ready yet; try the next Playerok tab.
+      }
+    }
+
+    return { ok: false, reason: 'no_reachable_playerok_tab' };
   } catch {
-    // Non-fatal keepalive network failure; cookie jar collection still runs.
+    return { ok: false, reason: 'refresh_error' };
   }
 }
 
 async function runCookieSync(ordersQuery, ordersVariables, options = {}) {
   if (options.refreshFirst) {
-    await refreshPlayerokCookiesInBrowser();
+    await refreshPlayerokCookiesInBrowser({
+      forceRefresh: options.forceRefresh === true,
+      tabId: options.tabId
+    });
   }
 
-  const { cookieString, count, hasNonAnalyticsCookie } = await collectPlayerokCookieData();
-  if (count === 0) {
+  const {
+    cookieString,
+    authCookieString,
+    combinedCacheKey,
+    count,
+    hasNonAnalyticsCookie
+  } = await collectPlayerokCookieData();
+  if (count === 0 || !cookieString) {
     if (options.auto) return { skipped: true };
     return { error: 'No Playerok cookies found in Chrome. Make sure you are logged in to Playerok.' };
   }
@@ -539,7 +607,7 @@ async function runCookieSync(ordersQuery, ordersVariables, options = {}) {
       'lastSyncedCookieAt'
     ]);
     if (
-      lastSyncedCookieString === cookieString &&
+      lastSyncedCookieString === combinedCacheKey &&
       typeof lastSyncedCookieAt === 'number' &&
       Date.now() - lastSyncedCookieAt < COOKIE_REFRESH_SKIP_MS
     ) {
@@ -563,6 +631,7 @@ async function runCookieSync(ordersQuery, ordersVariables, options = {}) {
     },
     body: JSON.stringify({
       cookies: cookieString,
+      authCookies: authCookieString || undefined,
       userAgent: navigator.userAgent,
       ordersQuery: trimmedQuery,
       ordersVariables: trimmedVars
@@ -576,13 +645,14 @@ async function runCookieSync(ordersQuery, ordersVariables, options = {}) {
 
   const data = await res.json();
   await chrome.storage.local.set({
-    lastSyncedCookieString: cookieString,
+    lastSyncedCookieString: combinedCacheKey,
     lastSyncedCookieAt: Date.now()
   });
 
   return {
     success: true,
     count,
+    hasAuthCookies: Boolean(data.hasAuthCookies ?? authCookieString),
     hasOrdersQuery: Boolean(data.hasOrdersQuery ?? trimmedQuery),
     updatedAt: data.updatedAt
   };
@@ -591,7 +661,7 @@ async function runCookieSync(ordersQuery, ordersVariables, options = {}) {
 async function syncPlayerokCookiesToLedger(ordersQuery, ordersVariables, options = {}) {
   const hasExplicitQuery = typeof ordersQuery === 'string' && ordersQuery.trim().length > 0;
   if (inFlightCookieSync) {
-    if (!options.force && !hasExplicitQuery) {
+    if (!options.force && !options.forceRefresh && !hasExplicitQuery) {
       return inFlightCookieSync;
     }
     await inFlightCookieSync.catch(() => {});

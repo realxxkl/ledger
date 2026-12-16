@@ -2,6 +2,10 @@
 
 import { useCallback, useEffect, useState } from "react"
 import { Archive, ExternalLink, LoaderCircle, Power, PowerOff, RefreshCw, RotateCcw, Search, Trash2 } from "lucide-react"
+import {
+  isPlayerokCookieErrorMessage,
+  requestExtensionCookieSync,
+} from "@/lib/playerok-extension-bridge"
 
 function rubPrice(n: number) {
   return n.toLocaleString("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 0 })
@@ -395,6 +399,7 @@ export function OffersPanel() {
     let hitRateLimit = false
     let serverErrorMessage = ""
     let fatalServerError: string | null = null
+    let retriedCookieSync = false
 
     // 1. Try server-side status change first with adaptive 429 retry/backoff
     for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
@@ -444,6 +449,16 @@ export function OffersPanel() {
         if (payload.nonRetryable === true) {
           fatalServerError = errMsg
           break
+        }
+
+        if (!retriedCookieSync && isPlayerokCookieErrorMessage(errMsg)) {
+          retriedCookieSync = true
+          const synced = await requestExtensionCookieSync({ refreshFirst: true })
+          if (synced.ok) {
+            onProgressNote?.("refreshed PlayerOK cookies — retrying…")
+            attempt -= 1
+            continue
+          }
         }
 
         serverErrorMessage = errMsg

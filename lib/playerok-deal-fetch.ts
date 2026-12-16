@@ -5,6 +5,7 @@ import {
 } from "@/lib/playerok-order-utils"
 import {
   DEFAULT_PLAYEROK_USER_AGENT,
+  formatPlayerokAuthHttpError,
   isPlayerokGraphqlAuthError,
   playerokFetch,
   refreshPlayerokSessionCookies,
@@ -986,13 +987,6 @@ function getOrderedVariantIndices(preferredIndex: number | null): number[] {
   return [preferredIndex, ...all.filter((idx) => idx !== preferredIndex)]
 }
 
-function buildAuthStatusError(status: number): string {
-  if (status === 403) {
-    return "Cloudflare blocked the server request (403) or cookies expired. Click [Sync Cookies] in the extension."
-  }
-  return "Playerok session expired (401). Click [Sync Cookies] in the extension."
-}
-
 export async function fetchPlayerokDealDetails(
   dealId: string,
   sessionOrCookie: string | PlayerokSessionRecord,
@@ -1048,7 +1042,7 @@ export async function fetchPlayerokDealDetails(
 
       let resp = await executeVariant()
       if (resp.status === 401 || resp.status === 403) {
-        authError = buildAuthStatusError(resp.status)
+        authError = await formatPlayerokAuthHttpError(resp)
         if (ctx) ctx.authFailedError = authError
         errors.push(`${variant.name}: ${authError}`)
         break
@@ -1081,7 +1075,7 @@ export async function fetchPlayerokDealDetails(
       ) {
         resp = await executeVariant()
         if (resp.status === 401 || resp.status === 403) {
-          authError = buildAuthStatusError(resp.status)
+          authError = await formatPlayerokAuthHttpError(resp)
           if (ctx) ctx.authFailedError = authError
           errors.push(`${variant.name}: ${authError}`)
           break
@@ -1143,7 +1137,7 @@ export async function fetchPlayerokDealDetails(
       })
 
       if (htmlResp.status === 401 || htmlResp.status === 403) {
-        const htmlAuthErr = buildAuthStatusError(htmlResp.status)
+        const htmlAuthErr = await formatPlayerokAuthHttpError(htmlResp)
         if (!bestDeal) {
           authError = htmlAuthErr
           if (ctx) ctx.authFailedError = htmlAuthErr
@@ -1277,7 +1271,7 @@ export async function scanOrdersQueryForDeals(params: {
 
         let resp = await executePage()
         if (resp.status === 401 || resp.status === 403) {
-          authError = buildAuthStatusError(resp.status)
+          authError = await formatPlayerokAuthHttpError(resp)
           errors.push(`ordersQuery(${variant.label}): ${authError}`)
           break
         }
@@ -1299,7 +1293,7 @@ export async function scanOrdersQueryForDeals(params: {
         ) {
           resp = await executePage()
           if (resp.status === 401 || resp.status === 403) {
-            authError = buildAuthStatusError(resp.status)
+            authError = await formatPlayerokAuthHttpError(resp)
             errors.push(`ordersQuery(${variant.label}): ${authError}`)
             break
           }

@@ -1,5 +1,5 @@
 const COOKIE_ERROR_PATTERN =
-  /401|403|cookie|expired|sync cookies|unauthenticated|unauthorized|cloudflare/i
+  /401|403|cookie|expired|sync cookies|unauthenticated|unauthorized|cloudflare|ddos-guard/i
 
 export function isPlayerokCookieErrorMessage(message?: string | null): boolean {
   if (!message || typeof message !== "string") return false
@@ -29,7 +29,7 @@ export function requestExtensionCookieSync(opts?: {
     const timeout = window.setTimeout(() => {
       window.removeEventListener("message", handleMessage)
       resolve({ ok: false, error: "Timed out waiting for extension cookie sync." })
-    }, 5000)
+    }, 12000)
 
     const handleMessage = (event: MessageEvent) => {
       if (

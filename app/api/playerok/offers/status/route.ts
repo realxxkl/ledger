@@ -6,6 +6,7 @@ import { ensureOffersSchema } from "@/lib/db/ensure-offers-schema"
 import { offers } from "@/lib/db/schema"
 import {
   DEFAULT_PLAYEROK_USER_AGENT,
+  formatPlayerokAuthHttpError,
   getLatestPlayerokSession,
   playerokFetch,
   type PlayerokSessionRecord,
@@ -350,8 +351,7 @@ export async function POST(request: NextRequest) {
           if (response.status === 401 || response.status === 403) {
             failedIds.push({
               id: itemId,
-              error:
-                "Cloudflare blocked request or session cookies expired. Click [Sync Cookies] in the extension.",
+              error: await formatPlayerokAuthHttpError(response),
               authError: true,
             })
             stopBatchForAuth = true

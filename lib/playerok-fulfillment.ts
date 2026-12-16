@@ -15,6 +15,7 @@ import {
 import { sanitizeUuid, UUID_SQL_REGEX } from "@/lib/playerok-order-utils"
 import {
   DEFAULT_PLAYEROK_USER_AGENT,
+  formatPlayerokAuthHttpError,
   getLatestPlayerokSession,
   isPlayerokGraphqlAuthError,
   playerokFetch,
@@ -122,9 +123,8 @@ async function parsePlayerokGraphqlResponse<T>(
     if (response.status === 401 || response.status === 403) {
       return {
         ok: false,
-        isAuthError: true,
-        error:
-          "Cloudflare blocked the request (403) or Playerok cookies expired. Click [Sync Cookies] in the extension and retry.",
+        isAuthError: response.status === 401,
+        error: await formatPlayerokAuthHttpError(response),
       }
     }
 

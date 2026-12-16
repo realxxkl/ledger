@@ -817,17 +817,38 @@ export function PendingOrders({
     setMessageSendError("")
     setMessageSendResults([])
     try {
-      // 1. Try server-side sending using synced Playerok cookies
-      const serverRes = await fetch("/api/playerok/messages", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          recipients: messagePreview.recipients,
-          messageText: messagePreview.message,
-        }),
-      })
+      const postMessages = async () => {
+        const res = await fetch("/api/playerok/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            recipients: messagePreview.recipients,
+            messageText: messagePreview.message,
+          }),
+        })
+        const payload = await res.json().catch(() => null)
+        return { res, payload }
+      }
 
-      const serverData = await serverRes.json()
+      // 1. Try server-side sending using synced Playerok cookies
+      let { res: serverRes, payload: serverData } = await postMessages()
+      const firstResult = Array.isArray(serverData?.results) ? serverData.results[0] : null
+      const needsCookieRecovery =
+        (!serverRes.ok && isPlayerokCookieErrorMessage(serverData?.error)) ||
+        (serverRes.ok &&
+          serverData?.stopped === true &&
+          Array.isArray(serverData?.results) &&
+          serverData.results.length === 1 &&
+          firstResult?.status === "failed" &&
+          isPlayerokCookieErrorMessage(firstResult?.detail))
+
+      if (needsCookieRecovery) {
+        const synced = await requestExtensionCookieSync({ refreshFirst: true })
+        if (synced.ok) {
+          ;({ res: serverRes, payload: serverData } = await postMessages())
+        }
+      }
+
       if (serverRes.ok && Array.isArray(serverData?.results) && serverData.results.length > 0) {
         setMessageSendResults(serverData.results)
         setMessagePreview(null)
@@ -961,9 +982,37 @@ export function PendingOrders({
       }
       await onChange()
       if (orderStatus === "Completed") {
-        const pk = result?.playerok as
+        let pk = result?.playerok as
           | { attempted?: boolean; messageSent?: boolean; dealCompleted?: boolean; error?: string | null }
           | undefined
+        if (pk?.attempted && pk?.error && isPlayerokCookieErrorMessage(pk.error)) {
+          const synced = await requestExtensionCookieSync({ refreshFirst: true })
+          if (synced.ok) {
+            const allowWithoutImage = !(completion?.proofFile || result?.proofImageUrl || order.proofImageUrl)
+            const retryRes = await fetch(`/api/orders/${order.id}/playerok-deliver`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                allowWithoutImage,
+                ...(completion?.completionMessage?.trim()
+                  ? { completionMessage: completion.completionMessage.trim() }
+                  : {}),
+              }),
+            }).catch(() => null)
+            if (retryRes) {
+              const retryPayload = await retryRes.json().catch(() => null)
+              if (retryPayload && typeof retryPayload === "object") {
+                pk = retryPayload as {
+                  attempted?: boolean
+                  messageSent?: boolean
+                  dealCompleted?: boolean
+                  error?: string | null
+                }
+              }
+              await onChange()
+            }
+          }
+        }
         if (pk?.attempted && pk?.error) {
           setError(`Order marked completed on Ledger, but PlayerOK sync failed: ${pk.error}`)
         } else if (pk?.attempted && pk?.messageSent && pk?.dealCompleted) {

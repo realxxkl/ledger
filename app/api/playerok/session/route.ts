@@ -31,6 +31,7 @@ export async function GET(request: NextRequest) {
     const latest = await db
       .select({
         cookies: playerokSession.cookies,
+        authCookies: playerokSession.authCookies,
         ordersQuery: playerokSession.ordersQuery,
         userAgent: playerokSession.userAgent,
         updatedAt: playerokSession.updatedAt,
@@ -41,6 +42,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({
       hasCookies: Boolean(latest[0]?.cookies),
+      hasAuthCookies: Boolean(latest[0]?.authCookies),
       hasOrdersQuery: Boolean(latest[0]?.ordersQuery && !isInvalidOrdersQuery(latest[0].ordersQuery)),
       hasUserAgent: Boolean(latest[0]?.userAgent),
       updatedAt: latest[0]?.updatedAt || null,
@@ -67,6 +69,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Cookies string is required" }, { status: 400 })
     }
 
+    const rawAuthCookies = typeof body.authCookies === "string" ? body.authCookies.trim() : ""
+    const incomingAuthCookies = rawAuthCookies ? normalizeCookieString(rawAuthCookies) : null
     const incomingOrdersQuery =
       typeof body.ordersQuery === "string" && body.ordersQuery.trim() ? body.ordersQuery.trim() : null
     const incomingOrdersVariables =
@@ -81,6 +85,7 @@ export async function POST(request: NextRequest) {
     const existingRows = await db
       .select({
         id: playerokSession.id,
+        authCookies: playerokSession.authCookies,
         ordersQuery: playerokSession.ordersQuery,
         ordersVariables: playerokSession.ordersVariables,
         userAgent: playerokSession.userAgent,
@@ -90,6 +95,7 @@ export async function POST(request: NextRequest) {
       .limit(1)
 
     const existing = existingRows[0]
+    const resolvedAuthCookies = incomingAuthCookies || existing?.authCookies || null
     const hasValidIncomingQuery = Boolean(incomingOrdersQuery && !isInvalidOrdersQuery(incomingOrdersQuery))
     const resolvedOrdersQuery = hasValidIncomingQuery
       ? incomingOrdersQuery
@@ -105,6 +111,7 @@ export async function POST(request: NextRequest) {
           .update(playerokSession)
           .set({
             cookies,
+            authCookies: resolvedAuthCookies,
             ordersQuery: resolvedOrdersQuery,
             ordersVariables: resolvedOrdersVariables,
             userAgent: resolvedUserAgent,
@@ -115,11 +122,13 @@ export async function POST(request: NextRequest) {
             id: playerokSession.id,
             updatedAt: playerokSession.updatedAt,
             ordersQuery: playerokSession.ordersQuery,
+            authCookies: playerokSession.authCookies,
           })
       : await db
           .insert(playerokSession)
           .values({
             cookies,
+            authCookies: resolvedAuthCookies,
             ordersQuery: resolvedOrdersQuery,
             ordersVariables: resolvedOrdersVariables,
             userAgent: resolvedUserAgent,
@@ -129,6 +138,7 @@ export async function POST(request: NextRequest) {
             id: playerokSession.id,
             updatedAt: playerokSession.updatedAt,
             ordersQuery: playerokSession.ordersQuery,
+            authCookies: playerokSession.authCookies,
           })
 
     const saved = savedRows[0]
@@ -140,6 +150,7 @@ export async function POST(request: NextRequest) {
       success: true,
       message: "Playerok session cookies updated successfully.",
       updatedAt: saved?.updatedAt,
+      hasAuthCookies: Boolean(saved?.authCookies),
       hasOrdersQuery: Boolean(saved?.ordersQuery && !isInvalidOrdersQuery(saved.ordersQuery)),
     })
   } catch (error) {

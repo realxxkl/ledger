@@ -163,6 +163,7 @@ export const offers = pgTable("offers", {
 export const playerokSession = pgTable("playerok_session", {
   id: serial("id").primaryKey(),
   cookies: text("cookies").notNull(),
+  authCookies: text("auth_cookies"),
   ordersQuery: text("orders_query"),
   ordersVariables: text("orders_variables"),
   userAgent: text("user_agent"),

@@ -80,6 +80,15 @@
       showAuthToast(msg.orderId, msg.authLink, msg.itemTitle);
       return;
     }
+    if (msg.type === 'REFRESH_PLAYEROK_SESSION') {
+      relayPlayerokRefreshAuth(msg)
+        .then(sendResponse)
+        .catch((error) => {
+          console.error('[Playerok Bridge] Auth refresh failed:', error);
+          sendResponse({ ok: false, error: 'Could not refresh the Playerok session.' });
+        });
+      return true;
+    }
     if (msg.type === 'SCAN_PLAYEROK_PRESENCE') {
       sendResponse(scanPlayerokPresence(msg.buyerUsernames));
       return;
@@ -131,6 +140,41 @@
         requestId,
         action: message.action,
         itemId: message.itemId
+      }, window.location.origin);
+    });
+  }
+
+  function relayPlayerokRefreshAuth(message) {
+    if (typeof message?.requestId !== 'string' || !message.requestId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid auth refresh request ID.' });
+    }
+
+    return new Promise((resolve) => {
+      const requestId = message.requestId;
+      const timeout = setTimeout(() => {
+        window.removeEventListener('message', listener);
+        resolve({ ok: false, error: 'Timed out waiting for Playerok auth refresh.' });
+      }, 12000);
+
+      function listener(event) {
+        if (
+          event.source !== window ||
+          event.origin !== window.location.origin ||
+          event.data?.source !== 'PLAYEROK_REFRESH_AUTH_RESULT' ||
+          event.data.requestId !== requestId
+        ) {
+          return;
+        }
+        clearTimeout(timeout);
+        window.removeEventListener('message', listener);
+        resolve(event.data.payload || { ok: false, error: 'Empty auth refresh result.' });
+      }
+
+      window.addEventListener('message', listener);
+      window.postMessage({
+        source: 'PLAYEROK_REFRESH_AUTH_REQUEST',
+        requestId,
+        forceRefresh: message.forceRefresh === true
       }, window.location.origin);
     });
   }
@@ -413,6 +457,7 @@
           type: 'SYNC_COOKIES_TO_LEDGER',
           ordersQuery: query,
           ordersVariables: vars,
+          refreshFirst: true,
         }, (res) => {
           btn.disabled = false;
           if (res?.error) {

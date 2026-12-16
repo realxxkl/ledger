@@ -24,6 +24,7 @@ export async function ensureOrderTrackingSchema() {
       ALTER TABLE playerok_session ADD COLUMN IF NOT EXISTS orders_query text;
       ALTER TABLE playerok_session ADD COLUMN IF NOT EXISTS orders_variables text;
       ALTER TABLE playerok_session ADD COLUMN IF NOT EXISTS user_agent text;
+      ALTER TABLE playerok_session ADD COLUMN IF NOT EXISTS auth_cookies text;
       ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS device_auth_id text;
       ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS device_auth_secret text;
       ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS token_client text;

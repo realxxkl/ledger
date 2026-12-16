@@ -45,6 +45,7 @@ export async function POST(
     let decodedImage: { buffer: Buffer; mimeType: SupportedImageMimeType } | null = null
     let completionMessage: string | undefined
     let allowWithoutImage = false
+    let forceSendMessage = false
     const contentType = (request.headers.get("content-type") ?? "").toLowerCase()
 
     if (contentType.includes("multipart/form-data")) {
@@ -112,6 +113,7 @@ export async function POST(
           completionMessage = body.completionMessage.trim()
         }
         allowWithoutImage = body.allowWithoutImage === true || body.allowWithoutImage === "true"
+        forceSendMessage = body.forceSendMessage === true || body.forceSendMessage === "true"
       }
     }
 
@@ -135,7 +137,7 @@ export async function POST(
       ...(decodedImage ? { imageBuffer: decodedImage.buffer, mimeType: decodedImage.mimeType } : {}),
       ...(completionMessage ? { messageText: completionMessage } : {}),
       allowWithoutImage,
-      forceSendMessage: Boolean(decodedImage),
+      forceSendMessage: Boolean(decodedImage) || forceSendMessage,
     })
 
     if (!result.attempted) {

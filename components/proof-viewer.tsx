@@ -3,6 +3,10 @@
 import { type ChangeEvent, useEffect, useRef, useState } from "react"
 import { Check, Copy, Download, Eye, ImagePlus, LoaderCircle, Send, X } from "lucide-react"
 import { prepareProofFile } from "@/components/confirm-order-completion-dialog"
+import {
+  isPlayerokCookieErrorMessage,
+  requestExtensionCookieSync,
+} from "@/lib/playerok-extension-bridge"
 
 async function convertBlobToPng(blob: Blob): Promise<Blob> {
   if (blob.type === "image/png") return blob
@@ -114,12 +118,23 @@ export function ProofViewer({
     setSendingToPlayerok(true)
     setPlayerokActionError("")
     try {
-      const response = await fetch(`/api/orders/${orderId}/playerok-deliver`, {
+      let response = await fetch(`/api/orders/${orderId}/playerok-deliver`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ allowWithoutImage: !proofImageUrl }),
       })
-      const payload = await response.json().catch(() => ({}))
+      let payload = await response.json().catch(() => ({}))
+      if ((!response.ok || payload?.error) && isPlayerokCookieErrorMessage(payload?.error)) {
+        const synced = await requestExtensionCookieSync({ refreshFirst: true })
+        if (synced.ok) {
+          response = await fetch(`/api/orders/${orderId}/playerok-deliver`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ allowWithoutImage: !proofImageUrl }),
+          })
+          payload = await response.json().catch(() => ({}))
+        }
+      }
       await onChange?.()
       if (!response.ok || payload?.error) {
         throw new Error(payload?.error || "Could not send proof and complete deal on PlayerOK")
@@ -141,14 +156,30 @@ export function ProofViewer({
     setPlayerokActionError("")
     try {
       const prepared = await prepareProofFile(selected)
-      const formData = new FormData()
-      formData.append("proof", prepared)
-      formData.append("allowWithoutImage", "false")
-      const response = await fetch(`/api/orders/${orderId}/playerok-deliver`, {
-        method: "POST",
-        body: formData,
-      })
-      const payload = await response.json().catch(() => ({}))
+      const sendFormData = () => {
+        const formData = new FormData()
+        formData.append("proof", prepared)
+        formData.append("allowWithoutImage", "false")
+        return fetch(`/api/orders/${orderId}/playerok-deliver`, {
+          method: "POST",
+          body: formData,
+        })
+      }
+      let response = await sendFormData()
+      let payload = await response.json().catch(() => ({}))
+      if ((!response.ok || payload?.error) && isPlayerokCookieErrorMessage(payload?.error)) {
+        const synced = await requestExtensionCookieSync({ refreshFirst: true })
+        if (synced.ok) {
+          response = payload?.proofImageUrl
+            ? await fetch(`/api/orders/${orderId}/playerok-deliver`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ allowWithoutImage: false, forceSendMessage: true }),
+              })
+            : await sendFormData()
+          payload = await response.json().catch(() => ({}))
+        }
+      }
       await onChange?.()
       if (!response.ok || payload?.error) {
         throw new Error(payload?.error || "Could not upload proof and send to PlayerOK")

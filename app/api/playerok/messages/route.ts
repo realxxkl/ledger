@@ -7,6 +7,7 @@ import { entries } from "@/lib/db/schema"
 import { sanitizeUuid, UUID_SQL_REGEX } from "@/lib/playerok-order-utils"
 import {
   DEFAULT_PLAYEROK_USER_AGENT,
+  formatPlayerokAuthHttpError,
   getLatestPlayerokSession,
   isPlayerokGraphqlAuthError,
   playerokFetch,
@@ -175,7 +176,7 @@ export async function POST(request: NextRequest) {
           if (!response.ok) {
             let errDetail = `HTTP ${response.status}`
             if (response.status === 401 || response.status === 403) {
-              errDetail = "Cloudflare blocked the server request (403). Session cookies may have expired or need renewal via extension."
+              errDetail = await formatPlayerokAuthHttpError(response)
             } else {
               try {
                 const text = await response.text()
