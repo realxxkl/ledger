@@ -36,16 +36,25 @@
   const currentSellerIdentity = { id: null, username: null };
 
   const EPIC_QUEUE_EMAIL_RE = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/;
+  const EPIC_QUEUE_EMAIL_GLOBAL_RE = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g;
   const EPIC_QUEUE_URL_RE = /https?:\/\/\S+/gi;
+  const EPIC_QUEUE_IGNORED_DOMAINS = ['playerok.com', 'epicgames.com'];
+  const EPIC_QUEUE_TIME_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
+  const EPIC_QUEUE_DATE_RE = /^\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?$/;
+  const EPIC_QUEUE_ASCII_RE = /^[\x21-\x7E]+$/;
   const EPIC_QUEUE_FILLER = new Set([
-    'привет', 'здравствуйте', 'здрасте', 'ку', 'хай', 'секунду', 'сек', 'секундочку',
-    'подожди', 'подождите', 'жди', 'ждите', 'сейчас', 'щас', 'ща', 'ок', 'окей', 'ok',
-    'okay', 'хорошо', 'ладно', 'да', 'нет', 'неа', 'не', 'ага', 'угу', 'спасибо',
-    'спс', 'благодарю', 'готово', 'сделал', 'сделала', 'отправил', 'отправила',
-    'минуту', 'минутку', 'мин', 'момент', 'код', 'почта', 'пароль', 'майл', 'мыло',
-    'логин', 'зашел', 'зашёл', 'выслал', 'скинул', 'скинула', 'пришел', 'пришёл',
+    'привет', 'здравствуйте', 'здравствуй', 'приветствую', 'здрасте', 'ку', 'хай',
+    'секунду', 'сек', 'секундочку', 'подожди', 'подождите', 'жди', 'ждите', 'сейчас',
+    'щас', 'ща', 'ок', 'окей', 'ok', 'okay', 'хорошо', 'ладно', 'да', 'нет', 'неа',
+    'не', 'ага', 'угу', 'спасибо', 'спс', 'благодарю', 'готово', 'сделал', 'сделала',
+    'отправил', 'отправила', 'минуту', 'минутку', 'мин', 'момент', 'код', 'почта',
+    'пароль', 'майл', 'мыло', 'логин', 'зашел', 'зашёл', 'выслал', 'скинул', 'скинула',
+    'пришел', 'пришёл', 'онлайн', 'офлайн', 'сегодня', 'вчера', 'заказ', 'сделка',
+    'оплатил', 'оплатила', 'оплачен', 'поддержка', 'пожалуйста', 'данные', 'получение',
     'hello', 'hi', 'hey', 'wait', 'sec', 'moment', 'yes', 'no', 'thanks', 'thank',
-    'done', 'ready', 'code', 'email', 'mail', 'pass', 'password', 'please', 'pls'
+    'done', 'ready', 'code', 'email', 'mail', 'pass', 'password', 'please', 'pls',
+    'online', 'offline', 'playerok', 'fortnite', 'vbucks', 'epic', 'epicgames',
+    'authenticate', 'login', 'order', 'today', 'yesterday'
   ]);
   const EPIC_BOT_SELF_MESSAGES = [
     'Неверная почта. Пожалуйста',
@@ -54,6 +63,11 @@
     'Неверный или устаревший код.',
     'Пожалуйста, подождите немного — я обрабатываю ваше пополнение'
   ];
+  let capturedChatMessagesQuery = null;
+  try {
+    const savedChatQ = sessionStorage.getItem('__pk_chat_messages_query__');
+    if (savedChatQ) capturedChatMessagesQuery = JSON.parse(savedChatQ);
+  } catch (_) {}
 
   try {
     const saved = localStorage.getItem('__pk_orders_query__');
@@ -143,6 +157,83 @@
     };
   }
 
+  function extractObtainingFieldsFromDeal(deal, cache = {}) {
+    const rawObtaining = Array.isArray(deal?.obtainingFields) ? deal.obtainingFields : [];
+    const obtainingFields = [];
+    for (const rawField of rawObtaining) {
+      const resolvedField = resolveNode(rawField, cache);
+      const fieldMeta = resolveNode(resolvedField?.field || rawField?.field, cache);
+      const val = resolvedField?.value ?? rawField?.value;
+      const lbl =
+        resolvedField?.label ||
+        resolvedField?.name ||
+        fieldMeta?.label ||
+        fieldMeta?.name ||
+        rawField?.label ||
+        rawField?.name ||
+        '';
+      if (val !== undefined && val !== null && String(val).trim()) {
+        obtainingFields.push({ label: String(lbl || '').trim(), value: String(val).trim() });
+      }
+    }
+    return obtainingFields;
+  }
+
+  function upsertChatRichDeal(chatId, richDeal) {
+    if (!chatId || !isValidUuid(String(chatId))) return;
+    const chatKey = String(chatId).trim().toLowerCase();
+    const existingDeals = chatDealsByChatId.get(chatKey) || [];
+    const dealIdx = existingDeals.findIndex((d) => d.id.toLowerCase() === String(richDeal.id).toLowerCase());
+    if (dealIdx >= 0) {
+      const prevRich = existingDeals[dealIdx];
+      existingDeals[dealIdx] = {
+        ...prevRich,
+        ...richDeal,
+        status: richDeal.status || prevRich.status,
+        createdAtMs: richDeal.createdAtMs || prevRich.createdAtMs,
+        obtainingFields: richDeal.obtainingFields?.length ? richDeal.obtainingFields : prevRich.obtainingFields,
+        buyerUsername: richDeal.buyerUsername || prevRich.buyerUsername,
+        dealForWebhook: richDeal.dealForWebhook || prevRich.dealForWebhook
+      };
+    } else {
+      existingDeals.push(richDeal);
+    }
+    chatDealsByChatId.set(chatKey, existingDeals);
+  }
+
+  function recordChatDealCredentials(deal, cache = {}, fallbackChatId = null) {
+    if (!deal || typeof deal !== 'object' || Array.isArray(deal)) return;
+    if (
+      deal.__typename !== 'ItemDeal' &&
+      !Array.isArray(deal.obtainingFields) &&
+      !(deal.id && (deal.user || deal.chat))
+    ) {
+      return;
+    }
+    const obtainingFields = extractObtainingFieldsFromDeal(deal, cache);
+    const user = resolveNode(deal.user, cache);
+    const chat = resolveNode(deal.chat, cache);
+    const buyerUsername = user?.username || null;
+    const cleanDealId = deal.id ? String(deal.id).trim() : null;
+    const mappedFromDeal = cleanDealId ? dealChatMap.get(cleanDealId.toLowerCase())?.chatId : null;
+    const rawChatId = chat?.id || deal.chatId || mappedFromDeal || fallbackChatId || null;
+    const chatId = rawChatId && isValidUuid(String(rawChatId)) ? String(rawChatId).trim() : null;
+    if (!chatId) return;
+    if (buyerUsername && cleanDealId) {
+      recordChatMapping(buyerUsername, chatId, cleanDealId);
+    }
+    if (!cleanDealId && obtainingFields.length === 0) return;
+
+    upsertChatRichDeal(chatId, {
+      id: cleanDealId || `chat:${chatId}`,
+      status: String(deal.status || 'IN_PROGRESS').toUpperCase(),
+      buyerUsername,
+      createdAtMs: Date.parse(deal.createdAt || '') || Date.now(),
+      obtainingFields,
+      dealForWebhook: null
+    });
+  }
+
   function toLedgerDeal(deal, cache = {}) {
     const status = String(deal.status || '').toUpperCase();
     if (
@@ -171,25 +262,7 @@
       recordChatMapping(buyerUsername, chatId, deal.id);
     }
 
-    const rawObtaining = Array.isArray(deal.obtainingFields) ? deal.obtainingFields : [];
-    const obtainingFields = [];
-    for (const rawField of rawObtaining) {
-      const resolvedField = resolveNode(rawField, cache);
-      const fieldMeta = resolveNode(resolvedField?.field || rawField?.field, cache);
-      const val = resolvedField?.value ?? rawField?.value;
-      const lbl =
-        resolvedField?.label ||
-        resolvedField?.name ||
-        fieldMeta?.label ||
-        fieldMeta?.name ||
-        rawField?.label ||
-        rawField?.name ||
-        '';
-      if (val !== undefined && val !== null && String(val).trim()) {
-        obtainingFields.push({ label: String(lbl || '').trim(), value: String(val).trim() });
-      }
-    }
-
+    const obtainingFields = extractObtainingFieldsFromDeal(deal, cache);
     const credentials = obtainingFields.map((f) => f.value).join(' : ');
 
     const parsedRawPrice = readDealAmount(item.rawPrice, cache);
@@ -235,29 +308,14 @@
     };
 
     if (chatId) {
-      const chatKey = chatId.toLowerCase();
-      const existingDeals = chatDealsByChatId.get(chatKey) || [];
-      const dealIdx = existingDeals.findIndex((d) => d.id.toLowerCase() === String(deal.id).toLowerCase());
-      const richDeal = {
+      upsertChatRichDeal(chatId, {
         id: String(deal.id),
         status: ledgerDeal.status,
         buyerUsername,
         createdAtMs: Date.parse(ledgerDeal.timestamp) || Date.now(),
         obtainingFields,
         dealForWebhook: ledgerDeal
-      };
-      if (dealIdx >= 0) {
-        const prevRich = existingDeals[dealIdx];
-        existingDeals[dealIdx] = {
-          ...prevRich,
-          ...richDeal,
-          obtainingFields: obtainingFields.length > 0 ? obtainingFields : prevRich.obtainingFields,
-          buyerUsername: buyerUsername || prevRich.buyerUsername
-        };
-      } else {
-        existingDeals.push(richDeal);
-      }
-      chatDealsByChatId.set(chatKey, existingDeals);
+      });
     }
 
     return ledgerDeal;
@@ -309,7 +367,9 @@
         ? msgObj.message
         : typeof msgObj?.body === 'string'
           ? msgObj.body
-          : '';
+          : typeof msgObj?.content === 'string'
+            ? msgObj.content
+            : '';
     const text = rawText.trim();
     if (!text) return;
 
@@ -382,10 +442,13 @@
     if (!payload || typeof payload !== 'object') return;
     refreshSellerIdentity(cache);
     const emitLive = options.emitLive === true;
+    const allowFallbackForRoot = options.allowFallbackForRoot !== false;
     const urlChatMatch = typeof window.location?.pathname === 'string'
       ? window.location.pathname.match(/^\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
       : null;
-    const fallbackChatId = options.fallbackChatId || (urlChatMatch ? urlChatMatch[1] : null);
+    const fallbackChatId = allowFallbackForRoot
+      ? (options.fallbackChatId || (urlChatMatch ? urlChatMatch[1] : null))
+      : null;
     const seen = new WeakSet();
 
     function walk(node, inheritedChatId) {
@@ -411,7 +474,7 @@
 
       const looksLikeMsg =
         node.__typename === 'ChatMessage' ||
-        ((typeof node.text === 'string' || typeof node.message === 'string' || typeof node.body === 'string') &&
+        ((typeof node.text === 'string' || typeof node.message === 'string' || typeof node.body === 'string' || typeof node.content === 'string') &&
           (node.user || node.sender || node.author || node.userId || node.senderId || node.createdAt || node.created_at) &&
           node.__typename !== 'Item' &&
           node.__typename !== 'ItemDeal' &&
@@ -442,6 +505,8 @@
     extractChatMessagesFromPayload(value, cache, options);
     const dealsById = new Map();
     const seenObjects = new WeakSet();
+    const allowFallbackForRoot = options.allowFallbackForRoot !== false;
+    const fallbackChatId = allowFallbackForRoot ? (options.fallbackChatId || null) : null;
 
     function visit(node) {
       if (!node || typeof node !== 'object' || seenObjects.has(node)) return;
@@ -482,6 +547,8 @@
         }
       }
 
+      recordChatDealCredentials(node, cache, fallbackChatId);
+
       const deal = toLedgerDeal(node, cache);
       if (deal) {
         const dealKey = String(deal.id).trim().toLowerCase();
@@ -516,7 +583,13 @@
     const cache = window.__APOLLO_CLIENT__?.cache?.extract?.();
     if (!cache) return 0;
 
-    const deals = extractDealsAndChats(cache, cache);
+    const deals = extractDealsAndChats(cache, cache, { allowFallbackForRoot: false });
+    const urlChatMatch = typeof window.location?.pathname === 'string'
+      ? window.location.pathname.match(/^\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+      : null;
+    if (urlChatMatch?.[1] && typeof extractApolloDataForChat === 'function') {
+      extractApolloDataForChat(urlChatMatch[1]);
+    }
     emitDeals(deals, forceEmit);
     return deals.length;
   }
@@ -802,8 +875,52 @@
     return Boolean(hasDealsSelection && hasDealFields);
   }
 
+  function checkAndCaptureChatMessagesQuery(payload) {
+    if (!payload) return;
+    const items = Array.isArray(payload) ? payload : [payload];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const rawQueryStr = typeof item.query === 'string' ? item.query : '';
+      if (!rawQueryStr || /^\s*mutation\b/i.test(rawQueryStr)) continue;
+      const hasChatMessages =
+        /\bchatMessages\b/.test(rawQueryStr) ||
+        (/\bchat\s*\(/.test(rawQueryStr) && /\bmessages\b/.test(rawQueryStr));
+      if (!hasChatMessages) continue;
+      const opName = item.operationName || extractOperationName(rawQueryStr) || '';
+      const queryStr = deduplicateGraphQLFragments(rawQueryStr);
+      capturedChatMessagesQuery = {
+        query: queryStr,
+        variables: item.variables || {},
+        operationName: opName || extractOperationName(queryStr) || null
+      };
+      try {
+        sessionStorage.setItem('__pk_chat_messages_query__', JSON.stringify(capturedChatMessagesQuery));
+      } catch (_) {}
+    }
+  }
+
+  function getChatIdFromGraphqlVariables(payload) {
+    const items = Array.isArray(payload) ? payload : [payload];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const vars = item.variables;
+      if (!vars || typeof vars !== 'object') continue;
+      const candidates = [vars.chatId, vars.filter?.chatId, vars.input?.chatId];
+      const op = String(item.operationName || '').toLowerCase();
+      const q = String(item.query || '');
+      if (op.includes('chat') || /\bchat\s*\(/.test(q)) {
+        candidates.push(vars.id);
+      }
+      for (const c of candidates) {
+        if (typeof c === 'string' && isValidUuid(c)) return c.trim();
+      }
+    }
+    return null;
+  }
+
   function checkAndCaptureOrdersQuery(payload) {
     if (!payload) return;
+    checkAndCaptureChatMessagesQuery(payload);
     const items = Array.isArray(payload) ? payload : [payload];
     for (const item of items) {
       if (!item || typeof item !== 'object') continue;
@@ -2712,10 +2829,14 @@
         Promise.all([requestPromise, response.clone().json()])
           .then(([request, data]) => {
             const actualRequest = request || (synchronousPayload ? { url: urlStr, method: 'POST', payload: synchronousPayload } : null);
+            const reqChatId = getChatIdFromGraphqlVariables(actualRequest?.payload);
             observeOrdersResponse(data, actualRequest);
             observeItemsResponse(data, actualRequest);
             scanUnknownPayloadForOffers(data);
-            extractDealsAndChats(data?.data ?? data, {}, { emitLive: true });
+            extractDealsAndChats(data?.data ?? data, {}, {
+              emitLive: true,
+              ...(reqChatId ? { fallbackChatId: reqChatId } : {})
+            });
           })
           .catch(() => {});
         return response;
@@ -2736,7 +2857,7 @@
         ) {
           response.clone().json().then((data) => {
             scanUnknownPayloadForOffers(data);
-            extractChatMessagesFromPayload(data, {}, { emitLive: true });
+            extractDealsAndChats(data, {}, { emitLive: true });
           }).catch(() => {});
         }
       } catch {}
@@ -2753,6 +2874,7 @@
         if (text && (text.startsWith('{') || text.startsWith('['))) {
           const data = JSON.parse(text);
           scanUnknownPayloadForOffers(data);
+          extractDealsAndChats(data, {}, { emitLive: true });
         }
       } catch {}
     });
@@ -2921,77 +3043,219 @@
     }, 800);
   }, { once: true });
 
-  function isCleanPasswordTokenJs(token) {
-    if (typeof token !== 'string') return false;
-    const t = token.trim().replace(/^[`'"]+|[`'"]+$/g, '');
-    if (t.length < 4 || t.length > 96 || /\s/.test(t)) return false;
-    if (t.includes('@') && EPIC_QUEUE_EMAIL_RE.test(t)) return false;
-    if (/^\d{6}$/.test(t)) return false;
-    if (EPIC_QUEUE_FILLER.has(t.toLowerCase().replace(/[.,!?:;]+$/, ''))) return false;
-    if (/^https?:\/\//i.test(t) || isValidUuid(t)) return false;
+  function cleanEmailTokenJs(rawEmail) {
+    return String(rawEmail || '').trim().replace(/[.,;:!?)]+$/, '');
+  }
+
+  function isValidBuyerEmailJs(rawEmail) {
+    const em = cleanEmailTokenJs(rawEmail);
+    if (!em || !new RegExp(`^${EPIC_QUEUE_EMAIL_RE.source}$`, 'i').test(em)) return false;
+    const atIdx = em.lastIndexOf('@');
+    if (atIdx <= 0) return false;
+    const local = em.slice(0, atIdx).toLowerCase();
+    const domain = em.slice(atIdx + 1).toLowerCase();
+    if (local === 'noreply' || local === 'no-reply') return false;
+    for (const blocked of EPIC_QUEUE_IGNORED_DOMAINS) {
+      if (domain === blocked || domain.endsWith('.' + blocked)) return false;
+    }
     return true;
   }
 
-  function parseCredentialsTextList(text) {
+  function findFirstBuyerEmailInText(str) {
+    if (typeof str !== 'string' || !str) return null;
+    const re = new RegExp(EPIC_QUEUE_EMAIL_GLOBAL_RE.source, 'gi');
+    let m;
+    while ((m = re.exec(str)) !== null) {
+      const cleaned = cleanEmailTokenJs(m[0]);
+      if (isValidBuyerEmailJs(cleaned)) {
+        return { email: cleaned, index: m.index, end: m.index + cleaned.length };
+      }
+    }
+    return null;
+  }
+
+  function buildIgnoredTokenSet(ignoredTokens) {
+    const set = new Set();
+    if (!ignoredTokens) return set;
+    for (const tok of ignoredTokens) {
+      const clean = String(tok || '').trim().toLowerCase();
+      if (clean) set.add(clean);
+    }
+    return set;
+  }
+
+  function isUsableLabeledPasswordJs(cand, ignoredSet = null) {
+    const c = String(cand || '').trim().replace(/^[`'"]+|[`'"]+$/g, '');
+    if (c.length < 4 || c.length > 96) return false;
+    if (new RegExp(`^${EPIC_QUEUE_EMAIL_RE.source}$`, 'i').test(c)) return false;
+    const low = c.toLowerCase().replace(/[.,!?:;]+$/, '');
+    if (EPIC_QUEUE_FILLER.has(low)) return false;
+    if (ignoredSet && ignoredSet.has(low)) return false;
+    return true;
+  }
+
+  function isCleanPasswordTokenJs(token, strictStandalone = false, ignoredTokens = null) {
+    if (typeof token !== 'string') return false;
+    const t = token.trim().replace(/^[`'"]+|[`'"]+$/g, '');
+    const minLen = strictStandalone ? 6 : 5;
+    if (t.length < minLen || t.length > 96 || /\s/.test(t)) return false;
+    if (t.includes('@') && EPIC_QUEUE_EMAIL_RE.test(t)) return false;
+    if (/^\d{6}$/.test(t) || /^\d+$/.test(t)) return false;
+    if (/^https?:\/\//i.test(t) || isValidUuid(t)) return false;
+    if (EPIC_QUEUE_TIME_RE.test(t) || EPIC_QUEUE_DATE_RE.test(t)) return false;
+    if (/[₽$€]/.test(t) || /^\d+(?:[.,]\d+)?(?:руб\.?|rub|usd)$/i.test(t)) return false;
+    const lowClean = t.toLowerCase().replace(/[.,!?:;]+$/, '');
+    if (EPIC_QUEUE_FILLER.has(lowClean)) return false;
+    const ignoredSet = ignoredTokens instanceof Set ? ignoredTokens : buildIgnoredTokenSet(ignoredTokens);
+    if (ignoredSet.has(t.toLowerCase()) || ignoredSet.has(lowClean)) return false;
+    if (!EPIC_QUEUE_ASCII_RE.test(t)) return false;
+    if (strictStandalone) {
+      const hasLetter = /[A-Za-z]/.test(t);
+      const hasDigit = /[0-9]/.test(t);
+      const hasSymbol = /[^A-Za-z0-9]/.test(t);
+      const hasMixedCase = /[a-z]/.test(t) && /[A-Z]/.test(t);
+      if (!(hasLetter && (hasDigit || hasSymbol || hasMixedCase))) return false;
+    }
+    return true;
+  }
+
+  function parseCredentialsFromOrderedLines(rawLines, options = {}) {
     const combos = [];
     const extraEmails = [];
     const extraPasswords = [];
-    if (typeof text !== 'string' || !text.trim()) return { combos, extraEmails, extraPasswords };
+    if (!Array.isArray(rawLines) || rawLines.length === 0) {
+      return { combos, extraEmails, extraPasswords };
+    }
 
-    const cleaned = text.replace(EPIC_QUEUE_URL_RE, ' ').replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ' ');
-    const lines = cleaned.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean);
+    const permissive = options.permissive === true;
+    const ignoredSet = buildIgnoredTokenSet(options.ignoredTokens);
+    const labelOnlyPassRe = /^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]?\s*$/i;
+    const labelOnlyEmailRe = /^(?:почт[аы]?|e-?mail|mail|логин|login)\s*[:=\-–—]?\s*$/i;
+    const passLabelRe = /^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]\s*(.+)$/i;
+    const emailLabelRe = /^(?:почт[аы]?|e-?mail|mail|логин|login)\s*[:=\-–—]\s*(.+)$/i;
+    const inlinePassAfterEmailRe = /(?:^|[\s:;|\-,/])(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—\s]\s*(\S+)/i;
+
+    const lines = [];
+    for (const chunk of rawLines) {
+      if (typeof chunk !== 'string' || !chunk.trim()) continue;
+      const cleaned = chunk
+        .replace(EPIC_QUEUE_URL_RE, ' ')
+        .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ' ');
+      for (const ln of cleaned.split(/[\r\n]+/)) {
+        const trimmed = ln.trim();
+        if (trimmed) lines.push(trimmed);
+      }
+    }
+
     let pendingEmail = null;
+    let expectNextLine = null;
+
+    const handleEmailMatch = (lineText, emailHit) => {
+      const em = emailHit.email;
+      extraEmails.push(em);
+      const afterRaw = lineText.slice(emailHit.end);
+      const pwInline = afterRaw.match(inlinePassAfterEmailRe);
+      if (pwInline && isUsableLabeledPasswordJs(pwInline[1], ignoredSet)) {
+        combos.push({ email: em, password: pwInline[1].trim().replace(/^[`'"]+|[`'"]+$/g, '') });
+        pendingEmail = null;
+        return;
+      }
+      const delimM = afterRaw.match(/^[\s:;|\-,/]+(\S+)/);
+      if (delimM && isCleanPasswordTokenJs(delimM[1], false, ignoredSet)) {
+        combos.push({ email: em, password: delimM[1].trim().replace(/^[`'"]+|[`'"]+$/g, '') });
+        pendingEmail = null;
+        return;
+      }
+      pendingEmail = em;
+    };
 
     for (const line of lines) {
-      const passMatch = line.match(/^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]\s*(.+)$/i);
-      if (passMatch) {
-        const cand = passMatch[1].trim();
-        if (cand && !EPIC_QUEUE_FILLER.has(cand.toLowerCase())) {
+      if (expectNextLine === 'password') {
+        expectNextLine = null;
+        if (isUsableLabeledPasswordJs(line, ignoredSet) && !/\s/.test(line)) {
+          const cand = line.trim().replace(/^[`'"]+|[`'"]+$/g, '');
           if (pendingEmail) {
             combos.push({ email: pendingEmail, password: cand });
             pendingEmail = null;
           } else {
             extraPasswords.push(cand);
           }
+          continue;
         }
+      }
+
+      if (expectNextLine === 'email') {
+        expectNextLine = null;
+        const emailHit = findFirstBuyerEmailInText(line);
+        if (emailHit) {
+          handleEmailMatch(line, emailHit);
+          continue;
+        }
+      }
+
+      if (labelOnlyPassRe.test(line)) {
+        expectNextLine = 'password';
         continue;
       }
 
-      const emailMatch = line.match(EPIC_QUEUE_EMAIL_RE);
-      if (emailMatch) {
-        const em = emailMatch[0];
-        extraEmails.push(em);
-        const after = line.slice(line.indexOf(em) + em.length).trim();
-        const delim = after.match(/^[:;|,\s]+(.+)$/);
-        if (delim) {
-          const rest = delim[1].trim();
-          const restPass = rest.match(/^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]\s*(.+)$/i);
-          const pwVal = restPass ? restPass[1].trim() : rest.split(/\s+/)[0];
-          if (pwVal && (restPass || isCleanPasswordTokenJs(pwVal))) {
-            combos.push({ email: em, password: pwVal });
+      if (labelOnlyEmailRe.test(line)) {
+        expectNextLine = 'email';
+        continue;
+      }
+
+      const passMatch = line.match(passLabelRe);
+      if (passMatch) {
+        const cand = passMatch[1].trim().split(/\s+/)[0] || '';
+        if (isUsableLabeledPasswordJs(cand, ignoredSet)) {
+          const cleanPw = cand.replace(/^[`'"]+|[`'"]+$/g, '');
+          if (pendingEmail) {
+            combos.push({ email: pendingEmail, password: cleanPw });
             pendingEmail = null;
-            continue;
+          } else {
+            extraPasswords.push(cleanPw);
           }
         }
-        pendingEmail = em;
         continue;
       }
 
-      if (pendingEmail && isCleanPasswordTokenJs(line)) {
-        combos.push({ email: pendingEmail, password: line.trim() });
+      const emailLabelMatch = line.match(emailLabelRe);
+      if (emailLabelMatch) {
+        const sub = emailLabelMatch[1];
+        const emailHit = findFirstBuyerEmailInText(sub);
+        if (emailHit) {
+          handleEmailMatch(sub, emailHit);
+          continue;
+        }
+      }
+
+      const emailHit = findFirstBuyerEmailInText(line);
+      if (emailHit) {
+        handleEmailMatch(line, emailHit);
+        continue;
+      }
+
+      if (pendingEmail && isCleanPasswordTokenJs(line, false, ignoredSet)) {
+        combos.push({ email: pendingEmail, password: line.trim().replace(/^[`'"]+|[`'"]+$/g, '') });
         pendingEmail = null;
         continue;
       }
 
-      if (isCleanPasswordTokenJs(line)) {
-        extraPasswords.push(line.trim());
+      if (isCleanPasswordTokenJs(line, !permissive, ignoredSet)) {
+        extraPasswords.push(line.trim().replace(/^[`'"]+|[`'"]+$/g, ''));
       }
     }
 
     return { combos, extraEmails, extraPasswords };
   }
 
-  function parseObtainingFieldsToCombos(obtainingFields) {
+  function parseCredentialsTextList(text, options = {}) {
+    if (typeof text !== 'string' || !text.trim()) {
+      return { combos: [], extraEmails: [], extraPasswords: [] };
+    }
+    return parseCredentialsFromOrderedLines([text], options);
+  }
+
+  function parseObtainingFieldsToCombos(obtainingFields, options = {}) {
     if (!Array.isArray(obtainingFields) || obtainingFields.length === 0) {
       return { combos: [], emails: [], passwords: [] };
     }
@@ -3006,20 +3270,20 @@
       const val = String(f?.value || '').trim();
       if (!val) continue;
 
-      const parsed = parseCredentialsTextList(val);
+      const parsed = parseCredentialsTextList(val, options);
       for (const c of parsed.combos) combos.push(c);
       for (const e of parsed.extraEmails) emails.push(e);
       for (const p of parsed.extraPasswords) passwords.push(p);
 
-      const emInVal = val.match(EPIC_QUEUE_EMAIL_RE);
-      if (/почт|email|e-mail|mail|логин|login/i.test(label) && emInVal) {
-        emailCandidate = emInVal[0];
-      } else if (/парол|pass|pwd/i.test(label) && val && !emInVal) {
+      const emailHit = findFirstBuyerEmailInText(val);
+      if (/почт|email|e-mail|mail|логин|login/i.test(label) && emailHit) {
+        emailCandidate = emailHit.email;
+      } else if (/парол|pass|pwd/i.test(label) && val && !emailHit) {
         passwordCandidate = val;
-      } else if (!emInVal && parsed.combos.length === 0 && isCleanPasswordTokenJs(val)) {
+      } else if (!emailHit && parsed.combos.length === 0 && isCleanPasswordTokenJs(val, false, options.ignoredTokens)) {
         if (!passwordCandidate) passwordCandidate = val;
-      } else if (emInVal && !emailCandidate) {
-        emailCandidate = emInVal[0];
+      } else if (emailHit && !emailCandidate) {
+        emailCandidate = emailHit.email;
       }
     }
 
@@ -3029,17 +3293,348 @@
     return { combos, emails, passwords };
   }
 
-  function resolveCurrentChatContextIds() {
+  function extractApolloDataForChat(targetChatId) {
+    if (!targetChatId || !isValidUuid(targetChatId)) return;
+    const cleanId = String(targetChatId).trim();
+    const cleanLower = cleanId.toLowerCase();
+
+    const sources = [];
+    try {
+      const apollo = window.__APOLLO_CLIENT__?.cache?.extract?.();
+      if (apollo && typeof apollo === 'object') sources.push(apollo);
+    } catch {}
+    try {
+      const nextApollo =
+        window.__NEXT_DATA__?.props?.pageProps?.initialApolloState ||
+        window.__NEXT_DATA__?.props?.pageProps?.apolloState ||
+        window.__APOLLO_STATE__;
+      if (nextApollo && typeof nextApollo === 'object') sources.push(nextApollo);
+    } catch {}
+
+    for (const cache of sources) {
+      const relevant = [];
+      const rootQuery = cache.ROOT_QUERY;
+      if (rootQuery && typeof rootQuery === 'object') {
+        for (const [k, v] of Object.entries(rootQuery)) {
+          if (k.toLowerCase().includes(cleanLower) && v && typeof v === 'object') {
+            relevant.push(v);
+          }
+        }
+      }
+      for (const [key, node] of Object.entries(cache)) {
+        if (!node || typeof node !== 'object') continue;
+        if (key.toLowerCase() === `chat:${cleanLower}`) {
+          relevant.push(node);
+          continue;
+        }
+        const nodeChatId = node.chatId || node.chat?.id || null;
+        const nodeChatRef = node.chat?.__ref ? String(node.chat.__ref).toLowerCase() : '';
+        if (
+          (nodeChatId && String(nodeChatId).trim().toLowerCase() === cleanLower) ||
+          nodeChatRef === `chat:${cleanLower}`
+        ) {
+          relevant.push(node);
+        }
+      }
+
+      if (relevant.length > 0) {
+        const visitedRefs = new Set();
+        const expandRefs = (obj, depth = 0) => {
+          if (!obj || typeof obj !== 'object' || depth > 8) return obj;
+          if (obj.__ref) {
+            if (visitedRefs.has(obj.__ref)) return cache[obj.__ref] || obj;
+            visitedRefs.add(obj.__ref);
+            const target = cache[obj.__ref];
+            return target ? expandRefs(target, depth + 1) : obj;
+          }
+          if (Array.isArray(obj)) {
+            return obj.map((item) => expandRefs(item, depth + 1));
+          }
+          const copy = {};
+          for (const [k, v] of Object.entries(obj)) {
+            copy[k] = v && typeof v === 'object' ? expandRefs(v, depth + 1) : v;
+          }
+          return copy;
+        };
+        const expanded = relevant.map((r) => expandRefs(r, 0));
+        extractDealsAndChats(expanded, cache, { emitLive: false, fallbackChatId: cleanId });
+      }
+    }
+  }
+
+  function findActiveChatPaneInMain() {
+    const vh = window.innerHeight || 900;
+    const vw = window.innerWidth || 1400;
+    const chatUuidRe = /^\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i;
+
+    const sidebarLinks = Array.from(document.querySelectorAll('a[href*="/chats/"], a[href*="/chat/"]')).filter((a) => {
+      try {
+        const p = new URL(a.href, window.location.href).pathname;
+        if (!chatUuidRe.test(p)) return false;
+        const r = a.getBoundingClientRect();
+        return r.width > 40 && r.height > 20 && r.left < vw * 0.55;
+      } catch {
+        return false;
+      }
+    });
+
+    const distinctSidebarIds = new Set(
+      sidebarLinks
+        .map((a) => new URL(a.href, window.location.href).pathname.match(chatUuidRe)?.[1]?.toLowerCase())
+        .filter(Boolean)
+    );
+
+    let sidebarEl = null;
+    if (distinctSidebarIds.size >= 2 && sidebarLinks.length >= 2) {
+      let cur = sidebarLinks[0].parentElement;
+      while (cur && cur !== document.body) {
+        const rect = cur.getBoundingClientRect();
+        const covered = new Set(
+          Array.from(cur.querySelectorAll('a[href*="/chats/"], a[href*="/chat/"]'))
+            .map((a) => {
+              try {
+                return new URL(a.href, window.location.href).pathname.match(chatUuidRe)?.[1]?.toLowerCase();
+              } catch {
+                return null;
+              }
+            })
+            .filter(Boolean)
+        );
+        if (covered.size >= 2 && rect.width < vw * 0.6) {
+          sidebarEl = cur;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+    }
+
+    const composerCandidates = Array.from(
+      document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"], input:not([type])')
+    ).filter((el) => {
+      if (el.closest('header, nav, #pk-sync-bar, #pk-auth-btn-wrap')) return false;
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 20 || r.top < vh * 0.35) return false;
+      if (sidebarEl && sidebarEl.contains(el)) return false;
+      return true;
+    });
+
+    for (const composer of composerCandidates) {
+      let bestPane = null;
+      let cur = composer.parentElement;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        const r = cur.getBoundingClientRect();
+        const distinctLinks = new Set(
+          Array.from(cur.querySelectorAll('a[href*="/chats/"], a[href*="/chat/"]'))
+            .map((a) => {
+              try {
+                return new URL(a.href, window.location.href).pathname.match(chatUuidRe)?.[1]?.toLowerCase();
+              } catch {
+                return null;
+              }
+            })
+            .filter(Boolean)
+        );
+        const containsNav = Boolean(cur.querySelector('header, nav'));
+        if (distinctLinks.size >= 2 || (containsNav && r.width > vw * 0.85)) {
+          break;
+        }
+        if (r.width >= 260 && r.height >= 260) {
+          bestPane = cur;
+        }
+        cur = cur.parentElement;
+      }
+      if (bestPane) return bestPane;
+    }
+
+    if (sidebarEl && sidebarEl.parentElement) {
+      const sideRect = sidebarEl.getBoundingClientRect();
+      for (const sib of sidebarEl.parentElement.children) {
+        if (sib === sidebarEl) continue;
+        const r = sib.getBoundingClientRect();
+        if (r.width >= 280 && r.height >= 250 && r.left >= sideRect.right - 20) {
+          return sib;
+        }
+      }
+    }
+
+    return document.querySelector('main') || document.body;
+  }
+
+  function extractChatDataFromFiber(rootEl, targetChatId) {
+    if (!rootEl) return;
+    const key = Object.keys(rootEl).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+    if (!key) return;
+    let fiber = rootEl[key];
+    const seenObjs = new WeakSet();
+    const walkObj = (obj, depth = 0) => {
+      if (!obj || typeof obj !== 'object' || depth > 5 || seenObjs.has(obj)) return;
+      seenObjs.add(obj);
+      if (Array.isArray(obj)) {
+        for (const item of obj.slice(0, 60)) {
+          walkObj(item, depth + 1);
+        }
+        return;
+      }
+      if (obj.__typename === 'ItemDeal' || Array.isArray(obj.obtainingFields)) {
+        recordChatDealCredentials(obj, {}, targetChatId || null);
+      }
+      if (
+        obj.__typename === 'ChatMessage' ||
+        ((typeof obj.text === 'string' || typeof obj.message === 'string') && (obj.user || obj.sender || obj.createdAt))
+      ) {
+        recordExtractedChatMessage(
+          targetChatId ? { ...obj, _inheritedChatId: obj.chatId || obj.chat?.id || targetChatId } : obj,
+          {},
+          false
+        );
+      }
+      if (Array.isArray(obj.messages) || Array.isArray(obj.edges)) {
+        walkObj(obj.messages || obj.edges, depth + 1);
+      }
+      let propCount = 0;
+      for (const [k, v] of Object.entries(obj)) {
+        if (propCount++ > 25) break;
+        if (k === 'children' || k.startsWith('_') || k === 'stateNode') continue;
+        if (v && typeof v === 'object') walkObj(v, depth + 1);
+      }
+    };
+
+    let up = 0;
+    while (fiber && up < 18) {
+      walkObj(fiber.memoizedProps, 0);
+      let st = fiber.memoizedState;
+      let stCount = 0;
+      while (st && stCount < 15) {
+        walkObj(st.memoizedState, 0);
+        st = st.next;
+        stCount += 1;
+      }
+      fiber = fiber.return;
+      up += 1;
+    }
+  }
+
+  function extractActiveChatDomData(chatId, buyerUsername) {
+    const checkoutLines = [];
+    const chatLines = [];
+    const pane = findActiveChatPaneInMain();
+    if (!pane) return { checkoutLines, chatLines };
+
+    extractChatDataFromFiber(pane, chatId);
+
+    const paneRect = pane.getBoundingClientRect();
+    const isInHeaderBand = (el) => {
+      if (el.closest('header, nav, #pk-auth-btn-wrap, #pk-sync-bar, button, script, style, textarea, [contenteditable="true"]')) {
+        return true;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return true;
+      const inTopStrip = r.top < paneRect.top + 86 && !el.closest('[data-testid*="message" i], [class*="message" i]');
+      return inTopStrip;
+    };
+
+    for (const mailLink of pane.querySelectorAll('a[href^="mailto:"]')) {
+      if (isInHeaderBand(mailLink)) continue;
+      const addr = decodeURIComponent(mailLink.getAttribute('href').slice(7).split('?')[0] || '').trim();
+      if (isValidBuyerEmailJs(addr)) {
+        if (mailLink.closest('[href*="/deal/"]') || (mailLink.parentElement?.innerText || '').includes('Данные')) {
+          checkoutLines.push(addr);
+        } else {
+          chatLines.push(addr);
+        }
+      }
+    }
+
+    const dealContainers = [];
+    for (const el of pane.querySelectorAll('a[href*="/deal/"], [class*="deal" i], [class*="order" i], div, section')) {
+      if (dealContainers.some((c) => c.contains(el))) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 30 || r.height > paneRect.height * 0.65) continue;
+      const txt = el.innerText || '';
+      if (/Данные\s+для\s+получения|Почта\s*:|Email\s*:/i.test(txt) && (el.querySelector('a[href*="/deal/"]') || /Данные\s+для\s+получения/i.test(txt))) {
+        dealContainers.push(el);
+        for (const ln of txt.split(/[\r\n]+/)) {
+          const clean = ln.trim();
+          if (clean) checkoutLines.push(clean);
+        }
+      }
+    }
+
+    const isFlushRightBubble = (el) => {
+      if (paneRect.width <= 360) return false;
+      const r = el.getBoundingClientRect();
+      return (
+        r.width < paneRect.width * 0.58 &&
+        (r.left - paneRect.left) > paneRect.width * 0.42 &&
+        (paneRect.right - r.right) < paneRect.width * 0.16
+      );
+    };
+
+    const bubbleCandidates = Array.from(
+      pane.querySelectorAll('[data-testid*="message" i], [class*="message" i], [class*="bubble" i], [class*="text" i], p, span, div')
+    ).filter((el) => {
+      if (isInHeaderBand(el)) return false;
+      if (dealContainers.some((c) => c.contains(el))) return false;
+      if (el.children.length > 4 && !/message|bubble/i.test(String(el.className || ''))) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 20 || r.height < 12 || r.height > paneRect.height * 0.7) return false;
+      return !isFlushRightBubble(el);
+    });
+
+    const seenLineTexts = new Set();
+    const buyerLow = buyerUsername ? buyerUsername.trim().toLowerCase() : '';
+    const sellerLow = currentSellerIdentity.username ? currentSellerIdentity.username.trim().toLowerCase() : '';
+
+    const pushChatChunk = (rawChunk) => {
+      if (!rawChunk) return;
+      if (EPIC_BOT_SELF_MESSAGES.some((prefix) => rawChunk.trim().startsWith(prefix))) return;
+      for (const line of String(rawChunk).split(/[\r\n]+/)) {
+        const clean = line.trim();
+        if (!clean) continue;
+        if (EPIC_BOT_SELF_MESSAGES.some((prefix) => clean.startsWith(prefix))) continue;
+        if (EPIC_QUEUE_TIME_RE.test(clean) || EPIC_QUEUE_DATE_RE.test(clean)) continue;
+        if (buyerLow && clean.toLowerCase() === buyerLow) continue;
+        if (sellerLow && clean.toLowerCase() === sellerLow) continue;
+        if (!seenLineTexts.has(clean)) {
+          seenLineTexts.add(clean);
+          chatLines.push(clean);
+        }
+      }
+    };
+
+    const walker = document.createTreeWalker(pane, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      const parent = node.parentElement;
+      if (!parent || isInHeaderBand(parent)) continue;
+      if (dealContainers.some((c) => c.contains(parent))) continue;
+      const r = parent.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      if (isFlushRightBubble(parent)) continue;
+      pushChatChunk(node.textContent || '');
+    }
+
+    for (const el of bubbleCandidates) {
+      pushChatChunk(el.innerText || '');
+    }
+
+    return { checkoutLines, chatLines };
+  }
+
+  function resolveCurrentChatContextIds(options = {}) {
     const path = window.location.pathname || '';
     const chatMatch = path.match(/^\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-    let chatId = chatMatch ? chatMatch[1] : null;
+    let chatId = (options.chatIdHint && isValidUuid(options.chatIdHint) ? options.chatIdHint.trim() : null) ||
+      (chatMatch ? chatMatch[1] : null);
     let dealId = getCurrentDealIdFromUrl();
-    let buyerUsername = null;
+    let buyerUsername = options.buyerUsernameHint ? String(options.buyerUsernameHint).trim() : null;
 
     if (dealId && !chatId) {
       const mapped = dealChatMap.get(dealId) || dealChatMap.get(dealId.toLowerCase());
       if (mapped?.chatId) chatId = mapped.chatId;
-      if (mapped?.buyerUsername) buyerUsername = mapped.buyerUsername;
+      if (mapped?.buyerUsername && !buyerUsername) buyerUsername = mapped.buyerUsername;
     }
 
     if (!chatId) {
@@ -3082,12 +3677,143 @@
     return { chatId, dealId, buyerUsername };
   }
 
-  function extractEpicQueueContext() {
+  function replaceUuidInVars(obj, targetUuid) {
+    if (!obj || typeof obj !== 'object') return obj;
+    if (Array.isArray(obj)) return obj.map((item) => replaceUuidInVars(item, targetUuid));
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if ((k === 'chatId' || k === 'id') && typeof v === 'string' && isValidUuid(v)) {
+        out[k] = targetUuid;
+      } else if (v && typeof v === 'object') {
+        out[k] = replaceUuidInVars(v, targetUuid);
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
+  async function pollPlayerokChatMessagesForChat(chatId) {
+    if (!chatId || !isValidUuid(chatId)) {
+      return { ok: false, error: 'Invalid chat ID' };
+    }
+    const cleanId = String(chatId).trim();
+    const chatKey = cleanId.toLowerCase();
+
+    extractApolloDataForChat(cleanId);
+
+    try {
+      const requestDefs = [];
+      if (capturedChatMessagesQuery?.query) {
+        requestDefs.push({
+          operationName: capturedChatMessagesQuery.operationName || undefined,
+          query: capturedChatMessagesQuery.query,
+          variables: replaceUuidInVars(capturedChatMessagesQuery.variables || { chatId: cleanId }, cleanId)
+        });
+      }
+      requestDefs.push(
+        {
+          query: `query chatMessages($filter: ChatMessageFilter, $pagination: Pagination) {
+            chatMessages(filter: $filter, pagination: $pagination) {
+              edges {
+                node {
+                  id
+                  text
+                  createdAt
+                  user { id username }
+                  deal { id status obtainingFields { value field { label } } user { id username } }
+                }
+              }
+            }
+          }`,
+          variables: { filter: { chatId: cleanId }, pagination: { first: 30 } }
+        },
+        {
+          query: `query chatMessages($chatId: UUID!) {
+            chat(id: $chatId) {
+              id
+              messages(first: 30) {
+                edges {
+                  node {
+                    id
+                    text
+                    createdAt
+                    user { id username }
+                  }
+                }
+              }
+            }
+          }`,
+          variables: { chatId: cleanId }
+        },
+        {
+          query: `query chat($id: UUID!) {
+            chat(id: $id) {
+              id
+              messages {
+                id
+                text
+                createdAt
+                user { id username }
+              }
+            }
+          }`,
+          variables: { id: cleanId }
+        }
+      );
+
+      for (const reqDef of requestDefs) {
+        const resp = await originalFetch.call(window, window.location.origin + '/graphql', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            accept: '*/*',
+            'content-type': 'application/json',
+            'apollo-require-preflight': 'true',
+            'apollographql-client-name': 'web'
+          },
+          body: JSON.stringify(reqDef)
+        }).catch(() => null);
+        if (resp && resp.ok) {
+          const payload = await resp.json().catch(() => null);
+          if (payload?.data && !payload?.errors?.length) {
+            extractDealsAndChats(payload.data, {}, { emitLive: false, fallbackChatId: cleanId });
+            break;
+          }
+        }
+      }
+    } catch {}
+
+    extractFromApolloCache(false);
+    extractApolloDataForChat(cleanId);
+    const list = Array.from(chatMessagesByChatId.get(chatKey)?.values() || []).sort(
+      (a, b) => a.createdAtMs - b.createdAtMs
+    );
+    return { ok: true, chatId: cleanId, messages: list.slice(-40) };
+  }
+
+  async function extractEpicQueueContext(options = {}) {
     extractFromApolloCache(false);
     extractDealsFromNextData(false);
     scrapeChatsFromDom();
 
-    const { chatId, dealId, buyerUsername } = resolveCurrentChatContextIds();
+    let ctxIds = resolveCurrentChatContextIds(options);
+    if (ctxIds.chatId) {
+      extractApolloDataForChat(ctxIds.chatId);
+      const preMap = chatMessagesByChatId.get(ctxIds.chatId.toLowerCase());
+      const buyerMsgCount = preMap
+        ? Array.from(preMap.values()).filter((m) => m.isFromBuyer).length
+        : 0;
+      if (buyerMsgCount < 2) {
+        await Promise.race([
+          pollPlayerokChatMessagesForChat(ctxIds.chatId).catch(() => null),
+          delay(2500)
+        ]);
+        ctxIds = resolveCurrentChatContextIds(options);
+      }
+    }
+
+    const { chatId, dealId, buyerUsername } = ctxIds;
     const chatKey = chatId ? chatId.toLowerCase() : null;
     const deals = chatKey ? [...(chatDealsByChatId.get(chatKey) || [])] : [];
     deals.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
@@ -3098,128 +3824,109 @@
       deals[0] ||
       null;
 
+    const resolvedBuyer = targetDeal?.buyerUsername || buyerUsername || 'Buyer';
+    const ignoredTokens = [resolvedBuyer, currentSellerIdentity.username].filter(Boolean);
+    const parseOpts = { ignoredTokens };
+
     const checkoutCombos = [];
     const extraEmails = [];
     const extraPasswords = [];
     const chatCombos = [];
 
     if (targetDeal?.obtainingFields?.length) {
-      const fromCheckout = parseObtainingFieldsToCombos(targetDeal.obtainingFields);
+      const fromCheckout = parseObtainingFieldsToCombos(targetDeal.obtainingFields, parseOpts);
       checkoutCombos.push(...fromCheckout.combos);
       extraEmails.push(...fromCheckout.emails);
       extraPasswords.push(...fromCheckout.passwords);
+    }
+
+    const onChatOrDealPage = Boolean(
+      (chatId && window.location.pathname.toLowerCase().includes(chatId.toLowerCase())) ||
+      getCurrentDealIdFromUrl()
+    );
+    const domData = onChatOrDealPage
+      ? extractActiveChatDomData(chatId, resolvedBuyer)
+      : { checkoutLines: [], chatLines: [] };
+
+    if (domData.checkoutLines.length > 0) {
+      const fromDomCheckout = parseCredentialsFromOrderedLines(domData.checkoutLines, parseOpts);
+      checkoutCombos.push(...fromDomCheckout.combos);
+      extraEmails.push(...fromDomCheckout.extraEmails);
+      extraPasswords.push(...fromDomCheckout.extraPasswords);
     }
 
     const msgMap = chatKey ? chatMessagesByChatId.get(chatKey) : null;
     const messages = msgMap ? Array.from(msgMap.values()).sort((a, b) => a.createdAtMs - b.createdAtMs) : [];
     const seenMessageIds = [];
     let latestMessageAtMs = 0;
+    const buyerOrderedLines = [];
 
     for (const msg of messages) {
       if (msg.id) seenMessageIds.push(msg.id);
       if (msg.createdAtMs > latestMessageAtMs) latestMessageAtMs = msg.createdAtMs;
-      if (!msg.isFromBuyer) continue;
-      const parsed = parseCredentialsTextList(msg.text);
-      chatCombos.push(...parsed.combos);
-      extraEmails.push(...parsed.extraEmails);
-      extraPasswords.push(...parsed.extraPasswords);
+      if (msg.isFromBuyer && msg.text) {
+        buyerOrderedLines.push(msg.text);
+      }
     }
 
-    // Fallback: if no messages were parsed in memory yet, scan visible main chat pane text for email/pass
-    if (chatId && checkoutCombos.length === 0 && chatCombos.length === 0 && messages.length === 0) {
-      const mainEl = document.querySelector('main') || document.body;
-      const rawMainText = mainEl ? (mainEl.innerText || '') : '';
-      const fromDom = parseCredentialsTextList(rawMainText);
-      chatCombos.push(...fromDom.combos);
-      extraEmails.push(...fromDom.extraEmails);
-      extraPasswords.push(...fromDom.extraPasswords);
+    if (buyerOrderedLines.length > 0) {
+      const fromApiChat = parseCredentialsFromOrderedLines(buyerOrderedLines, parseOpts);
+      chatCombos.push(...fromApiChat.combos);
+      extraEmails.push(...fromApiChat.extraEmails);
+      extraPasswords.push(...fromApiChat.extraPasswords);
+    }
+
+    if (domData.chatLines.length > 0) {
+      const fromDomChat = parseCredentialsFromOrderedLines(domData.chatLines, parseOpts);
+      chatCombos.push(...fromDomChat.combos);
+      extraEmails.push(...fromDomChat.extraEmails);
+      extraPasswords.push(...fromDomChat.extraPasswords);
     }
 
     if (!chatId && !buyerUsername) {
       return { error: 'Open a Playerok buyer chat (/chats/...) or deal page first.' };
     }
 
+    const dedupCombos = (list) => {
+      const seen = new Set();
+      const out = [];
+      for (const c of list) {
+        if (!c?.email || !c?.password) continue;
+        const k = `${c.email.toLowerCase()}\n${c.password}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push(c);
+        }
+      }
+      return out;
+    };
+
+    const dedupStrings = (list, lowerKey = false) => {
+      const seen = new Set();
+      const out = [];
+      for (const s of list) {
+        if (!s) continue;
+        const k = lowerKey ? s.toLowerCase() : s;
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push(s);
+        }
+      }
+      return out;
+    };
+
     return {
-      buyerUsername: targetDeal?.buyerUsername || buyerUsername || 'Buyer',
+      buyerUsername: resolvedBuyer,
       chatId,
       dealId: targetDeal?.id || dealId || null,
       dealForWebhook: targetDeal?.dealForWebhook || null,
-      checkoutCombos,
-      chatCombos,
-      extraEmails,
-      extraPasswords,
+      checkoutCombos: dedupCombos(checkoutCombos),
+      chatCombos: dedupCombos(chatCombos),
+      extraEmails: dedupStrings(extraEmails, true),
+      extraPasswords: dedupStrings(extraPasswords, false),
       seenMessageIds,
       latestMessageAtMs
     };
-  }
-
-  async function pollPlayerokChatMessagesForChat(chatId) {
-    if (!chatId || !isValidUuid(chatId)) {
-      return { ok: false, error: 'Invalid chat ID' };
-    }
-    const cleanId = String(chatId).trim();
-    const chatKey = cleanId.toLowerCase();
-
-    try {
-      const queries = [
-        `query chatMessages($chatId: UUID!) {
-          chat(id: $chatId) {
-            id
-            messages(first: 25) {
-              edges {
-                node {
-                  id
-                  text
-                  createdAt
-                  user { id username }
-                }
-              }
-            }
-          }
-        }`,
-        `query chat($id: UUID!) {
-          chat(id: $id) {
-            id
-            messages {
-              id
-              text
-              createdAt
-              user { id username }
-            }
-          }
-        }`
-      ];
-
-      for (let i = 0; i < queries.length; i += 1) {
-        const resp = await originalFetch.call(window, window.location.origin + '/graphql', {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            accept: '*/*',
-            'content-type': 'application/json',
-            'apollo-require-preflight': 'true',
-            'apollographql-client-name': 'web'
-          },
-          body: JSON.stringify({
-            query: queries[i],
-            variables: i === 0 ? { chatId: cleanId } : { id: cleanId }
-          })
-        }).catch(() => null);
-        if (resp && resp.ok) {
-          const payload = await resp.json().catch(() => null);
-          if (payload?.data && !payload?.errors?.length) {
-            extractChatMessagesFromPayload(payload.data, {}, { emitLive: false, fallbackChatId: cleanId });
-            break;
-          }
-        }
-      }
-    } catch {}
-
-    extractFromApolloCache(false);
-    const list = Array.from(chatMessagesByChatId.get(chatKey)?.values() || []).sort(
-      (a, b) => a.createdAtMs - b.createdAtMs
-    );
-    return { ok: true, chatId: cleanId, messages: list.slice(-30) };
   }
 
   window.addEventListener('message', (event) => {
@@ -3229,12 +3936,18 @@
       if (event.origin !== window.location.origin) return;
       const requestId = event.data.requestId;
       if (typeof requestId !== 'string' || !requestId.trim()) return;
-      const payload = extractEpicQueueContext();
-      window.postMessage({
-        source: 'PLAYEROK_EPIC_QUEUE_CONTEXT_RESULT',
-        requestId,
-        payload
-      }, window.location.origin);
+      extractEpicQueueContext({
+        chatIdHint: event.data.chatId,
+        buyerUsernameHint: event.data.buyerUsernameHint
+      })
+        .catch((err) => ({ error: err?.message || 'Failed to read chat context.' }))
+        .then((payload) => {
+          window.postMessage({
+            source: 'PLAYEROK_EPIC_QUEUE_CONTEXT_RESULT',
+            requestId,
+            payload
+          }, window.location.origin);
+        });
       return;
     }
 

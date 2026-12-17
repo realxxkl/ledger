@@ -89,16 +89,24 @@ URL_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
 UUID_REGEX = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
 PRICE_REGEX = re.compile(r"(?<!\d)\d+(?:[.,]\d+)?\s*(?:₽|руб\.?|rub\b|usd\b|\$)", re.IGNORECASE)
 CODE_6_REGEX = re.compile(r"(?<!\d)(\d{6})(?!\d)")
+TIME_TOKEN_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+DATE_TOKEN_RE = re.compile(r"^\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?$")
+ASCII_PRINTABLE_RE = re.compile(r"^[\x21-\x7E]+$")
+IGNORED_EMAIL_DOMAINS = ("playerok.com", "epicgames.com")
 
 FILLER_WORDS = {
-    "привет", "здравствуйте", "здрасте", "ку", "хай", "секунду", "сек", "секундочку",
-    "подожди", "подождите", "жди", "ждите", "сейчас", "щас", "ща", "ок", "окей", "ok",
-    "okay", "хорошо", "ладно", "да", "нет", "неа", "не", "ага", "угу", "спасибо",
-    "спс", "благодарю", "готово", "сделал", "сделала", "отправил", "отправила",
-    "минуту", "минутку", "мин", "момент", "код", "почта", "пароль", "майл", "мыло",
-    "логин", "зашел", "зашёл", "выслал", "скинул", "скинула", "пришел", "пришёл",
+    "привет", "здравствуйте", "здравствуй", "приветствую", "здрасте", "ку", "хай",
+    "секунду", "сек", "секундочку", "подожди", "подождите", "жди", "ждите", "сейчас",
+    "щас", "ща", "ок", "окей", "ok", "okay", "хорошо", "ладно", "да", "нет", "неа",
+    "не", "ага", "угу", "спасибо", "спс", "благодарю", "готово", "сделал", "сделала",
+    "отправил", "отправила", "минуту", "минутку", "мин", "момент", "код", "почта",
+    "пароль", "майл", "мыло", "логин", "зашел", "зашёл", "выслал", "скинул", "скинула",
+    "пришел", "пришёл", "онлайн", "офлайн", "сегодня", "вчера", "заказ", "сделка",
+    "оплатил", "оплатила", "оплачен", "поддержка", "пожалуйста", "данные", "получение",
     "hello", "hi", "hey", "wait", "sec", "moment", "yes", "no", "thanks", "thank",
     "done", "ready", "code", "email", "mail", "pass", "password", "please", "pls",
+    "online", "offline", "playerok", "fortnite", "vbucks", "epic", "epicgames",
+    "authenticate", "login", "order", "today", "yesterday",
 }
 
 PASS_LABEL_RE = re.compile(
@@ -109,6 +117,29 @@ EMAIL_LABEL_RE = re.compile(
     r"^(?:почт[аы]?|e-?mail|mail|логин|login)\s*[:=\-–—]\s*(.+)$",
     re.IGNORECASE,
 )
+LABEL_ONLY_EMAIL_RE = re.compile(r"^(?:почт[аы]?|e-?mail|mail|логин|login)\s*[:=\-–—]?\s*$", re.IGNORECASE)
+LABEL_ONLY_PASS_RE = re.compile(r"^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]?\s*$", re.IGNORECASE)
+INLINE_PASS_AFTER_EMAIL_RE = re.compile(
+    r"(?:^|[\s:;|\-,/])(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—\s]\s*(\S+)",
+    re.IGNORECASE,
+)
+
+
+def _clean_email_token(raw_email):
+    return str(raw_email or "").strip().rstrip(".,;:!?)")
+
+
+def _is_valid_buyer_email(email):
+    em = _clean_email_token(email)
+    if not em or not EMAIL_REGEX.fullmatch(em):
+        return False
+    local, _, domain = em.lower().partition("@")
+    if local in ("noreply", "no-reply"):
+        return False
+    for blocked in IGNORED_EMAIL_DOMAINS:
+        if domain == blocked or domain.endswith("." + blocked):
+            return False
+    return True
 
 
 def load_webhook_secret():
@@ -144,22 +175,41 @@ def load_webhook_secret():
     return ""
 
 
-def is_clean_password_token(token):
+def is_clean_password_token(token, strict_standalone=False, ignored_tokens=None):
     if not isinstance(token, str):
         return False
     t = token.strip().strip("`'\"")
-    if len(t) < 4 or len(t) > 96:
+    min_len = 6 if strict_standalone else 5
+    if len(t) < min_len or len(t) > 96:
         return False
     if any(ch.isspace() for ch in t):
         return False
     if "@" in t and EMAIL_REGEX.search(t):
         return False
-    if re.fullmatch(r"\d{6}", t):
-        return False
-    if t.lower().rstrip(".,!?:;") in FILLER_WORDS:
+    if re.fullmatch(r"\d{6}", t) or re.fullmatch(r"\d+", t):
         return False
     if URL_REGEX.match(t) or UUID_REGEX.match(t):
         return False
+    if TIME_TOKEN_RE.fullmatch(t) or DATE_TOKEN_RE.fullmatch(t):
+        return False
+    if re.search(r"[₽$€]", t) or re.fullmatch(r"\d+(?:[.,]\d+)?(?:руб\.?|rub|usd)", t, re.IGNORECASE):
+        return False
+    low_clean = t.lower().rstrip(".,!?:;")
+    if low_clean in FILLER_WORDS:
+        return False
+    if ignored_tokens:
+        ignored_low = {str(x).strip().lower() for x in ignored_tokens if x and str(x).strip()}
+        if t.lower() in ignored_low or low_clean in ignored_low:
+            return False
+    if not ASCII_PRINTABLE_RE.fullmatch(t):
+        return False
+    if strict_standalone:
+        has_letter = bool(re.search(r"[A-Za-z]", t))
+        has_digit = bool(re.search(r"[0-9]", t))
+        has_symbol = bool(re.search(r"[^A-Za-z0-9]", t))
+        has_mixed_case = any(c.islower() for c in t) and any(c.isupper() for c in t)
+        if not (has_letter and (has_digit or has_symbol or has_mixed_case)):
+            return False
     return True
 
 
@@ -182,7 +232,23 @@ def extract_2fa_code(text):
     return None
 
 
-def parse_chat_message_for_credentials(text):
+def _is_usable_labeled_password(cand, ignored_tokens=None):
+    c = str(cand or "").strip().strip("`'\"")
+    if len(c) < 4 or len(c) > 96:
+        return False
+    if EMAIL_REGEX.fullmatch(c):
+        return False
+    low = c.lower().rstrip(".,!?:;")
+    if low in FILLER_WORDS:
+        return False
+    if ignored_tokens:
+        ignored_low = {str(x).strip().lower() for x in ignored_tokens if x and str(x).strip()}
+        if low in ignored_low:
+            return False
+    return True
+
+
+def parse_chat_message_for_credentials(text, permissive=False, ignored_tokens=None):
     combos = []
     extra_emails = []
     extra_passwords = []
@@ -194,63 +260,106 @@ def parse_chat_message_for_credentials(text):
     lines = [ln.strip() for ln in re.split(r"[\r\n]+", cleaned) if ln.strip()]
 
     pending_email = None
+    expect_next_line = None
+
     for line in lines:
-        pass_match = PASS_LABEL_RE.match(line)
-        if pass_match:
-            cand = pass_match.group(1).strip()
-            if cand and cand.lower() not in FILLER_WORDS:
+        if expect_next_line == "password":
+            expect_next_line = None
+            if _is_usable_labeled_password(line, ignored_tokens=ignored_tokens) and not any(ch.isspace() for ch in line.strip()):
+                cand = line.strip().strip("`'\"")
                 if pending_email:
                     combos.append((pending_email, cand))
                     pending_email = None
                 else:
                     extra_passwords.append(cand)
+                continue
+
+        if expect_next_line == "email":
+            expect_next_line = None
+            m_exp = next((m for m in EMAIL_REGEX.finditer(line) if _is_valid_buyer_email(m.group(0))), None)
+            if m_exp:
+                em = _clean_email_token(m_exp.group(0))
+                extra_emails.append(em)
+                after_raw = line[m_exp.end():]
+                pw_inline = INLINE_PASS_AFTER_EMAIL_RE.search(after_raw)
+                if pw_inline and _is_usable_labeled_password(pw_inline.group(1), ignored_tokens=ignored_tokens):
+                    combos.append((em, pw_inline.group(1).strip().strip("`'\"")))
+                    pending_email = None
+                else:
+                    delim_m = re.match(r"^[\s:;|\-,/]+(\S+)", after_raw)
+                    if delim_m and is_clean_password_token(delim_m.group(1), strict_standalone=False, ignored_tokens=ignored_tokens):
+                        combos.append((em, delim_m.group(1).strip().strip("`'\"")))
+                        pending_email = None
+                    else:
+                        pending_email = em
+                continue
+
+        if LABEL_ONLY_PASS_RE.match(line):
+            expect_next_line = "password"
+            continue
+
+        if LABEL_ONLY_EMAIL_RE.match(line):
+            expect_next_line = "email"
+            continue
+
+        pass_match = PASS_LABEL_RE.match(line)
+        if pass_match:
+            cand = pass_match.group(1).strip().split()[0] if pass_match.group(1).strip() else ""
+            if _is_usable_labeled_password(cand, ignored_tokens=ignored_tokens):
+                clean_pw = cand.strip("`'\"")
+                if pending_email:
+                    combos.append((pending_email, clean_pw))
+                    pending_email = None
+                else:
+                    extra_passwords.append(clean_pw)
             continue
 
         email_label_match = EMAIL_LABEL_RE.match(line)
         if email_label_match:
-            email_found = EMAIL_REGEX.search(email_label_match.group(1))
+            sub = email_label_match.group(1)
+            email_found = next((m for m in EMAIL_REGEX.finditer(sub) if _is_valid_buyer_email(m.group(0))), None)
             if email_found:
-                em = email_found.group(0)
+                em = _clean_email_token(email_found.group(0))
                 extra_emails.append(em)
-                rest = email_label_match.group(1)[email_found.end():].strip(" :;|-\t")
-                rest_pass = PASS_LABEL_RE.match(rest)
-                if rest_pass:
-                    pw = rest_pass.group(1).strip()
-                    if pw and pw.lower() not in FILLER_WORDS:
-                        combos.append((em, pw))
-                        continue
-                elif is_clean_password_token(rest):
-                    combos.append((em, rest))
+                after_raw = sub[email_found.end():]
+                pw_inline = INLINE_PASS_AFTER_EMAIL_RE.search(after_raw)
+                if pw_inline and _is_usable_labeled_password(pw_inline.group(1), ignored_tokens=ignored_tokens):
+                    combos.append((em, pw_inline.group(1).strip().strip("`'\"")))
+                    pending_email = None
+                    continue
+                delim_m = re.match(r"^[\s:;|\-,/]+(\S+)", after_raw)
+                if delim_m and is_clean_password_token(delim_m.group(1), strict_standalone=False, ignored_tokens=ignored_tokens):
+                    combos.append((em, delim_m.group(1).strip().strip("`'\"")))
+                    pending_email = None
                     continue
                 pending_email = em
                 continue
 
-        email_found = EMAIL_REGEX.search(line)
+        email_found = next((m for m in EMAIL_REGEX.finditer(line) if _is_valid_buyer_email(m.group(0))), None)
         if email_found:
-            em = email_found.group(0)
+            em = _clean_email_token(email_found.group(0))
             extra_emails.append(em)
-            after = line[email_found.end():].strip()
-            before = line[:email_found.start()].strip()
-            delim_after = re.match(r"^[:;|,\s]+(.+)$", after)
-            if delim_after:
-                candidate = delim_after.group(1).strip()
-                label_p = PASS_LABEL_RE.match(candidate)
-                pw_val = label_p.group(1).strip() if label_p else candidate.split()[0] if candidate else ""
-                if pw_val and (label_p or is_clean_password_token(pw_val)):
-                    combos.append((em, pw_val))
-                    pending_email = None
-                    continue
-            if not before or EMAIL_LABEL_RE.match(before + ":"):
-                pending_email = em
+            after_raw = line[email_found.end():]
+            pw_inline = INLINE_PASS_AFTER_EMAIL_RE.search(after_raw)
+            if pw_inline and _is_usable_labeled_password(pw_inline.group(1), ignored_tokens=ignored_tokens):
+                combos.append((em, pw_inline.group(1).strip().strip("`'\"")))
+                pending_email = None
+                continue
+            delim_m = re.match(r"^[\s:;|\-,/]+(\S+)", after_raw)
+            if delim_m and is_clean_password_token(delim_m.group(1), strict_standalone=False, ignored_tokens=ignored_tokens):
+                combos.append((em, delim_m.group(1).strip().strip("`'\"")))
+                pending_email = None
+                continue
+            pending_email = em
             continue
 
-        if pending_email and is_clean_password_token(line):
-            combos.append((pending_email, line.strip()))
+        if pending_email and is_clean_password_token(line, strict_standalone=False, ignored_tokens=ignored_tokens):
+            combos.append((pending_email, line.strip().strip("`'\"")))
             pending_email = None
             continue
 
-        if is_clean_password_token(line):
-            extra_passwords.append(line.strip())
+        if is_clean_password_token(line, strict_standalone=(not permissive), ignored_tokens=ignored_tokens):
+            extra_passwords.append(line.strip().strip("`'\""))
 
     # Deduplicate while preserving order
     seen_c = set()
@@ -648,6 +757,8 @@ class CDPClient:
             if (el) {{
               el.focus();
               if (el.value) {{
+                const tracker = el._valueTracker;
+                if (tracker) tracker.setValue('__force_clear__');
                 const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
                 if (setter) setter.call(el, '');
                 else el.value = '';
@@ -665,10 +776,12 @@ class CDPClient:
             const el = {js_find_input_expr};
             if (!el) return false;
             if (el.value === {json.dumps(value)}) return true;
+            const tracker = el._valueTracker;
+            if (tracker) tracker.setValue('');
             const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
             if (setter) setter.call(el, {json.dumps(value)});
             else el.value = {json.dumps(value)};
-            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: {json.dumps(value)}, inputType: 'insertText' }}));
             el.dispatchEvent(new Event('change', {{ bubbles: true }}));
             return el.value === {json.dumps(value)};
             """
@@ -681,92 +794,185 @@ class CDPClient:
             return False
 
         count = self.eval_js(
-            """
-            const vis = (el) => {
-              if (!el || el.disabled) return false;
-              const st = getComputedStyle(el);
-              if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
-              const r = el.getBoundingClientRect();
-              return r.width > 10 && r.height > 10;
-            };
+            f"""
+            {SHARED_VISIBILITY_JS}
             const otpBoxes = Array.from(document.querySelectorAll('input'))
-              .filter(el => vis(el) && !['hidden', 'checkbox', 'radio', 'submit', 'button'].includes(el.type))
-              .filter(el => Number(el.maxLength) === 1 || /code/i.test(el.name || el.id || ''));
+              .filter(el => !el.disabled && !el.readOnly && isVisible(el, 16, 16) && !['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].includes((el.type || '').toLowerCase()))
+              .filter(el => Number(el.maxLength) === 1 || /code/i.test(getInputMeta(el)));
             return otpBoxes.length;
             """
         )
         if isinstance(count, int) and count >= 6:
             for idx in range(6):
                 box_expr = (
-                    "Array.from(document.querySelectorAll('input'))"
-                    ".filter(el => { const st = getComputedStyle(el); const r = el.getBoundingClientRect(); "
-                    "return !el.disabled && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10 "
-                    "&& !['hidden', 'checkbox', 'radio', 'submit', 'button'].includes(el.type) "
-                    "&& (Number(el.maxLength) === 1 || /code/i.test(el.name || el.id || '')); })"
-                    f"[{idx}]"
+                    f"(() => {{ {SHARED_VISIBILITY_JS}\n "
+                    "const boxes = Array.from(document.querySelectorAll('input'))"
+                    ".filter(el => !el.disabled && !el.readOnly && isVisible(el, 16, 16) "
+                    "&& !['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].includes((el.type || '').toLowerCase()) "
+                    "&& (Number(el.maxLength) === 1 || /code/i.test(getInputMeta(el)))); "
+                    f"return boxes[{idx}] || null; }})()"
                 )
                 self.fill_input_by_js(box_expr, digits[idx])
                 time.sleep(0.06)
             return True
 
         single_expr = (
-            "(() => { const vis = el => { const st = getComputedStyle(el); const r = el.getBoundingClientRect(); "
-            "return !el.disabled && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10; }; "
-            "const all = Array.from(document.querySelectorAll('input')).filter(el => vis(el) && !['hidden','checkbox','radio','submit','button'].includes(el.type)); "
-            "return all.find(el => /code|otp|token|pin|mfa/i.test((el.name || '') + ' ' + (el.id || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || ''))) || all[0] || null; })()"
+            f"(() => {{ {SHARED_VISIBILITY_JS}\n "
+            "const all = Array.from(document.querySelectorAll('input')).filter(el => isInteractableInput(el) && !['hidden','checkbox','radio','submit','button','file'].includes((el.type || '').toLowerCase())); "
+            "return all.find(el => /code|otp|token|pin|mfa/i.test(getInputMeta(el))) || all[0] || null; })()"
         )
         return self.fill_input_by_js(single_expr, digits)
 
 
-DETECT_PAGE_STATE_JS = r"""
-const vis = (el) => {
-  if (!el) return false;
-  const st = getComputedStyle(el);
-  if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+SHARED_VISIBILITY_JS = r"""
+const isVisible = (el, minW = 10, minH = 10) => {
+  if (!el || !el.isConnected) return false;
+  if (el.closest('[hidden], [aria-hidden="true"], [inert], template')) return false;
   const r = el.getBoundingClientRect();
-  return r.width > 4 && r.height > 4;
+  if (!r || r.width < minW || r.height < minH) return false;
+  if (r.bottom <= 0 || r.right <= 0 || r.top >= window.innerHeight || r.left >= window.innerWidth) return false;
+  let cur = el;
+  while (cur && cur.nodeType === 1) {
+    const st = getComputedStyle(cur);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return false;
+    if (parseFloat(st.opacity || '1') <= 0.05) return false;
+    if (st.clip === 'rect(0px, 0px, 0px, 0px)' || st.clipPath === 'inset(100%)' || st.clipPath === 'inset(50%)') return false;
+    if (
+      cur !== el &&
+      (st.overflow === 'hidden' || st.overflow === 'clip' ||
+       st.overflowX === 'hidden' || st.overflowY === 'hidden' ||
+       st.overflowX === 'clip' || st.overflowY === 'clip')
+    ) {
+      const cr = cur.getBoundingClientRect();
+      if (cr.width <= 1 || cr.height <= 1) return false;
+      if (r.right <= cr.left + 1 || r.left >= cr.right - 1 || r.bottom <= cr.top + 1 || r.top >= cr.bottom - 1) return false;
+    }
+    cur = cur.parentElement;
+  }
+  return true;
 };
 
+const isInteractableInput = (el) => {
+  if (!el || el.disabled || el.readOnly || el.tabIndex === -1) return false;
+  if (!isVisible(el, 60, 18)) return false;
+  const r = el.getBoundingClientRect();
+  const cx = Math.min(window.innerWidth - 2, Math.max(2, r.left + r.width / 2));
+  const cy = Math.min(window.innerHeight - 2, Math.max(2, r.top + r.height / 2));
+  const hit = document.elementFromPoint(cx, cy);
+  if (!hit) return true;
+  if (hit === el || el.contains(hit) || hit.contains(el)) return true;
+  const sameGroup = (sel) => {
+    const a = el.closest(sel);
+    const b = hit.closest(sel);
+    return Boolean(a && b && a === b);
+  };
+  if (sameGroup('.MuiInputBase-root, .MuiFormControl-root, label, [class*="Input"], [class*="input"], [class*="Field"], [class*="field"]')) return true;
+  if (el.parentElement && (el.parentElement === hit || el.parentElement === hit.parentElement)) return true;
+  const formA = el.closest('form');
+  const formB = hit.closest('form');
+  if (formA && formB && formA === formB && hit.tagName === 'LABEL') return true;
+  return false;
+};
+
+const getInputMeta = (el) => {
+  if (!el) return '';
+  let lblText = '';
+  if (el.id) {
+    try {
+      const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      if (lbl) lblText = lbl.innerText || lbl.textContent || '';
+    } catch (_) {}
+  }
+  if (!lblText) {
+    const wrapLbl = el.closest('.MuiFormControl-root, label')?.querySelector('label');
+    if (wrapLbl) lblText = wrapLbl.innerText || wrapLbl.textContent || '';
+  }
+  return [
+    el.id || '',
+    el.name || '',
+    el.autocomplete || '',
+    el.placeholder || '',
+    el.getAttribute('aria-label') || '',
+    el.getAttribute('data-testid') || '',
+    lblText
+  ].join(' ');
+};
+"""
+
+EMAIL_INPUT_EXPR = (
+    "(() => {\n"
+    + SHARED_VISIBILITY_JS
+    + r"""
+const textInputs = Array.from(document.querySelectorAll('input')).filter(
+  el => !['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].includes((el.type || '').toLowerCase()) && isInteractableInput(el)
+);
+const pw = textInputs.find(el => (el.type || '').toLowerCase() === 'password' || /\bpassword\b|парол/i.test(getInputMeta(el)));
+const em = textInputs.find(el => el !== pw && ((el.type || '').toLowerCase() === 'email' || /email|e-?mail|почт|username/i.test(getInputMeta(el))));
+if (em) return em;
+if (!pw && textInputs.length === 1 && Number(textInputs[0].maxLength) !== 1 && !/code|otp|totp|mfa|pin|token/i.test(getInputMeta(textInputs[0]))) {
+  return textInputs[0];
+}
+return null;
+})()"""
+)
+
+PASSWORD_INPUT_EXPR = (
+    "(() => {\n"
+    + SHARED_VISIBILITY_JS
+    + r"""
+const textInputs = Array.from(document.querySelectorAll('input')).filter(
+  el => !['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].includes((el.type || '').toLowerCase()) && isInteractableInput(el)
+);
+return textInputs.find(el => (el.type || '').toLowerCase() === 'password' || /\bpassword\b|парол/i.test(getInputMeta(el))) || null;
+})()"""
+)
+
+
+DETECT_PAGE_STATE_JS = SHARED_VISIBILITY_JS + r"""
 const href = location.href || '';
 const lowerHref = href.toLowerCase();
 const bodyTextRaw = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
 const bodyLower = bodyTextRaw.toLowerCase();
 
-const allInputs = Array.from(document.querySelectorAll('input')).filter(
-  el => vis(el) && !['hidden', 'checkbox', 'radio', 'submit', 'button'].includes((el.type || '').toLowerCase())
+const allVisibleInputs = Array.from(document.querySelectorAll('input')).filter(
+  el => !['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].includes((el.type || '').toLowerCase()) && isVisible(el, 16, 16)
 );
-const emailInput = allInputs.find(el =>
-  el.type === 'email' || /email|mail/i.test((el.id || '') + ' ' + (el.name || '') + ' ' + (el.autocomplete || ''))
-);
-const passwordInput = allInputs.find(el => el.type === 'password' || /password/i.test((el.id || '') + ' ' + (el.name || '')));
-const singleCharInputs = allInputs.filter(el => Number(el.maxLength) === 1);
-const namedCodeInput = allInputs.find(el => /code|otp|totp|mfa|pin|token/i.test((el.name || '') + ' ' + (el.id || '') + ' ' + (el.autocomplete || '')));
+const textInputs = allVisibleInputs.filter(isInteractableInput);
+
+const passwordInput = textInputs.find(
+  el => (el.type || '').toLowerCase() === 'password' || /\bpassword\b|парол/i.test(getInputMeta(el))
+) || null;
+let emailInput = textInputs.find(
+  el => el !== passwordInput && ((el.type || '').toLowerCase() === 'email' || /email|e-?mail|почт|username/i.test(getInputMeta(el)))
+) || null;
+
+const singleCharInputs = allVisibleInputs.filter(el => Number(el.maxLength) === 1);
+const namedCodeInput = textInputs.find(
+  el => el !== passwordInput && el !== emailInput && /code|otp|totp|mfa|pin|token/i.test(getInputMeta(el))
+) || null;
+
+if (!emailInput && !passwordInput && /\/id\/login\b/i.test(lowerHref) && textInputs.length === 1 && textInputs[0] !== namedCodeInput && Number(textInputs[0].maxLength) !== 1) {
+  emailInput = textInputs[0];
+}
 
 const captchaFrames = Array.from(document.querySelectorAll('iframe')).filter(f => {
-  if (!vis(f)) return false;
-  const r = f.getBoundingClientRect();
-  if (r.width < 30 || r.height < 30) return false;
+  if (!isVisible(f, 30, 30)) return false;
   const meta = ((f.src || '') + ' ' + (f.title || '') + ' ' + (f.id || '') + ' ' + (f.className || '')).toLowerCase();
   return /hcaptcha|arkose|funcaptcha|talon|captcha|challenge/i.test(meta);
 });
 const hasCaptcha =
   captchaFrames.length > 0 ||
-  Boolean(Array.from(document.querySelectorAll('#talon_frame, [id*="captcha"], [class*="captcha"]')).find(el => {
-    if (!vis(el)) return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 40 && r.height > 40;
-  })) ||
+  Boolean(Array.from(document.querySelectorAll('#talon_frame, [id*="captcha"], [class*="captcha"]')).find(el => isVisible(el, 40, 40))) ||
   /verify you are human|complete the challenge|подтвердите, что вы человек|проверка безопасности/i.test(bodyLower);
 
 const alertSelectors = '[role="alert"], .MuiFormHelperText-root.Mui-error, [data-testid*="error"], [class*="errorText"], [class*="ErrorMessage"], [class*="alert"]';
 const alertTexts = Array.from(document.querySelectorAll(alertSelectors))
-  .filter(vis)
+  .filter(el => isVisible(el, 10, 10))
   .map(el => (el.innerText || '').trim())
   .filter(Boolean);
 const errorText = alertTexts.join(' | ').slice(0, 260);
-const errLower = errorText.toLowerCase();
 
-const buttons = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"], a')).filter(vis);
+const buttons = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"], a')).filter(el => isVisible(el, 12, 12));
 const buttonTexts = buttons.map(b => (b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim());
 
 const hasSignInWithEpic = !emailInput && !passwordInput && buttons.some(b => {
@@ -780,7 +986,7 @@ const hasTryAnotherWay = buttons.some(b =>
 
 const hasEmailChoice = /email|e-?mail|почт|эл\.\s*почт/i.test(bodyLower) &&
   /authenticator|sms|аутентификатор|приложен|телефон|sms-сообщен|другой способ|choose.*method|select.*method/i.test(bodyLower) &&
-  singleCharInputs.length < 4 && !namedCodeInput && !passwordInput;
+  !emailInput && !passwordInput && singleCharInputs.length < 4 && !namedCodeInput;
 
 let mfaChannel = 'unknown';
 if (/authenticator app|authenticator|аутентификатор|приложение.*аутентификац/i.test(bodyLower) && !/sent to .*email|отправлен.*почт|отправлен.*адрес/i.test(bodyLower)) {
@@ -794,13 +1000,21 @@ if (/authenticator app|authenticator|аутентификатор|приложе
 }
 
 const isActivatePage = /\/activate\b/i.test(lowerHref);
+const headingText = Array.from(document.querySelectorAll('h1, h2, h3'))
+  .filter(el => isVisible(el, 10, 10))
+  .map(el => (el.innerText || '').trim())
+  .join(' ')
+  .toLowerCase();
 const isRegisterOrCreate = /\/id\/register\b/i.test(lowerHref) ||
-  (/create account|create your epic games account|создать учетную запись|создание учетной записи/i.test(bodyLower) && !passwordInput && singleCharInputs.length < 4);
+  (!emailInput && !passwordInput && singleCharInputs.length < 4 && (
+    /create your epic games account|sign up for epic|зарегистрируйтесь|создание учетной записи/i.test(bodyLower) ||
+    /create account|создать учетную запись/i.test(headingText)
+  ));
 const isMfaPrompt = !passwordInput && (
   singleCharInputs.length >= 4 ||
   Boolean(namedCodeInput) ||
   /\/id\/login\/mfa\b/i.test(lowerHref) ||
-  /two-?factor|verification code|enter the .*code|security code|двухфактор|код подтверждения|введите код/i.test(bodyLower)
+  (!emailInput && /two-?factor|verification code|enter the .*code|security code|двухфактор|код подтверждения|введите код/i.test(bodyLower))
 );
 const isLoggedOutOfId = /epicgames\.com/i.test(lowerHref) &&
   !/\/id\/login\b|\/id\/register\b|\/id\/reset-password\b|\/id\/logout\b|\/activate\b/i.test(lowerHref);
@@ -811,9 +1025,10 @@ else if (isActivatePage) kind = 'ACTIVATE_PAGE';
 else if (isRegisterOrCreate) kind = 'WRONG_EMAIL_REGISTER';
 else if (hasEmailChoice) kind = 'MFA_METHOD_CHOOSER';
 else if (isMfaPrompt) kind = 'MFA_PROMPT';
+else if (emailInput && passwordInput) kind = 'COMBINED_LOGIN';
+else if (emailInput) kind = 'EMAIL_INPUT';
 else if (passwordInput) kind = 'PASSWORD_INPUT';
 else if (hasSignInWithEpic) kind = 'PROVIDER_CHOOSER';
-else if (emailInput) kind = 'EMAIL_INPUT';
 else if (isLoggedOutOfId && bodyTextRaw.length > 20) kind = 'LOGGED_IN';
 
 return {
@@ -825,6 +1040,7 @@ return {
   hasCaptcha,
   hasPasswordInput: Boolean(passwordInput),
   hasEmailInput: Boolean(emailInput),
+  emailValue: emailInput ? (emailInput.value || '') : '',
   otpCount: singleCharInputs.length,
   sampleText: bodyTextRaw.slice(0, 320),
   buttonTexts: buttonTexts.slice(0, 20),
@@ -1651,6 +1867,13 @@ class EpicManagerApp:
         with self.outbox_lock:
             self.extension_outbox = [m for m in self.extension_outbox if m.get("id") != msg_id]
 
+    def _log_diag(self, message):
+        try:
+            ts = time.strftime("%H:%M:%S")
+            print(f"[{ts}] {message}", flush=True)
+        except Exception:
+            pass
+
     def queue_buyer_from_bridge(self, payload):
         raw_buyer = str(payload.get("buyerUsername") or payload.get("buyer") or "").strip()
         chat_id = str(payload.get("chatId") or "").strip() or None
@@ -1701,12 +1924,17 @@ class EpicManagerApp:
                     self.ensure_worker_running(existing["buyer_key"])
                     existing["wake_event"].set()
                     self.focus_buyer_window(existing["buyer_key"])
+                    summary = existing["cred_queue"].snapshot_summary()
+                    self._log_diag(
+                        f"[QUEUE] reused buyer={existing.get('buyer_username')} chat={(chat_id or '')[:8]} "
+                        f"emails={summary['emails']} combos={summary['combos']} passwords={summary['passwords']}"
+                    )
                     result_box["data"] = {
                         "ok": True,
                         "reused": True,
                         "buyer": existing.get("buyer_username"),
                         "state": existing.get("state"),
-                        **existing["cred_queue"].snapshot_summary(),
+                        **summary,
                     }
                     return
 
@@ -1732,12 +1960,17 @@ class EpicManagerApp:
                     if mid:
                         session["seen_message_ids"].add(str(mid))
                 self.ensure_worker_running(safe_name)
+                summary = session["cred_queue"].snapshot_summary()
+                self._log_diag(
+                    f"[QUEUE] opened buyer={session['buyer_username']} chat={(chat_id or '')[:8]} "
+                    f"emails={summary['emails']} combos={summary['combos']} passwords={summary['passwords']}"
+                )
                 result_box["data"] = {
                     "ok": True,
                     "reused": False,
                     "buyer": session["buyer_username"],
                     "state": session["state"],
-                    **session["cred_queue"].snapshot_summary(),
+                    **summary,
                 }
             except Exception as exc:
                 result_box["data"] = {"ok": False, "error": str(exc)}
@@ -1798,7 +2031,12 @@ class EpicManagerApp:
                 handled_kind = "2fa"
 
         if not handled_kind:
-            combos, emails, passwords = parse_chat_message_for_credentials(text)
+            ignored = {target.get("buyer_username"), target.get("buyer_key")}
+            combos, emails, passwords = parse_chat_message_for_credentials(
+                text,
+                permissive=(state == "WRONG_PASSWORD"),
+                ignored_tokens=ignored,
+            )
             if combos or emails or passwords:
                 target["cred_queue"].add_correction(
                     combos=combos,
@@ -1806,6 +2044,10 @@ class EpicManagerApp:
                     passwords=passwords,
                     preferred_email=target.get("current_email"),
                     force_retry=False,
+                )
+                self._log_diag(
+                    f"[CHAT] buyer={target.get('buyer_username')} state={state} "
+                    f"added combos={len(combos)} emails={len(emails)} passwords={len(passwords)}"
                 )
                 handled_kind = "credentials"
 
@@ -1917,22 +2159,25 @@ class EpicManagerApp:
             time.sleep(1.2)
         return {"kind": "STOPPED"}
 
-    def _click_primary_continue_button(self, cdp):
-        return cdp.click_by_js(
-            """
-            (() => {
-              const vis = el => {
-                const st = getComputedStyle(el);
-                const r = el.getBoundingClientRect();
-                return !el.disabled && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10;
-              };
-              const btns = Array.from(document.querySelectorAll('button[type="submit"], button')).filter(vis);
+    def _click_primary_continue_button(self, cdp, wait_enabled_sec=1.5):
+        btn_expr = f"""
+            (() => {{
+              {SHARED_VISIBILITY_JS}
+              const btns = Array.from(document.querySelectorAll('button[type="submit"], button')).filter(
+                b => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && isVisible(b, 20, 14)
+              );
               const submit = btns.find(b => b.type === 'submit' && !/google|apple|facebook|xbox|playstation|nintendo|steam/i.test(b.innerText || ''));
               if (submit) return submit;
               return btns.find(b => /^(continue|sign in|log in|next|verify|confirm|allow|send code|продолжить|войти|далее|подтвердить|отправить)$/i.test((b.innerText || '').trim())) || null;
-            })()
-            """
-        )
+            }})()
+        """
+        deadline = time.time() + max(0.0, float(wait_enabled_sec))
+        while True:
+            if cdp.click_by_js(btn_expr):
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.15)
 
     def _try_switch_2fa_to_email(self, session):
         buyer_key = session["buyer_key"]
@@ -1940,16 +2185,12 @@ class EpicManagerApp:
         self.set_session_status(buyer_key, "SWITCHING_2FA_EMAIL")
 
         clicked_another = cdp.click_by_js(
-            """
-            (() => {
-              const vis = el => {
-                const st = getComputedStyle(el);
-                const r = el.getBoundingClientRect();
-                return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10;
-              };
-              const els = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(vis);
+            f"""
+            (() => {{
+              {SHARED_VISIBILITY_JS}
+              const els = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => isVisible(el, 12, 12));
               return els.find(el => /try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ/i.test(el.innerText || '')) || null;
-            })()
+            }})()
             """
         )
         if not clicked_another:
@@ -1966,21 +2207,17 @@ class EpicManagerApp:
             time.sleep(0.5)
 
         clicked_email = cdp.click_by_js(
-            r"""
-            (() => {
-              const vis = el => {
-                const st = getComputedStyle(el);
-                const r = el.getBoundingClientRect();
-                return !el.disabled && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10;
-              };
-              const candidates = Array.from(document.querySelectorAll('button, [role="radio"], [role="button"], label, li, a')).filter(vis);
-              return candidates.find(el => {
+            f"""
+            (() => {{
+              {SHARED_VISIBILITY_JS}
+              const candidates = Array.from(document.querySelectorAll('button, [role="radio"], [role="button"], label, li, a')).filter(el => !el.disabled && isVisible(el, 12, 12));
+              return candidates.find(el => {{
                 const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
-                const hasEmail = /email|e-?mail|почт|эл\.\s*почт|@/i.test(txt);
+                const hasEmail = /email|e-?mail|почт|эл\\.\\s*почт|@/i.test(txt);
                 const isOther = /authenticator|auth app|приложен|sms|phone|телефон/i.test(txt);
                 return hasEmail && !isOther && txt.length < 180;
-              }) || null;
-            })()
+              }}) || null;
+            }})()
             """
         )
         if not clicked_email:
@@ -2056,32 +2293,30 @@ class EpicManagerApp:
                 if user_code:
                     cdp.eval_js(
                         f"""
-                        const vis = el => {{ const st = getComputedStyle(el); const r = el.getBoundingClientRect(); return !el.disabled && st.display !== 'none' && r.width > 10 && r.height > 10; }};
-                        const codeEl = Array.from(document.querySelectorAll('input')).find(el => vis(el) && !['hidden','checkbox','radio','submit','button'].includes(el.type) && !el.value);
+                        {SHARED_VISIBILITY_JS}
+                        const codeEl = Array.from(document.querySelectorAll('input')).find(el => isInteractableInput(el) && !['hidden','checkbox','radio','submit','button','file'].includes((el.type||'').toLowerCase()) && !el.value);
                         if (codeEl) {{
+                          const tracker = codeEl._valueTracker;
+                          if (tracker) tracker.setValue('');
                           const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
                           if (setter) setter.call(codeEl, {json.dumps(user_code)});
                           else codeEl.value = {json.dumps(user_code)};
-                          codeEl.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                          codeEl.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: {json.dumps(user_code)}, inputType: 'insertText' }}));
                           codeEl.dispatchEvent(new Event('change', {{ bubbles: true }}));
                         }}
                         """
                     )
                 cdp.click_by_js(
-                    """
-                    (() => {
-                      const vis = el => {
-                        const st = getComputedStyle(el);
-                        const r = el.getBoundingClientRect();
-                        return !el.disabled && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10;
-                      };
-                      const btns = Array.from(document.querySelectorAll('button[type="submit"], button')).filter(vis);
-                      return btns.find(b => {
+                    f"""
+                    (() => {{
+                      {SHARED_VISIBILITY_JS}
+                      const btns = Array.from(document.querySelectorAll('button[type="submit"], button')).filter(b => !b.disabled && isVisible(b, 12, 12));
+                      return btns.find(b => {{
                         const t = (b.innerText || '').trim().toLowerCase();
                         if (/cancel|deny|reject|decline|отмена|отклон|выйти|switch/i.test(t)) return false;
                         return /confirm|allow|continue|link|approve|authorize|подтверд|разреш|продолж|привяз/i.test(t);
-                      }) || null;
-                    })()
+                      }}) || null;
+                    }})()
                     """
                 )
 
@@ -2110,6 +2345,120 @@ class EpicManagerApp:
         self.set_session_status(buyer_key, "AUTH_FAILED", "Timed out confirming")
         return False
 
+    def _submit_password_step(self, session, st, include_email=False):
+        buyer_key = session["buyer_key"]
+        cdp = session["cdp"]
+        q = session["cred_queue"]
+        err_low = (st.get("errorText") or "").lower()
+        is_required_err = bool(re.search(r"\brequired\b|обязательн", err_low))
+
+        cur_em = session.get("current_email") or q.get_next_email()
+        if cur_em and not is_required_err and re.search(
+            r"not found|invalid email|doesn't exist|не найден|учетная запись не найдена",
+            err_low,
+        ):
+            q.mark_email_invalid(cur_em)
+            session["current_email"] = None
+            cur_em = q.get_next_email()
+            if not include_email:
+                try:
+                    cdp.navigate("https://www.epicgames.com/id/login")
+                except Exception:
+                    pass
+                time.sleep(1.5)
+                return
+
+        next_em, next_pw = q.get_next_combo(preferred_email=cur_em)
+        if include_email and not next_em and not cur_em:
+            wait_state = "WRONG_EMAIL" if q.tried_emails_invalid else "WAITING_CREDENTIALS"
+            detail = None if wait_state == "WRONG_EMAIL" else "No email found — waiting chat / Input"
+            self.set_session_status(buyer_key, wait_state, detail)
+            if wait_state == "WRONG_EMAIL" and not session.get("notified_wrong_email"):
+                session["notified_wrong_email"] = True
+                session["wait_started_at_ms"] = int(time.time() * 1000)
+                self.send_playerok_message_for_session(session, MSG_WRONG_EMAIL)
+            session["wake_event"].wait(timeout=1.5)
+            session["wake_event"].clear()
+            return
+
+        if not next_pw:
+            if include_email and cur_em:
+                existing_val = str(st.get("emailValue") or "").strip().lower()
+                if existing_val != cur_em.lower():
+                    cdp.fill_input_by_js(EMAIL_INPUT_EXPR, cur_em)
+            tried_for_cur = len([1 for e, _ in q.tried_combos if cur_em and e == cur_em.lower()])
+            has_pw_error = (not is_required_err) and bool(
+                re.search(
+                    r"incorrect|invalid credentials|sorry, the credentials|wrong password|неверн|данные для входа|ошибк",
+                    err_low,
+                )
+            )
+            if tried_for_cur == 0 and not has_pw_error:
+                self.set_session_status(buyer_key, "WAITING_CREDENTIALS", "Waiting for Password")
+            else:
+                self.set_session_status(buyer_key, "WRONG_PASSWORD")
+                if not session.get("notified_wrong_password"):
+                    session["notified_wrong_password"] = True
+                    session["wait_started_at_ms"] = int(time.time() * 1000)
+                    self.send_playerok_message_for_session(session, MSG_WRONG_PASSWORD)
+            session["wake_event"].wait(timeout=1.5)
+            session["wake_event"].clear()
+            return
+
+        if not include_email and cur_em and next_em and next_em.lower() != cur_em.lower():
+            session["current_email"] = None
+            try:
+                cdp.navigate("https://www.epicgames.com/id/login")
+            except Exception:
+                pass
+            time.sleep(1.5)
+            return
+
+        if include_email:
+            existing_val = str(st.get("emailValue") or "").strip().lower()
+            if existing_val != next_em.lower():
+                if not cdp.fill_input_by_js(EMAIL_INPUT_EXPR, next_em):
+                    self._log_diag(f"[EPIC] buyer={session.get('buyer_username')} combined email fill failed")
+                    time.sleep(0.8)
+                    return
+
+        if not cdp.fill_input_by_js(PASSWORD_INPUT_EXPR, next_pw):
+            self._log_diag(f"[EPIC] buyer={session.get('buyer_username')} password fill failed (element not ready)")
+            time.sleep(0.8)
+            return
+
+        session["current_email"] = next_em
+        session["notified_wrong_password"] = False
+        q.mark_combo_tried(next_em, next_pw)
+        total_pws = len(q.all_passwords())
+        tried_count = len([1 for e, _ in q.tried_combos if e == next_em.lower()])
+        self.set_session_status(
+            buyer_key,
+            "TRYING_PASSWORD",
+            f"Attempt {tried_count}/{max(total_pws, tried_count)}",
+        )
+
+        time.sleep(0.25)
+        self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
+
+        deadline = time.time() + 12.0
+        while time.time() < deadline and self._session_alive(buyer_key):
+            nxt = self._detect_state_safe(session)
+            nxt_kind = nxt.get("kind")
+            nxt_err = (nxt.get("errorText") or "").lower()
+            if nxt_kind not in ("PASSWORD_INPUT", "COMBINED_LOGIN"):
+                break
+            if re.search(r"\brequired\b|обязательн", nxt_err):
+                time.sleep(0.5)
+                break
+            if re.search(
+                r"incorrect|invalid credentials|sorry, the credentials|wrong password|неверн|данные для входа|ошибк",
+                nxt_err,
+            ):
+                time.sleep(1.0)
+                break
+            time.sleep(0.5)
+
     def run_buyer_automation(self, buyer_key):
         with self.sessions_lock:
             session = self.active_sessions.get(buyer_key)
@@ -2118,6 +2467,7 @@ class EpicManagerApp:
 
         cdp = session["cdp"]
         q = session["cred_queue"]
+        last_logged_state = None
 
         # Give newly spawned Chrome a moment to open its debugging port
         for _ in range(25):
@@ -2140,6 +2490,14 @@ class EpicManagerApp:
 
             st = self._detect_state_safe(session)
             kind = st.get("kind")
+            state_sig = (kind, st.get("hasEmailInput"), st.get("hasPasswordInput"), (st.get("errorText") or "")[:80])
+            if state_sig != last_logged_state:
+                last_logged_state = state_sig
+                self._log_diag(
+                    f"[EPIC] buyer={session.get('buyer_username')} kind={kind} "
+                    f"hasEmail={st.get('hasEmailInput')} hasPass={st.get('hasPasswordInput')} "
+                    f"err={repr((st.get('errorText') or '')[:80])}"
+                )
 
             if kind == "CAPTCHA":
                 self._wait_while_captcha(session, session.get("state"))
@@ -2155,13 +2513,15 @@ class EpicManagerApp:
 
             if kind == "PROVIDER_CHOOSER":
                 cdp.click_by_js(
-                    """
-                    (() => {
-                      const vis = el => { const st = getComputedStyle(el); const r = el.getBoundingClientRect(); return !el.disabled && st.display !== 'none' && r.width > 10 && r.height > 10; };
-                      return document.querySelector('#login-with-epic') ||
-                        Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(vis)
-                          .find(el => /sign in with epic|войти через epic|войти с помощью epic/i.test(el.innerText || '')) || null;
-                    })()
+                    f"""
+                    (() => {{
+                      {SHARED_VISIBILITY_JS}
+                      const btn = document.querySelector('#login-with-epic');
+                      if (btn && !btn.disabled && isVisible(btn, 12, 12)) return btn;
+                      return Array.from(document.querySelectorAll('button, a, [role="button"]'))
+                        .filter(el => !el.disabled && isVisible(el, 12, 12))
+                        .find(el => /sign in with epic|войти через epic|войти с помощью epic/i.test(el.innerText || '')) || null;
+                    }})()
                     """
                 )
                 time.sleep(1.2)
@@ -2243,7 +2603,8 @@ class EpicManagerApp:
 
             if kind == "EMAIL_INPUT":
                 err_low = (st.get("errorText") or "").lower()
-                if session.get("current_email") and re.search(
+                is_required_err = bool(re.search(r"\brequired\b|обязательн", err_low))
+                if session.get("current_email") and not is_required_err and re.search(
                     r"not found|invalid email|valid email|doesn't exist|не найден|некорректн|неверный адрес|не удалось найти",
                     err_low,
                 ):
@@ -2255,7 +2616,8 @@ class EpicManagerApp:
                     next_em = q.get_next_email()
                 if not next_em:
                     wait_state = "WRONG_EMAIL" if q.tried_emails_invalid else "WAITING_CREDENTIALS"
-                    self.set_session_status(buyer_key, wait_state)
+                    detail = None if wait_state == "WRONG_EMAIL" else "No email found — waiting chat / Input"
+                    self.set_session_status(buyer_key, wait_state, detail)
                     if wait_state == "WRONG_EMAIL" and not session.get("notified_wrong_email"):
                         session["notified_wrong_email"] = True
                         session["wait_started_at_ms"] = int(time.time() * 1000)
@@ -2267,104 +2629,29 @@ class EpicManagerApp:
                 session["current_email"] = next_em
                 session["notified_wrong_email"] = False
                 self.set_session_status(buyer_key, "ENTERING_EMAIL", next_em)
-                email_expr = (
-                    "(() => { const vis = el => { const st = getComputedStyle(el); const r = el.getBoundingClientRect(); "
-                    "return !el.disabled && st.display !== 'none' && r.width > 10 && r.height > 10; }; "
-                    "const all = Array.from(document.querySelectorAll('input')).filter(vis); "
-                    "return all.find(el => el.type === 'email' || /email|mail/i.test((el.id||'')+(el.name||'')+(el.autocomplete||''))) || all[0] || null; })()"
-                )
-                if cdp.fill_input_by_js(email_expr, next_em):
-                    time.sleep(0.3)
-                    self._click_primary_continue_button(cdp)
+                if not cdp.fill_input_by_js(EMAIL_INPUT_EXPR, next_em):
+                    self._log_diag(f"[EPIC] buyer={session.get('buyer_username')} email fill failed (retrying)")
+                    time.sleep(0.8)
+                    continue
+
+                time.sleep(0.25)
+                self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
 
                 deadline = time.time() + 10.0
                 while time.time() < deadline and self._session_alive(buyer_key):
                     nxt = self._detect_state_safe(session)
-                    if nxt.get("kind") != "EMAIL_INPUT" or nxt.get("errorText"):
+                    nxt_err = (nxt.get("errorText") or "").lower()
+                    if nxt.get("kind") != "EMAIL_INPUT" or (nxt_err and not re.search(r"\brequired\b|обязательн", nxt_err)):
                         break
                     time.sleep(0.5)
                 continue
 
+            if kind == "COMBINED_LOGIN":
+                self._submit_password_step(session, st, include_email=True)
+                continue
+
             if kind == "PASSWORD_INPUT":
-                err_low = (st.get("errorText") or "").lower()
-                cur_em = session.get("current_email") or q.get_next_email()
-                if cur_em and re.search(
-                    r"not found|invalid email|не найден|учетная запись не найдена",
-                    err_low,
-                ):
-                    q.mark_email_invalid(cur_em)
-                    session["current_email"] = None
-                    try:
-                        cdp.navigate("https://www.epicgames.com/id/login")
-                    except Exception:
-                        pass
-                    time.sleep(1.5)
-                    continue
-
-                next_em, next_pw = q.get_next_combo(preferred_email=cur_em)
-                if not next_pw:
-                    tried_for_cur = len([1 for e, _ in q.tried_combos if cur_em and e == cur_em.lower()])
-                    has_pw_error = bool(
-                        re.search(
-                            r"incorrect|invalid credentials|sorry, the credentials|wrong password|неверн|данные для входа|ошибк",
-                            err_low,
-                        )
-                    )
-                    if tried_for_cur == 0 and not has_pw_error:
-                        self.set_session_status(buyer_key, "WAITING_CREDENTIALS", "Waiting for Password")
-                    else:
-                        self.set_session_status(buyer_key, "WRONG_PASSWORD")
-                        if not session.get("notified_wrong_password"):
-                            session["notified_wrong_password"] = True
-                            session["wait_started_at_ms"] = int(time.time() * 1000)
-                            self.send_playerok_message_for_session(session, MSG_WRONG_PASSWORD)
-                    session["wake_event"].wait(timeout=1.5)
-                    session["wake_event"].clear()
-                    continue
-
-                if cur_em and next_em and next_em.lower() != cur_em.lower():
-                    session["current_email"] = None
-                    try:
-                        cdp.navigate("https://www.epicgames.com/id/login")
-                    except Exception:
-                        pass
-                    time.sleep(1.5)
-                    continue
-
-                session["current_email"] = next_em
-                session["notified_wrong_password"] = False
-                q.mark_combo_tried(next_em, next_pw)
-                total_pws = len(q.all_passwords())
-                tried_count = len([1 for e, _ in q.tried_combos if e == next_em.lower()])
-                self.set_session_status(
-                    buyer_key,
-                    "TRYING_PASSWORD",
-                    f"Attempt {tried_count}/{max(total_pws, tried_count)}",
-                )
-
-                pw_expr = (
-                    "(() => { const vis = el => { const st = getComputedStyle(el); const r = el.getBoundingClientRect(); "
-                    "return !el.disabled && st.display !== 'none' && r.width > 10 && r.height > 10; }; "
-                    "return Array.from(document.querySelectorAll('input')).find(el => vis(el) && (el.type === 'password' || /password/i.test((el.id||'')+(el.name||'')))) || null; })()"
-                )
-                if cdp.fill_input_by_js(pw_expr, next_pw):
-                    time.sleep(0.3)
-                    self._click_primary_continue_button(cdp)
-
-                deadline = time.time() + 12.0
-                while time.time() < deadline and self._session_alive(buyer_key):
-                    nxt = self._detect_state_safe(session)
-                    nxt_kind = nxt.get("kind")
-                    nxt_err = (nxt.get("errorText") or "").lower()
-                    if nxt_kind != "PASSWORD_INPUT":
-                        break
-                    if re.search(
-                        r"incorrect|invalid credentials|sorry, the credentials|wrong password|неверн|данные для входа|ошибк",
-                        nxt_err,
-                    ):
-                        time.sleep(1.2)
-                        break
-                    time.sleep(0.5)
+                self._submit_password_step(session, st, include_email=False)
                 continue
 
             time.sleep(0.9)

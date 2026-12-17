@@ -433,12 +433,6 @@
           Sync Cookies
         </button>
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid rgba(255,255,255,0.12);padding-top:6px;">
-        <span id="pk-epic-status" style="color:#93c5fd;font-weight:500;">Queue: Ready</span>
-        <button id="pk-open-epic-btn" style="background:#0ea5e9;color:#fff;border:none;padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;">
-          Open in Epic Queue
-        </button>
-      </div>
     `;
     document.body.appendChild(bar);
 
@@ -556,25 +550,295 @@
       window.postMessage({ source: 'PLAYEROK_REQUEST_SESSION_DATA' }, '*');
       setTimeout(proceed, 500);
     };
+  }
 
-    document.getElementById('pk-open-epic-btn').onclick = async (event) => {
-      const statusEl = document.getElementById('pk-epic-status');
-      const btn = event.currentTarget;
+  function getActiveChatIdFromUrl() {
+    try {
+      const m = window.location.pathname.match(/^\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+      return m ? m[1] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isElementVisibleQuick(el) {
+    if (!el || !el.isConnected) return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 1 && r.height > 1;
+  }
+
+  function findActiveChatPane() {
+    const vh = window.innerHeight || 900;
+    const vw = window.innerWidth || 1400;
+    const chatUuidRe = /^\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i;
+
+    const sidebarRows = getChatRows().filter((a) => {
+      const r = a.getBoundingClientRect();
+      return r.width > 40 && r.height > 20 && r.left < vw * 0.55;
+    });
+    const distinctIds = new Set(
+      sidebarRows.map((a) => {
+        try {
+          return new URL(a.href, window.location.href).pathname.match(chatUuidRe)?.[1]?.toLowerCase();
+        } catch {
+          return null;
+        }
+      }).filter(Boolean)
+    );
+
+    let sidebarEl = null;
+    if (distinctIds.size >= 2 && sidebarRows.length >= 2) {
+      let cur = sidebarRows[0].parentElement;
+      while (cur && cur !== document.body) {
+        const rect = cur.getBoundingClientRect();
+        const covered = new Set(
+          Array.from(cur.querySelectorAll('a[href*="/chats/"], a[href*="/chat/"]')).map((a) => {
+            try {
+              return new URL(a.href, window.location.href).pathname.match(chatUuidRe)?.[1]?.toLowerCase();
+            } catch {
+              return null;
+            }
+          }).filter(Boolean)
+        );
+        if (covered.size >= 2 && rect.width < vw * 0.6) {
+          sidebarEl = cur;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+    }
+
+    const composerCandidates = Array.from(
+      document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"], input:not([type])')
+    ).filter((el) => {
+      if (el.closest('header, nav, #pk-sync-bar, #pk-auth-btn-wrap')) return false;
+      if (!isElementVisibleQuick(el)) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 20 || r.top < vh * 0.35) return false;
+      if (sidebarEl && sidebarEl.contains(el)) return false;
+      return true;
+    });
+
+    for (const composer of composerCandidates) {
+      let bestPane = null;
+      let cur = composer.parentElement;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        const r = cur.getBoundingClientRect();
+        const coveredLinks = new Set(
+          Array.from(cur.querySelectorAll('a[href*="/chats/"], a[href*="/chat/"]')).map((a) => {
+            try {
+              return new URL(a.href, window.location.href).pathname.match(chatUuidRe)?.[1]?.toLowerCase();
+            } catch {
+              return null;
+            }
+          }).filter(Boolean)
+        );
+        const hasTopShell = Boolean(cur.querySelector('header, nav'));
+        if (coveredLinks.size >= 2 || (hasTopShell && r.width > vw * 0.85)) {
+          break;
+        }
+        if (r.width >= 260 && r.height >= 260) {
+          bestPane = cur;
+        }
+        cur = cur.parentElement;
+      }
+      if (bestPane) return bestPane;
+    }
+
+    if (sidebarEl && sidebarEl.parentElement) {
+      const sideRect = sidebarEl.getBoundingClientRect();
+      for (const sib of sidebarEl.parentElement.children) {
+        if (sib === sidebarEl) continue;
+        const r = sib.getBoundingClientRect();
+        if (r.width >= 280 && r.height >= 250 && r.left >= sideRect.right - 20) {
+          return sib;
+        }
+      }
+    }
+
+    return document.querySelector('main') || null;
+  }
+
+  function findChatHeaderBuyerNameTarget(pane, chatId) {
+    if (!pane) return { anchorEl: null, expectedName: null };
+    const paneRect = pane.getBoundingClientRect();
+    let expectedName = null;
+
+    if (chatId) {
+      const matchingRow = getChatRows().find((a) => {
+        try {
+          return new URL(a.href, window.location.href).pathname.toLowerCase().includes(chatId.toLowerCase());
+        } catch {
+          return false;
+        }
+      });
+      if (matchingRow) {
+        const nameFromRow = getChatUsername(matchingRow);
+        if (nameFromRow) expectedName = nameFromRow;
+      }
+    }
+
+    const inHeaderBand = (el) => {
+      if (!isElementVisibleQuick(el)) return false;
+      if (el.closest('nav, footer, #pk-sync-bar, #pk-auth-btn-wrap')) return false;
+      const r = el.getBoundingClientRect();
+      return r.top >= paneRect.top - 10 && r.top <= paneRect.top + 145 && r.height <= 64;
+    };
+
+    const profileLinks = Array.from(pane.querySelectorAll('a[href*="/profile/"], a[href*="/user/"]')).filter(inHeaderBand);
+    for (const link of profileLinks) {
+      const txt = (link.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!txt) continue;
+      if (!expectedName || normalizeUsername(txt).includes(normalizeUsername(expectedName))) {
+        return { anchorEl: link, expectedName: expectedName || txt };
+      }
+    }
+    if (profileLinks.length > 0) {
+      const fallbackTxt = (profileLinks[0].textContent || '').replace(/\s+/g, ' ').trim();
+      if (fallbackTxt) return { anchorEl: profileLinks[0], expectedName: expectedName || fallbackTxt };
+    }
+
+    const isStatusOrNoise = (txt) => {
+      const low = txt.toLowerCase();
+      return (
+        low === 'онлайн' ||
+        low === 'офлайн' ||
+        low === 'online' ||
+        low === 'offline' ||
+        low === 'authenticate' ||
+        low.startsWith('был') ||
+        low.startsWith('в сети') ||
+        /^\d{1,2}:\d{2}$/.test(low) ||
+        txt.length < 2 ||
+        txt.length > 60
+      );
+    };
+
+    const headerEls = Array.from(pane.querySelectorAll('h1, h2, h3, h4, p, span, a, div')).filter((el) => {
+      if (!inHeaderBand(el)) return false;
+      if (el.children.length > 2) return false;
+      const r = el.getBoundingClientRect();
+      return r.top <= paneRect.top + 115 && r.width < paneRect.width * 0.7;
+    });
+
+    if (expectedName) {
+      const normExpected = normalizeUsername(expectedName);
+      const exactMatches = headerEls.filter((el) => {
+        const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        return t && normalizeUsername(t) === normExpected;
+      });
+      if (exactMatches.length > 0) {
+        const best = exactMatches.sort((a, b) => a.children.length - b.children.length)[0];
+        return { anchorEl: best, expectedName };
+      }
+    }
+
+    const fallbackCandidate = headerEls.find((el) => {
+      const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      return t && !isStatusOrNoise(t) && el.children.length === 0;
+    });
+    if (fallbackCandidate) {
+      const txt = (fallbackCandidate.textContent || '').replace(/\s+/g, ' ').trim();
+      return { anchorEl: fallbackCandidate, expectedName: expectedName || txt };
+    }
+
+    return { anchorEl: null, expectedName };
+  }
+
+  function removeInlineAuthenticateButton() {
+    const existing = document.getElementById('pk-auth-btn-wrap');
+    if (existing) existing.remove();
+  }
+
+  function syncInlineAuthenticateButton() {
+    const chatId = getActiveChatIdFromUrl();
+    if (!chatId) {
+      removeInlineAuthenticateButton();
+      return;
+    }
+
+    const existing = document.getElementById('pk-auth-btn-wrap');
+    if (existing && existing.isConnected && existing.dataset.chatId === chatId) {
+      return;
+    }
+
+    const pane = findActiveChatPane();
+    if (!pane) return;
+
+    const { anchorEl, expectedName } = findChatHeaderBuyerNameTarget(pane, chatId);
+    if (!anchorEl) return;
+
+    removeInlineAuthenticateButton();
+
+    const inlineAnchor = anchorEl.closest('a') || anchorEl;
+    const parentEl = inlineAnchor.parentElement;
+    const grandParentEl = parentEl?.parentElement || null;
+    const parentStyle = parentEl ? getComputedStyle(parentEl) : null;
+    const grandStyle = grandParentEl ? getComputedStyle(grandParentEl) : null;
+
+    const useParentSiblingMount = Boolean(
+      parentEl &&
+      grandParentEl &&
+      parentStyle &&
+      (parentStyle.flexDirection === 'column' || parentStyle.display === 'block') &&
+      grandStyle &&
+      grandStyle.display.includes('flex') &&
+      !grandStyle.flexDirection.startsWith('column') &&
+      (parentEl.innerText || '').length < 140
+    );
+
+    const mountAfter = useParentSiblingMount ? parentEl : inlineAnchor;
+    if (!mountAfter || !mountAfter.parentElement) return;
+
+    const wrap = document.createElement('span');
+    wrap.id = 'pk-auth-btn-wrap';
+    wrap.dataset.chatId = chatId;
+    wrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;margin-left:10px;vertical-align:middle;flex-shrink:0;';
+
+    const btn = document.createElement('button');
+    btn.id = 'pk-auth-btn';
+    btn.type = 'button';
+    btn.textContent = 'Authenticate';
+    btn.style.cssText = 'background:#0ea5e9;color:#ffffff;border:none;padding:4px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;line-height:1.2;white-space:nowrap;transition:background 0.15s ease;';
+    btn.onmouseenter = () => {
+      if (!btn.disabled) btn.style.background = '#0284c7';
+    };
+    btn.onmouseleave = () => {
+      if (!btn.disabled) btn.style.background = '#0ea5e9';
+    };
+
+    const statusSpan = document.createElement('span');
+    statusSpan.id = 'pk-auth-status';
+    statusSpan.style.cssText = 'font-size:11px;font-weight:600;white-space:nowrap;display:none;';
+
+    wrap.appendChild(btn);
+    wrap.appendChild(statusSpan);
+
+    mountAfter.insertAdjacentElement('afterend', wrap);
+
+    btn.onclick = async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
       btn.disabled = true;
-      statusEl.innerText = 'Queue: Reading chat…';
-      statusEl.style.color = '#38bdf8';
+      btn.style.background = '#0369a1';
+      statusSpan.style.display = 'inline';
+      statusSpan.style.color = '#38bdf8';
+      statusSpan.textContent = 'Reading…';
 
       try {
         const context = await relayWindowRpc(
           'PLAYEROK_EXTRACT_EPIC_QUEUE_CONTEXT',
           'PLAYEROK_EPIC_QUEUE_CONTEXT_RESULT',
-          {},
-          5000
+          { chatId, buyerUsernameHint: expectedName || undefined },
+          9000
         );
         if (context?.error) {
-          statusEl.innerText = `Queue: ${context.error}`;
-          statusEl.style.color = '#f87171';
           btn.disabled = false;
+          btn.style.background = '#0ea5e9';
+          statusSpan.style.color = '#f87171';
+          statusSpan.textContent = context.error;
           return;
         }
 
@@ -583,22 +847,61 @@
           context
         }, (res) => {
           btn.disabled = false;
+          btn.style.background = '#0ea5e9';
           const err = chrome.runtime.lastError;
           if (err || res?.error || !res?.ok) {
-            statusEl.innerText = `Queue: ${res?.error || err?.message || 'Failed to reach epic_manager.py'}`;
-            statusEl.style.color = '#f87171';
+            statusSpan.style.color = '#f87171';
+            statusSpan.textContent = res?.error || err?.message || 'Start epic_manager.py';
             return;
           }
-          const comboTxt = res.combos ? `${res.combos} combo(s)` : (res.emails ? `${res.emails} email` : 'no creds yet');
-          statusEl.innerText = `Queue: Opened ${res.buyer || context.buyerUsername} (${comboTxt})`;
-          statusEl.style.color = '#10b981';
+          const emailCount = Number(res.emails || 0);
+          const passCount = Number(res.passwords || res.combos || 0);
+          if (emailCount > 0 || res.combos > 0) {
+            statusSpan.style.color = '#10b981';
+            statusSpan.textContent = `Queued (${emailCount || 1} email, ${passCount} pass)`;
+          } else {
+            statusSpan.style.color = '#f59e0b';
+            statusSpan.textContent = 'Queued (no email yet)';
+          }
         });
       } catch (err) {
         btn.disabled = false;
-        statusEl.innerText = `Queue: ${err?.message || 'Failed'}`;
-        statusEl.style.color = '#f87171';
+        btn.style.background = '#0ea5e9';
+        statusSpan.style.color = '#f87171';
+        statusSpan.textContent = err?.message || 'Failed';
       }
     };
+  }
+
+  let authMountTimer = null;
+  function scheduleAuthenticateButtonSync() {
+    if (authMountTimer) clearTimeout(authMountTimer);
+    authMountTimer = setTimeout(() => {
+      authMountTimer = null;
+      try {
+        syncInlineAuthenticateButton();
+      } catch (_) {}
+    }, 150);
+  }
+
+  function startAuthenticateButtonObserver() {
+    scheduleAuthenticateButtonSync();
+    let lastPath = window.location.pathname;
+    if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+      const obs = new MutationObserver(() => {
+        scheduleAuthenticateButtonSync();
+      });
+      obs.observe(document.documentElement, { childList: true, subtree: true });
+    }
+    window.addEventListener('popstate', scheduleAuthenticateButtonSync);
+    setInterval(() => {
+      if (window.location.pathname !== lastPath) {
+        lastPath = window.location.pathname;
+        scheduleAuthenticateButtonSync();
+      } else if (getActiveChatIdFromUrl() && !document.getElementById('pk-auth-btn-wrap')) {
+        syncInlineAuthenticateButton();
+      }
+    }, 700);
   }
 
   function showAuthToast(orderId, authLink, itemTitle) {
@@ -633,8 +936,12 @@
   }
 
   if (document.readyState === 'loading') {
-    window.addEventListener('DOMContentLoaded', mountSyncWidget, { once: true });
+    window.addEventListener('DOMContentLoaded', () => {
+      mountSyncWidget();
+      startAuthenticateButtonObserver();
+    }, { once: true });
   } else {
     mountSyncWidget();
+    startAuthenticateButtonObserver();
   }
 })();
