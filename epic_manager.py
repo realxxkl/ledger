@@ -1675,6 +1675,11 @@ const hasTryAnotherWay = tryAnotherWayCandidates.some(b => {
   const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
   return txt.length > 0 && txt.length < 80 && tryAnotherWayRe.test(txt);
 });
+const maybeLaterRe = /maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить/i;
+const hasMaybeLater = tryAnotherWayCandidates.some(b => {
+  const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+  return txt.length > 0 && txt.length < 60 && maybeLaterRe.test(txt);
+});
 
 const hasEmailChoice = /email|e-?mail|почт|эл\.\s*почт/i.test(bodyLower) &&
   /authenticator|epic games app|sms|аутентификатор|приложен|телефон|sms-сообщен|другой способ|choose.*method|select.*method|choose another|try another way/i.test(bodyLower) &&
@@ -1714,10 +1719,21 @@ const isRegisterOrCreate = /\/id\/register\b/i.test(lowerHref) ||
     /create your epic games account|sign up for epic|зарегистрируйтесь|создание учетной записи/i.test(bodyLower) ||
     /create account|создать учетную запись/i.test(headingText)
   ));
+const isMfaSetupPrompt = Boolean(
+  !anyVisiblePasswordInput &&
+  !emailInput &&
+  !hasReadyOtpInput &&
+  hasMaybeLater &&
+  (
+    /\/id\/login\/mfa\/(?:add|setup|enroll)\b/i.test(lowerHref) ||
+    /protect your account|set up two-factor authentication|set up email 2fa|set up other 2fa|защитите свою уч[её]тную запись|защита уч[её]тной записи|настройте двухфакторн/i.test(bodyLower)
+  )
+);
 const hasAppPushMfa = Boolean(
   !anyVisiblePasswordInput &&
   !emailInput &&
   !hasEmailChoice &&
+  !isMfaSetupPrompt &&
   /\/id\/login\/mfa\b/i.test(lowerHref) &&
   (
     /check the epic games app|open the app and select|select the matching number|matching number to confirm|проверьте приложение epic games|приложение epic games|откройте приложение|совпадающ.*(?:числ|номер)/i.test(bodyLower) ||
@@ -1729,6 +1745,7 @@ const isLoadingTransition = Boolean(
   !hasCaptcha &&
   !isActivatePage &&
   !isRegisterOrCreate &&
+  !isMfaSetupPrompt &&
   !hasEmailChoice &&
   !isMfaPrompt &&
   (
@@ -1743,6 +1760,7 @@ let kind = 'UNKNOWN';
 if (hasCaptcha) kind = 'CAPTCHA';
 else if (isActivatePage) kind = 'ACTIVATE_PAGE';
 else if (isRegisterOrCreate) kind = 'WRONG_EMAIL_REGISTER';
+else if (isMfaSetupPrompt) kind = 'MFA_SETUP_PROMPT';
 else if (hasEmailChoice) kind = 'MFA_METHOD_CHOOSER';
 else if (isMfaPrompt) kind = 'MFA_PROMPT';
 else if (isLoadingTransition) kind = 'LOADING';
@@ -1758,6 +1776,7 @@ return {
   errorText,
   mfaChannel,
   hasTryAnotherWay,
+  hasMaybeLater,
   hasAppPushMfa,
   hasReadyOtpInput,
   hasCaptcha,
@@ -4271,6 +4290,55 @@ class EpicManagerApp:
                         notify_flag="notified_wrong_email",
                         notify_msg=MSG_WRONG_EMAIL,
                     )
+                continue
+
+            if kind == "MFA_SETUP_PROMPT":
+                time.sleep(random.uniform(0.35, 0.7))
+                clicked_maybe_later = cdp.click_by_js(
+                    rf"""
+                    (() => {{
+                      {SHARED_VISIBILITY_JS}
+                      const re = /maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить/i;
+                      const exactRe = /^(?:maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить)$/i;
+                      const norm = (el) => (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+                      const isDisabled = (el) => {{
+                        if (!el) return true;
+                        if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
+                        const p = typeof el.closest === 'function' ? el.closest('button, a, [role="button"]') : null;
+                        return Boolean(p && (p.disabled || (typeof p.getAttribute === 'function' && p.getAttribute('aria-disabled') === 'true')));
+                      }};
+                      const matches = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex], span'))
+                        .filter(el => isVisible(el, 8, 8) && !isDisabled(el))
+                        .filter(el => {{
+                          const t = norm(el);
+                          return t.length > 0 && t.length < 60 && re.test(t);
+                        }});
+                      if (!matches.length) return null;
+                      matches.sort((a, b) => {{
+                        const aExact = exactRe.test(norm(a)) ? 0 : 1;
+                        const bExact = exactRe.test(norm(b)) ? 0 : 1;
+                        if (aExact !== bExact) return aExact - bExact;
+                        const aHasChild = matches.some(o => o !== a && typeof a.contains === 'function' && a.contains(o)) ? 1 : 0;
+                        const bHasChild = matches.some(o => o !== b && typeof b.contains === 'function' && b.contains(o)) ? 1 : 0;
+                        if (aHasChild !== bHasChild) return aHasChild - bHasChild;
+                        return norm(a).length - norm(b).length;
+                      }});
+                      const best = matches[0];
+                      if (best && best.tagName === 'SPAN' && typeof best.closest === 'function') {{
+                        const interactive = best.closest('button, a, [role="button"]');
+                        if (interactive && isVisible(interactive, 8, 8) && !isDisabled(interactive)) {{
+                          const pTxt = norm(interactive);
+                          if (pTxt.length > 0 && pTxt.length < 60 && exactRe.test(pTxt)) return interactive;
+                        }}
+                      }}
+                      return best;
+                    }})()
+                    """
+                )
+                self._log_diag(
+                    f"[2FA_SETUP] buyer={session.get('buyer_username')} clicked_maybe_later={clicked_maybe_later}"
+                )
+                time.sleep(random.uniform(0.9, 1.4))
                 continue
 
             if kind in ("MFA_METHOD_CHOOSER", "MFA_PROMPT"):
