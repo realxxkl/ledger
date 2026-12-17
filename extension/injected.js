@@ -31,6 +31,7 @@
   const buyerChatMap = new Map();
   const dealChatMap = new Map();
   const chatDealsByChatId = new Map();
+  const richDealsById = new Map();
   const chatMessagesByChatId = new Map();
   const emittedLiveMessageKeys = new Set();
   const currentSellerIdentity = { id: null, username: null };
@@ -67,6 +68,11 @@
   try {
     const savedChatQ = sessionStorage.getItem('__pk_chat_messages_query__');
     if (savedChatQ) capturedChatMessagesQuery = JSON.parse(savedChatQ);
+  } catch (_) {}
+  let capturedDealQuery = null;
+  try {
+    const savedDealQ = sessionStorage.getItem('__pk_deal_query__');
+    if (savedDealQ) capturedDealQuery = JSON.parse(savedDealQ);
   } catch (_) {}
 
   try {
@@ -158,25 +164,115 @@
   }
 
   function extractObtainingFieldsFromDeal(deal, cache = {}) {
-    const rawObtaining = Array.isArray(deal?.obtainingFields) ? deal.obtainingFields : [];
+    const resolvedDeal = resolveNode(deal, cache);
+    if (!resolvedDeal || typeof resolvedDeal !== 'object' || Array.isArray(resolvedDeal)) return [];
+
+    const rawObtaining = [];
+    const seenArrayRefs = new Set();
+    const pushList = (arr) => {
+      if (Array.isArray(arr) && !seenArrayRefs.has(arr)) {
+        seenArrayRefs.add(arr);
+        rawObtaining.push(...arr);
+      }
+    };
+
+    pushList(resolvedDeal.obtainingFields);
+    pushList(resolvedDeal.inputFields);
+    if (Array.isArray(resolvedDeal.obtaining)) {
+      pushList(resolvedDeal.obtaining);
+    }
+    for (const [key, value] of Object.entries(resolvedDeal)) {
+      if (/^(?:obtainingFields|inputFields)(?:\(|$)/.test(key) && Array.isArray(value)) {
+        pushList(value);
+      }
+    }
+    if (deal && deal !== resolvedDeal) {
+      pushList(deal.obtainingFields);
+      pushList(deal.inputFields);
+      for (const [key, value] of Object.entries(deal)) {
+        if (/^(?:obtainingFields|inputFields)(?:\(|$)/.test(key) && Array.isArray(value)) {
+          pushList(value);
+        }
+      }
+    }
+
     const obtainingFields = [];
+    const seenEntries = new Set();
+    const addEntry = (lbl, val) => {
+      if (val === undefined || val === null) return;
+      const cleanVal = String(val).trim();
+      if (!cleanVal) return;
+      const cleanLbl = String(lbl || '').trim();
+      const dedupKey = `${cleanLbl.toLowerCase()}\n${cleanVal}`;
+      if (!seenEntries.has(dedupKey)) {
+        seenEntries.add(dedupKey);
+        obtainingFields.push({ label: cleanLbl, value: cleanVal });
+      }
+    };
+
     for (const rawField of rawObtaining) {
+      if (typeof rawField === 'string') {
+        addEntry('', rawField);
+        continue;
+      }
+      if (!rawField || typeof rawField !== 'object') continue;
       const resolvedField = resolveNode(rawField, cache);
-      const fieldMeta = resolveNode(resolvedField?.field || rawField?.field, cache);
-      const val = resolvedField?.value ?? rawField?.value;
+      const fieldMeta = resolveNode(
+        resolvedField?.field || resolvedField?.dataField || rawField?.field || rawField?.dataField,
+        cache
+      );
+      const val =
+        resolvedField?.value ??
+        resolvedField?.answer ??
+        resolvedField?.text ??
+        rawField?.value ??
+        rawField?.answer;
       const lbl =
         resolvedField?.label ||
         resolvedField?.name ||
+        resolvedField?.title ||
         fieldMeta?.label ||
         fieldMeta?.name ||
+        fieldMeta?.title ||
         rawField?.label ||
         rawField?.name ||
         '';
-      if (val !== undefined && val !== null && String(val).trim()) {
-        obtainingFields.push({ label: String(lbl || '').trim(), value: String(val).trim() });
-      }
+      addEntry(lbl, val);
     }
+
+    if (typeof resolvedDeal.commentFromBuyer === 'string' && resolvedDeal.commentFromBuyer.trim()) {
+      addEntry('Комментарий', resolvedDeal.commentFromBuyer);
+    }
+    if (typeof resolvedDeal.obtaining === 'string' && resolvedDeal.obtaining.trim()) {
+      addEntry('Комментарий', resolvedDeal.obtaining);
+    }
+
     return obtainingFields;
+  }
+
+  function upsertRichDealById(richDeal) {
+    const rawId = richDeal?.id ? String(richDeal.id).trim() : '';
+    if (!rawId || rawId.startsWith('chat:')) return;
+    const dealKey = rawId.toLowerCase();
+    const prevRich = richDealsById.get(dealKey);
+    const mergedFields = richDeal.obtainingFields?.length
+      ? richDeal.obtainingFields
+      : (prevRich?.obtainingFields || []);
+    const nextChatId =
+      richDeal.chatId && isValidUuid(String(richDeal.chatId))
+        ? String(richDeal.chatId).trim()
+        : (prevRich?.chatId || null);
+    richDealsById.set(dealKey, {
+      ...(prevRich || {}),
+      ...richDeal,
+      id: prevRich?.id || rawId,
+      status: richDeal.status || prevRich?.status || 'IN_PROGRESS',
+      createdAtMs: richDeal.createdAtMs || prevRich?.createdAtMs || Date.now(),
+      obtainingFields: mergedFields,
+      buyerUsername: richDeal.buyerUsername || prevRich?.buyerUsername || null,
+      chatId: nextChatId,
+      dealForWebhook: richDeal.dealForWebhook || prevRich?.dealForWebhook || null
+    });
   }
 
   function upsertChatRichDeal(chatId, richDeal) {
@@ -203,11 +299,14 @@
 
   function recordChatDealCredentials(deal, cache = {}, fallbackChatId = null) {
     if (!deal || typeof deal !== 'object' || Array.isArray(deal)) return;
-    if (
-      deal.__typename !== 'ItemDeal' &&
-      !Array.isArray(deal.obtainingFields) &&
-      !(deal.id && (deal.user || deal.chat))
-    ) {
+    const hasObtainingShape =
+      deal.__typename === 'ItemDeal' ||
+      Array.isArray(deal.obtainingFields) ||
+      Array.isArray(deal.inputFields) ||
+      (typeof deal.commentFromBuyer === 'string' && deal.commentFromBuyer.trim().length > 0) ||
+      Object.keys(deal).some((k) => /^(?:obtainingFields|inputFields)(?:\(|$)/.test(k) && Array.isArray(deal[k])) ||
+      Boolean(deal.id && (deal.user || deal.chat));
+    if (!hasObtainingShape) {
       return;
     }
     const obtainingFields = extractObtainingFieldsFromDeal(deal, cache);
@@ -215,9 +314,24 @@
     const chat = resolveNode(deal.chat, cache);
     const buyerUsername = user?.username || null;
     const cleanDealId = deal.id ? String(deal.id).trim() : null;
-    const mappedFromDeal = cleanDealId ? dealChatMap.get(cleanDealId.toLowerCase())?.chatId : null;
-    const rawChatId = chat?.id || deal.chatId || mappedFromDeal || fallbackChatId || null;
+    const dealKey = cleanDealId ? cleanDealId.toLowerCase() : null;
+    const existingById = dealKey ? richDealsById.get(dealKey) : null;
+    const mappedFromDeal = dealKey ? dealChatMap.get(dealKey)?.chatId : null;
+    const rawChatId = chat?.id || deal.chatId || mappedFromDeal || existingById?.chatId || fallbackChatId || null;
     const chatId = rawChatId && isValidUuid(String(rawChatId)) ? String(rawChatId).trim() : null;
+
+    if (cleanDealId && (obtainingFields.length > 0 || buyerUsername || chatId)) {
+      upsertRichDealById({
+        id: cleanDealId,
+        status: String(deal.status || existingById?.status || 'IN_PROGRESS').toUpperCase(),
+        buyerUsername,
+        chatId,
+        createdAtMs: Date.parse(deal.createdAt || '') || existingById?.createdAtMs || Date.now(),
+        obtainingFields,
+        dealForWebhook: null
+      });
+    }
+
     if (!chatId) return;
     if (buyerUsername && cleanDealId) {
       recordChatMapping(buyerUsername, chatId, cleanDealId);
@@ -226,9 +340,10 @@
 
     upsertChatRichDeal(chatId, {
       id: cleanDealId || `chat:${chatId}`,
-      status: String(deal.status || 'IN_PROGRESS').toUpperCase(),
+      status: String(deal.status || existingById?.status || 'IN_PROGRESS').toUpperCase(),
       buyerUsername,
-      createdAtMs: Date.parse(deal.createdAt || '') || Date.now(),
+      chatId,
+      createdAtMs: Date.parse(deal.createdAt || '') || existingById?.createdAtMs || Date.now(),
       obtainingFields,
       dealForWebhook: null
     });
@@ -307,15 +422,18 @@
       timestamp: deal.createdAt || transaction.createdAt || new Date().toISOString()
     };
 
+    const richPayload = {
+      id: String(deal.id),
+      status: ledgerDeal.status,
+      buyerUsername,
+      chatId,
+      createdAtMs: Date.parse(ledgerDeal.timestamp) || Date.now(),
+      obtainingFields,
+      dealForWebhook: ledgerDeal
+    };
+    upsertRichDealById(richPayload);
     if (chatId) {
-      upsertChatRichDeal(chatId, {
-        id: String(deal.id),
-        status: ledgerDeal.status,
-        buyerUsername,
-        createdAtMs: Date.parse(ledgerDeal.timestamp) || Date.now(),
-        obtainingFields,
-        dealForWebhook: ledgerDeal
-      });
+      upsertChatRichDeal(chatId, richPayload);
     }
 
     return ledgerDeal;
@@ -928,6 +1046,31 @@
     }
   }
 
+  function checkAndCaptureDealQuery(payload) {
+    if (!payload) return;
+    const items = Array.isArray(payload) ? payload : [payload];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const rawQueryStr = typeof item.query === 'string' ? item.query : '';
+      if (!rawQueryStr || /^\s*mutation\b/i.test(rawQueryStr)) continue;
+      if (!/\b(?:deal|itemDeal)\s*\(/i.test(rawQueryStr)) continue;
+      const hasObtainingWords = /obtainingFields|inputFields|commentFromBuyer/i.test(rawQueryStr);
+      if (capturedDealQuery?.hasObtainingWords && !hasObtainingWords) continue;
+
+      const opName = item.operationName || extractOperationName(rawQueryStr) || '';
+      const queryStr = deduplicateGraphQLFragments(rawQueryStr);
+      capturedDealQuery = {
+        query: queryStr,
+        variables: item.variables || {},
+        operationName: opName || extractOperationName(queryStr) || null,
+        hasObtainingWords
+      };
+      try {
+        sessionStorage.setItem('__pk_deal_query__', JSON.stringify(capturedDealQuery));
+      } catch (_) {}
+    }
+  }
+
   function getChatIdFromGraphqlVariables(payload) {
     const items = Array.isArray(payload) ? payload : [payload];
     for (const item of items) {
@@ -950,6 +1093,7 @@
   function checkAndCaptureOrdersQuery(payload) {
     if (!payload) return;
     checkAndCaptureChatMessagesQuery(payload);
+    checkAndCaptureDealQuery(payload);
     const items = Array.isArray(payload) ? payload : [payload];
     for (const item of items) {
       if (!item || typeof item !== 'object') continue;
@@ -3465,7 +3609,7 @@
             })
             .filter(Boolean)
         );
-        const containsNav = Boolean(cur.querySelector('header, nav'));
+        const containsNav = Boolean(cur.querySelector('nav'));
         if (distinctLinks.size >= 2 || (containsNav && r.width > vw * 0.85)) {
           break;
         }
@@ -3545,6 +3689,106 @@
     }
   }
 
+  const UI_BUTTON_NOISE_RE = /^(?:скрыть|показать|скопировать|скопировано|authenticate|включить уведомления|выполните заказ|отправить|назад|подробнее|закрыть)$/i;
+
+  function isItemDataSubtree(el) {
+    if (!el) return false;
+    const raw = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length > 2500) return false;
+    return /^(?:🔒\s*)?данные\s+товара(?=$|[\s:.,!?()\-])/i.test(raw) && !/📦\s*получение|данные\s+для\s+получения/i.test(raw);
+  }
+
+  function extractNodeLinesWithInputs(container, options = {}) {
+    const out = [];
+    if (!container) return out;
+    const isComposerCheck = typeof options.isComposerEl === 'function' ? options.isComposerEl : () => false;
+    const extraSkipEl = options.skipContainer || null;
+    const blockTags = new Set([
+      'DIV', 'P', 'SECTION', 'ARTICLE', 'LI', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BUTTON', 'LABEL'
+    ]);
+    let inlineBuf = '';
+
+    const pushLine = (raw) => {
+      for (const ln of String(raw || '').split(/[\r\n]+/)) {
+        const clean = ln.trim();
+        if (!clean || UI_BUTTON_NOISE_RE.test(clean)) continue;
+        if (EPIC_BOT_SELF_MESSAGES.some((prefix) => clean.startsWith(prefix))) continue;
+        out.push(clean);
+      }
+    };
+
+    const flushInline = () => {
+      if (inlineBuf.trim()) {
+        pushLine(inlineBuf);
+      }
+      inlineBuf = '';
+    };
+
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const txt = String(node.textContent || '').replace(/\s+/g, ' ');
+        if (txt.trim()) {
+          inlineBuf = inlineBuf ? `${inlineBuf} ${txt.trim()}` : txt.trim();
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const el = node;
+      if (extraSkipEl && typeof extraSkipEl === 'function' && extraSkipEl(el)) return;
+      const id = el.id || '';
+      const tag = (el.tagName || '').toUpperCase();
+      if (
+        id === 'pk-auth-btn-wrap' ||
+        id === 'pk-sync-bar' ||
+        tag === 'HEADER' ||
+        tag === 'NAV' ||
+        tag === 'SCRIPT' ||
+        tag === 'STYLE' ||
+        tag === 'SVG' ||
+        isComposerCheck(el)
+      ) {
+        return;
+      }
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        try {
+          const cs = window.getComputedStyle(el);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return;
+        } catch {}
+      }
+      if (el !== container && isItemDataSubtree(el)) {
+        return;
+      }
+      if (tag === 'BR') {
+        flushInline();
+        return;
+      }
+      if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        flushInline();
+        if ((el.type || '').toLowerCase() !== 'hidden' && el.value) {
+          pushLine(el.value);
+        }
+        return;
+      }
+
+      const isStandaloneLabelSpan =
+        tag === 'SPAN' &&
+        /^(?:получение|данные\s+для\s+получения|почт[аы]?|парол[ья]|e-?mail|mail|логин|password|pass)\s*:?$/i.test(
+          (el.textContent || '').trim()
+        );
+      const isBlock = blockTags.has(tag) || isStandaloneLabelSpan;
+      if (isBlock) flushInline();
+      for (const child of el.childNodes || []) {
+        walk(child);
+      }
+      if (isBlock) flushInline();
+    };
+
+    walk(container);
+    flushInline();
+    return out;
+  }
+
   function extractActiveChatDomData(chatId, buyerUsername) {
     const checkoutLines = [];
     const chatLines = [];
@@ -3554,8 +3798,23 @@
     extractChatDataFromFiber(pane, chatId);
 
     const paneRect = pane.getBoundingClientRect();
+    const vh = window.innerHeight || 900;
+    const isComposerEl = (el) => {
+      if (!el || typeof el.closest !== 'function') return false;
+      const composer = el.closest('textarea, [contenteditable="true"], [data-testid*="composer" i], [class*="composer" i]');
+      if (composer) return true;
+      if ((el.tagName || '').toUpperCase() === 'INPUT') {
+        const ph = (el.getAttribute('placeholder') || '').toLowerCase();
+        const r = el.getBoundingClientRect();
+        if (ph.includes('сообщен') || ph.includes('message') || (r.height >= 20 && r.top >= vh * 0.72)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const isInHeaderBand = (el) => {
-      if (el.closest('header, nav, #pk-auth-btn-wrap, #pk-sync-bar, button, script, style, textarea, [contenteditable="true"]')) {
+      if (!el || el.closest('header, nav, #pk-auth-btn-wrap, #pk-sync-bar, script, style') || isComposerEl(el)) {
         return true;
       }
       const r = el.getBoundingClientRect();
@@ -3564,11 +3823,22 @@
       return inTopStrip;
     };
 
+    const isInsideItemDataBlock = (el) => {
+      let cur = el;
+      let steps = 0;
+      while (cur && cur !== pane && steps < 6) {
+        if (isItemDataSubtree(cur)) return true;
+        cur = cur.parentElement;
+        steps += 1;
+      }
+      return false;
+    };
+
     for (const mailLink of pane.querySelectorAll('a[href^="mailto:"]')) {
-      if (isInHeaderBand(mailLink)) continue;
+      if (isInHeaderBand(mailLink) || isInsideItemDataBlock(mailLink)) continue;
       const addr = decodeURIComponent(mailLink.getAttribute('href').slice(7).split('?')[0] || '').trim();
       if (isValidBuyerEmailJs(addr)) {
-        if (mailLink.closest('[href*="/deal/"]') || (mailLink.parentElement?.innerText || '').includes('Данные')) {
+        if (mailLink.closest('[href*="/deal/"]') || /получение|данные\s+для\s+получения|почт/i.test(mailLink.parentElement?.innerText || '')) {
           checkoutLines.push(addr);
         } else {
           chatLines.push(addr);
@@ -3577,17 +3847,78 @@
     }
 
     const dealContainers = [];
-    for (const el of pane.querySelectorAll('a[href*="/deal/"], [class*="deal" i], [class*="order" i], div, section')) {
-      if (dealContainers.some((c) => c.contains(el))) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width < 120 || r.height < 30 || r.height > paneRect.height * 0.65) continue;
-      const txt = el.innerText || '';
-      if (/Данные\s+для\s+получения|Почта\s*:|Email\s*:/i.test(txt) && (el.querySelector('a[href*="/deal/"]') || /Данные\s+для\s+получения/i.test(txt))) {
-        dealContainers.push(el);
-        for (const ln of txt.split(/[\r\n]+/)) {
-          const clean = ln.trim();
-          if (clean) checkoutLines.push(clean);
+    const seenCheckoutLines = new Set();
+    const pushCheckoutLine = (ln) => {
+      const clean = String(ln || '').trim();
+      if (!clean || UI_BUTTON_NOISE_RE.test(clean)) return;
+      if (!seenCheckoutLines.has(clean)) {
+        seenCheckoutLines.add(clean);
+        checkoutLines.push(clean);
+      }
+    };
+
+    // 1. Heading-anchored detection for PlayerOK "Получение" / "Данные для получения" block
+    for (const el of pane.querySelectorAll('div, section, article, span, p, h1, h2, h3, h4')) {
+      if (isInHeaderBand(el) || isInsideItemDataBlock(el)) continue;
+      const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!txt || txt.length > 48) continue;
+      if (!/^(?:📦\s*)?(?:получение|данные\s+для\s+получения)(?=$|[\s:.,!?()\-])/i.test(txt)) continue;
+      if (/данные\s+товара/i.test(txt)) continue;
+
+      let bestCard = null;
+      let cur = el.parentElement;
+      while (cur && cur !== pane && cur !== document.body) {
+        const cr = cur.getBoundingClientRect();
+        const cTxt = (cur.innerText || cur.textContent || '');
+        if (/данные\s+товара/i.test(cTxt) && cur.querySelectorAll('div, section').length > 4) {
+          break;
         }
+        if (cr.height >= 40 && cr.height <= paneRect.height * 0.78 && /почт|парол|e-?mail|password/i.test(cTxt)) {
+          bestCard = cur;
+        }
+        if (bestCard && /парол|password/i.test(cTxt) && findFirstBuyerEmailInText(cTxt)) {
+          break;
+        }
+        cur = cur.parentElement;
+      }
+
+      if (!bestCard && el.parentElement && el.parentElement.nextElementSibling) {
+        const sib = el.parentElement.nextElementSibling;
+        const sr = sib.getBoundingClientRect();
+        if (sr.height >= 30 && sr.height <= paneRect.height * 0.65 && !isItemDataSubtree(sib)) {
+          bestCard = sib;
+        }
+      }
+
+      if (bestCard && !dealContainers.some((c) => c === bestCard || c.contains(bestCard))) {
+        dealContainers.push(bestCard);
+        for (const ln of extractNodeLinesWithInputs(bestCard, { isComposerEl })) {
+          pushCheckoutLine(ln);
+        }
+      }
+    }
+
+    // 2. Smallest card container matching Почта/Email + credential value or Пароль (without colon requirement)
+    const boxCandidates = [];
+    for (const el of pane.querySelectorAll('a[href*="/deal/"], [class*="deal" i], [class*="order" i], div, section, article')) {
+      if (isInHeaderBand(el) || isInsideItemDataBlock(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 30 || r.height > paneRect.height * 0.72) continue;
+      const txt = el.innerText || el.textContent || '';
+      if (!txt || txt.length > 1800) continue;
+      if (/^(?:🔒\s*)?данные\s+товара(?=$|[\s:.,!?()\-])/i.test(txt.trim())) continue;
+      const hasMailLabel = /получение|данные\s+для\s+получения|почт[аы]?|e-?mail|логин/i.test(txt);
+      const hasCreds = Boolean(findFirstBuyerEmailInText(txt)) || /парол[ья]|password/i.test(txt);
+      if (hasMailLabel && hasCreds) {
+        boxCandidates.push({ el, area: r.width * r.height });
+      }
+    }
+    boxCandidates.sort((a, b) => a.area - b.area);
+    for (const item of boxCandidates) {
+      if (dealContainers.some((c) => c.contains(item.el) || item.el.contains(c))) continue;
+      dealContainers.push(item.el);
+      for (const ln of extractNodeLinesWithInputs(item.el, { isComposerEl })) {
+        pushCheckoutLine(ln);
       }
     }
 
@@ -3604,8 +3935,8 @@
     const bubbleCandidates = Array.from(
       pane.querySelectorAll('[data-testid*="message" i], [class*="message" i], [class*="bubble" i], [class*="text" i], p, span, div')
     ).filter((el) => {
-      if (isInHeaderBand(el)) return false;
-      if (dealContainers.some((c) => c.contains(el))) return false;
+      if (isInHeaderBand(el) || isInsideItemDataBlock(el)) return false;
+      if (dealContainers.some((c) => c.contains(el) || el.contains(c))) return false;
       if (el.children.length > 4 && !/message|bubble/i.test(String(el.className || ''))) return false;
       const r = el.getBoundingClientRect();
       if (r.width < 20 || r.height < 12 || r.height > paneRect.height * 0.7) return false;
@@ -3621,7 +3952,7 @@
       if (EPIC_BOT_SELF_MESSAGES.some((prefix) => rawChunk.trim().startsWith(prefix))) return;
       for (const line of String(rawChunk).split(/[\r\n]+/)) {
         const clean = line.trim();
-        if (!clean) continue;
+        if (!clean || UI_BUTTON_NOISE_RE.test(clean)) continue;
         if (EPIC_BOT_SELF_MESSAGES.some((prefix) => clean.startsWith(prefix))) continue;
         if (EPIC_QUEUE_TIME_RE.test(clean) || EPIC_QUEUE_DATE_RE.test(clean)) continue;
         if (buyerLow && clean.toLowerCase() === buyerLow) continue;
@@ -3633,11 +3964,40 @@
       }
     };
 
+    // 3. Safety net: scan leaf elements & inputs for visible buyer emails anywhere in pane
+    for (const el of pane.querySelectorAll('a[href^="mailto:"], input, textarea, button, p, span, div')) {
+      if (isInHeaderBand(el) || isInsideItemDataBlock(el)) continue;
+      if (dealContainers.some((c) => c.contains(el))) continue;
+      const tag = (el.tagName || '').toUpperCase();
+      const rawVal = (tag === 'INPUT' || tag === 'TEXTAREA')
+        ? ((el.type || '').toLowerCase() !== 'hidden' ? (el.value || '') : '')
+        : (el.children.length <= 2 ? (el.innerText || el.textContent || '') : '');
+      if (!rawVal || rawVal.length > 260) continue;
+      if (!findFirstBuyerEmailInText(rawVal)) continue;
+
+      let card = el;
+      let cur = el.parentElement;
+      for (let depth = 0; depth < 3 && cur && cur !== pane; depth++) {
+        const cr = cur.getBoundingClientRect();
+        if (cr.height > 0 && cr.height <= 420 && !isItemDataSubtree(cur)) {
+          card = cur;
+        }
+        cur = cur.parentElement;
+      }
+      const cardText = card.innerText || card.textContent || '';
+      const extracted = extractNodeLinesWithInputs(card, { isComposerEl });
+      if (/получение|данные\s+для\s+получения|почт[аы]?|парол[ья]|e-?mail|password/i.test(cardText)) {
+        for (const ln of extracted) pushCheckoutLine(ln);
+      } else if (!isFlushRightBubble(card)) {
+        for (const ln of extracted) pushChatChunk(ln);
+      }
+    }
+
     const walker = document.createTreeWalker(pane, NodeFilter.SHOW_TEXT);
     while (walker.nextNode()) {
       const node = walker.currentNode;
       const parent = node.parentElement;
-      if (!parent || isInHeaderBand(parent)) continue;
+      if (!parent || isInHeaderBand(parent) || isInsideItemDataBlock(parent)) continue;
       if (dealContainers.some((c) => c.contains(parent))) continue;
       const r = parent.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
@@ -3646,7 +4006,17 @@
     }
 
     for (const el of bubbleCandidates) {
-      pushChatChunk(el.innerText || '');
+      const bubbleLines = extractNodeLinesWithInputs(el, {
+        isComposerEl,
+        skipContainer: (node) =>
+          dealContainers.some((c) => c === node || c.contains(node)) ||
+          isItemDataSubtree(node) ||
+          isInHeaderBand(node) ||
+          (node !== el && isFlushRightBubble(node))
+      });
+      for (const ln of bubbleLines) {
+        pushChatChunk(ln);
+      }
     }
 
     return { checkoutLines, chatLines };
@@ -3660,10 +4030,31 @@
     let dealId = getCurrentDealIdFromUrl();
     let buyerUsername = options.buyerUsernameHint ? String(options.buyerUsernameHint).trim() : null;
 
+    if (!dealId) {
+      const scopeRoot = findActiveChatPaneInMain() || document;
+      for (const link of scopeRoot.querySelectorAll('a[href*="/deal/"]')) {
+        if (link.closest('nav, footer')) continue;
+        const href = link.getAttribute('href') || link.href || '';
+        const dm = href.match(/\/deal\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+        if (dm && isValidUuid(dm[1])) {
+          dealId = dm[1];
+          break;
+        }
+      }
+    }
+
     if (dealId && !chatId) {
       const mapped = dealChatMap.get(dealId) || dealChatMap.get(dealId.toLowerCase());
+      const richById = richDealsById.get(dealId.toLowerCase());
       if (mapped?.chatId) chatId = mapped.chatId;
+      else if (richById?.chatId) chatId = richById.chatId;
       if (mapped?.buyerUsername && !buyerUsername) buyerUsername = mapped.buyerUsername;
+      else if (richById?.buyerUsername && !buyerUsername) buyerUsername = richById.buyerUsername;
+    }
+
+    if (dealId && !buyerUsername) {
+      const richById = richDealsById.get(dealId.toLowerCase());
+      if (richById?.buyerUsername) buyerUsername = richById.buyerUsername;
     }
 
     if (!chatId) {
@@ -3711,7 +4102,7 @@
     if (Array.isArray(obj)) return obj.map((item) => replaceUuidInVars(item, targetUuid));
     const out = {};
     for (const [k, v] of Object.entries(obj)) {
-      if ((k === 'chatId' || k === 'id') && typeof v === 'string' && isValidUuid(v)) {
+      if ((k === 'chatId' || k === 'id' || k === 'dealId') && typeof v === 'string' && isValidUuid(v)) {
         out[k] = targetUuid;
       } else if (v && typeof v === 'object') {
         out[k] = replaceUuidInVars(v, targetUuid);
@@ -3720,6 +4111,279 @@
       }
     }
     return out;
+  }
+
+  function extractObtainingFieldsFromHtmlDoc(doc) {
+    if (!doc) return [];
+    const root = doc.body || doc.documentElement;
+    if (!root) return [];
+
+    const isItemDataBlock = (el) => {
+      const txt = (el?.textContent || '').trim();
+      return /^(?:🔒\s*)?данные\s+товара(?=$|[\s:.,!?()\-])/i.test(txt);
+    };
+
+    const rawLines = [];
+    const pushRaw = (text) => {
+      for (const ln of String(text || '').split(/[\r\n]+/)) {
+        const clean = ln.trim();
+        if (clean && !/^(?:скрыть|показать|скопировать|скопировано)$/i.test(clean)) {
+          rawLines.push(clean);
+        }
+      }
+    };
+
+    const containers = [];
+    for (const el of root.querySelectorAll('div, section, article')) {
+      if (isItemDataBlock(el)) continue;
+      if (containers.some((c) => c.contains(el))) continue;
+      const txt = (el.textContent || '').trim();
+      if (txt.length < 10 || txt.length > 2500) continue;
+      if (/данные\s+товара/i.test(txt)) continue;
+      const hasMailLabel = /получение|данные\s+для\s+получения|почт[аы]?|e-?mail/i.test(txt);
+      const hasCreds = Boolean(findFirstBuyerEmailInText(txt)) || /парол[ья]|password/i.test(txt);
+      if (hasMailLabel && hasCreds) {
+        containers.push(el);
+        pushRaw(txt);
+        for (const inp of el.querySelectorAll('input, textarea')) {
+          if ((inp.type || '').toLowerCase() !== 'hidden' && inp.value) {
+            pushRaw(inp.value);
+          }
+        }
+      }
+    }
+
+    if (rawLines.length === 0) return [];
+    const parsed = parseCredentialsFromOrderedLines(rawLines, { permissive: false });
+    const fields = [];
+    for (const c of parsed.combos) {
+      fields.push({ label: 'Почта', value: c.email });
+      fields.push({ label: 'Пароль', value: c.password });
+    }
+    if (fields.length === 0) {
+      for (const e of parsed.extraEmails) fields.push({ label: 'Почта', value: e });
+      for (const p of parsed.extraPasswords) fields.push({ label: 'Пароль', value: p });
+    }
+    return fields;
+  }
+
+  async function fetchDealObtainingViaGql(dealId, fallbackChatId = null) {
+    if (!dealId || !isValidUuid(dealId)) return null;
+    const cleanDealId = String(dealId).trim();
+    const dealKey = cleanDealId.toLowerCase();
+    const cleanFallbackChat = fallbackChatId && isValidUuid(String(fallbackChatId)) ? String(fallbackChatId).trim() : null;
+
+    const requestDefs = [];
+    if (capturedDealQuery?.query) {
+      const mappedVars = replaceUuidInVars(capturedDealQuery.variables || { id: cleanDealId }, cleanDealId);
+      if (!mappedVars.id && !mappedVars.dealId) {
+        mappedVars.id = cleanDealId;
+      }
+      requestDefs.push({
+        operationName: capturedDealQuery.operationName || undefined,
+        query: capturedDealQuery.query,
+        variables: mappedVars
+      });
+    }
+    requestDefs.push(
+      {
+        operationName: 'deal',
+        query: `query deal($id: UUID!) {
+          deal(id: $id) {
+            id
+            status
+            commentFromBuyer
+            obtainingFields { id label value type inputType }
+            user { id username }
+            chat { id }
+          }
+        }`,
+        variables: { id: cleanDealId }
+      },
+      {
+        operationName: 'deal',
+        query: `query deal($id: UUID!) {
+          deal(id: $id) {
+            id
+            status
+            obtainingFields { id label value }
+            user { id username }
+            chat { id }
+          }
+        }`,
+        variables: { id: cleanDealId }
+      },
+      {
+        operationName: 'deal',
+        query: `query deal($id: UUID!) {
+          deal(id: $id) {
+            id
+            status
+            inputFields { id label value }
+            user { id username }
+            chat { id }
+          }
+        }`,
+        variables: { id: cleanDealId }
+      },
+      {
+        operationName: 'deal',
+        query: `query deal($id: UUID!) {
+          deal(id: $id) {
+            id
+            status
+            obtainingFields { value field { label name } }
+            user { id username }
+            chat { id }
+          }
+        }`,
+        variables: { id: cleanDealId }
+      },
+      {
+        operationName: 'deal',
+        query: `query deal($id: ID!) {
+          deal(id: $id) {
+            id
+            status
+            obtainingFields { id label value }
+            user { id username }
+            chat { id }
+          }
+        }`,
+        variables: { id: cleanDealId }
+      }
+    );
+
+    const headers = {
+      accept: '*/*',
+      'content-type': 'application/json',
+      'apollo-require-preflight': 'true',
+      'apollographql-client-name': 'web',
+      'x-gql-op': 'deal',
+      'x-gql-path': '/deal/[id]',
+      'x-timezone-offset': String(new Date().getTimezoneOffset())
+    };
+
+    for (const reqDef of requestDefs) {
+      try {
+        const resp = await originalFetch.call(window, window.location.origin + '/graphql', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify(reqDef)
+        }).catch(() => null);
+        if (resp && resp.ok) {
+          const payload = await resp.json().catch(() => null);
+          if (payload?.data) {
+            extractDealsAndChats(payload.data, {}, { emitLive: false, fallbackChatId: cleanFallbackChat });
+            const cur = richDealsById.get(dealKey);
+            if (cur?.obtainingFields?.length > 0) {
+              return cur;
+            }
+          }
+        }
+      } catch {}
+    }
+
+    // SSR HTML fallback: GET /deal/<dealId> (extract __NEXT_DATA__, __next_f payloads, or Obtaining HTML block)
+    try {
+      const htmlResp = await originalFetch.call(
+        window,
+        `${window.location.origin}/deal/${encodeURIComponent(cleanDealId)}`,
+        {
+          method: 'GET',
+          credentials: 'include',
+          headers: { accept: 'text/html' }
+        }
+      ).catch(() => null);
+
+      if (htmlResp && htmlResp.ok) {
+        const html = await htmlResp.text().catch(() => '');
+        if (html) {
+          const doc = new DOMParser().parseFromString(html, 'text/html');
+          try {
+            const nextScript = doc.getElementById('__NEXT_DATA__');
+            if (nextScript?.textContent) {
+              const nextData = JSON.parse(nextScript.textContent);
+              const nextApolloState =
+                nextData?.props?.pageProps?.initialApolloState ||
+                nextData?.props?.pageProps?.apolloState ||
+                {};
+              if (nextApolloState && typeof nextApolloState === 'object') {
+                extractDealsAndChats(nextApolloState, nextApolloState, { emitLive: false, fallbackChatId: cleanFallbackChat });
+              }
+              if (nextData?.props?.pageProps) {
+                extractDealsAndChats(nextData.props.pageProps, nextApolloState, { emitLive: false, fallbackChatId: cleanFallbackChat });
+              }
+            }
+          } catch {}
+
+          try {
+            const stringsToScan = [];
+            for (const script of doc.querySelectorAll('script')) {
+              const txt = script.textContent;
+              if (!txt || !txt.includes('__next_f.push')) continue;
+              for (const m of txt.matchAll(/__next_f\.push\(\s*\[\s*\d+\s*,\s*("(?:\\.|[^"\\])*")\s*\]\s*\)/g)) {
+                try {
+                  const decoded = JSON.parse(m[1]);
+                  if (typeof decoded === 'string') stringsToScan.push(decoded);
+                } catch {}
+              }
+            }
+            for (const chunk of stringsToScan) {
+              const lower = chunk.toLowerCase();
+              let searchFrom = 0;
+              while (searchFrom < lower.length) {
+                const idx = lower.indexOf(dealKey, searchFrom);
+                if (idx === -1) break;
+                searchFrom = idx + dealKey.length;
+                const minPos = Math.max(0, idx - 60000);
+                let balance = 0;
+                const starts = [];
+                for (let pos = idx; pos >= minPos && starts.length < 3; pos--) {
+                  const ch = chunk[pos];
+                  if (ch === '}') balance += 1;
+                  else if (ch === '{') {
+                    if (balance === 0) starts.push(pos);
+                    else balance -= 1;
+                  }
+                }
+                for (const sp of starts) {
+                  const jsonSlice = extractBalancedJsonAt(chunk, sp);
+                  if (!jsonSlice) continue;
+                  try {
+                    const parsed = JSON.parse(jsonSlice);
+                    extractDealsAndChats(parsed, {}, { emitLive: false, fallbackChatId: cleanFallbackChat });
+                  } catch {}
+                }
+              }
+            }
+          } catch {}
+
+          if (!(richDealsById.get(dealKey)?.obtainingFields?.length > 0)) {
+            const htmlFields = extractObtainingFieldsFromHtmlDoc(doc);
+            if (htmlFields.length > 0) {
+              const prevDeal = richDealsById.get(dealKey);
+              const richPayload = {
+                id: prevDeal?.id || cleanDealId,
+                status: prevDeal?.status || 'IN_PROGRESS',
+                buyerUsername: prevDeal?.buyerUsername || null,
+                chatId: cleanFallbackChat || prevDeal?.chatId || null,
+                createdAtMs: prevDeal?.createdAtMs || Date.now(),
+                obtainingFields: htmlFields,
+                dealForWebhook: prevDeal?.dealForWebhook || null
+              };
+              upsertRichDealById(richPayload);
+              if (richPayload.chatId) {
+                upsertChatRichDeal(richPayload.chatId, richPayload);
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+
+    return richDealsById.get(dealKey) || null;
   }
 
   async function pollPlayerokChatMessagesForChat(chatId) {
@@ -3750,12 +4414,49 @@
                   text
                   createdAt
                   user { id username }
-                  deal { id status obtainingFields { value field { label } } user { id username } }
+                  deal { id status obtainingFields { id label value } user { id username } }
                 }
               }
             }
           }`,
           variables: { filter: { chatId: cleanId }, pagination: { first: 30 } }
+        },
+        {
+          query: `query chatMessages($filter: ChatMessageFilter, $pagination: Pagination) {
+            chatMessages(filter: $filter, pagination: $pagination) {
+              edges {
+                node {
+                  id
+                  text
+                  createdAt
+                  user { id username }
+                  deal { id status inputFields { id label value } user { id username } }
+                }
+              }
+            }
+          }`,
+          variables: { filter: { chatId: cleanId }, pagination: { first: 30 } }
+        },
+        {
+          query: `query chat($id: UUID!) {
+            chat(id: $id) {
+              id
+              deals {
+                id
+                status
+                commentFromBuyer
+                obtainingFields { id label value }
+                user { id username }
+              }
+              messages {
+                id
+                text
+                createdAt
+                user { id username }
+              }
+            }
+          }`,
+          variables: { id: cleanId }
         },
         {
           query: `query chatMessages($chatId: UUID!) {
@@ -3805,9 +4506,11 @@
         }).catch(() => null);
         if (resp && resp.ok) {
           const payload = await resp.json().catch(() => null);
-          if (payload?.data && !payload?.errors?.length) {
+          if (payload?.data) {
             extractDealsAndChats(payload.data, {}, { emitLive: false, fallbackChatId: cleanId });
-            break;
+            if (!payload?.errors?.length) {
+              break;
+            }
           }
         }
       }
@@ -3821,6 +4524,41 @@
     return { ok: true, chatId: cleanId, messages: list.slice(-40) };
   }
 
+  function resolveTargetRichDeal(chatId, dealId) {
+    const chatKey = chatId ? chatId.toLowerCase() : null;
+    const deals = chatKey ? [...(chatDealsByChatId.get(chatKey) || [])] : [];
+    deals.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+
+    const chatMatched =
+      (dealId && deals.find((d) => d.id.toLowerCase() === dealId.toLowerCase())) ||
+      deals.find((d) => !['REFUNDED', 'CONFIRMED', 'COMPLETED'].includes(d.status)) ||
+      deals[0] ||
+      null;
+    const effectiveId = dealId || chatMatched?.id || null;
+    const idMatched = effectiveId ? richDealsById.get(String(effectiveId).trim().toLowerCase()) || null : null;
+
+    if (chatMatched && idMatched) {
+      const mergedFields = [];
+      const seenF = new Set();
+      for (const f of [...(idMatched.obtainingFields || []), ...(chatMatched.obtainingFields || [])]) {
+        const k = `${String(f.label || '').toLowerCase()}\n${f.value}`;
+        if (!seenF.has(k)) {
+          seenF.add(k);
+          mergedFields.push(f);
+        }
+      }
+      return {
+        ...chatMatched,
+        ...idMatched,
+        id: idMatched.id || chatMatched.id,
+        buyerUsername: idMatched.buyerUsername || chatMatched.buyerUsername,
+        obtainingFields: mergedFields,
+        dealForWebhook: idMatched.dealForWebhook || chatMatched.dealForWebhook
+      };
+    }
+    return idMatched || chatMatched || null;
+  }
+
   async function extractEpicQueueContext(options = {}) {
     extractFromApolloCache(false);
     extractDealsFromNextData(false);
@@ -3829,33 +4567,77 @@
     let ctxIds = resolveCurrentChatContextIds(options);
     if (ctxIds.chatId) {
       extractApolloDataForChat(ctxIds.chatId);
+    }
+
+    const onChatOrDealPage = Boolean(
+      (ctxIds.chatId && window.location.pathname.toLowerCase().includes(ctxIds.chatId.toLowerCase())) ||
+      getCurrentDealIdFromUrl()
+    );
+    let domData = onChatOrDealPage
+      ? extractActiveChatDomData(ctxIds.chatId, ctxIds.buyerUsername || '')
+      : { checkoutLines: [], chatLines: [] };
+    ctxIds = resolveCurrentChatContextIds(options);
+
+    let targetDeal = resolveTargetRichDeal(ctxIds.chatId, ctxIds.dealId);
+    const hasInitialObtaining = () => {
+      const resolvedB = targetDeal?.buyerUsername || ctxIds.buyerUsername || '';
+      const opts = { ignoredTokens: [resolvedB, currentSellerIdentity.username].filter(Boolean) };
+      if (targetDeal?.obtainingFields?.length) {
+        const r = parseObtainingFieldsToCombos(targetDeal.obtainingFields, opts);
+        if (r.combos.length > 0 || r.emails.length > 0) return true;
+      }
+      if (domData.checkoutLines.length > 0) {
+        const r = parseCredentialsFromOrderedLines(domData.checkoutLines, opts);
+        if (r.combos.length > 0 || r.extraEmails.length > 0) return true;
+      }
+      return false;
+    };
+
+    let fetchedDealId = null;
+    if (!hasInitialObtaining() && (ctxIds.dealId || targetDeal?.id)) {
+      const reqDealId = ctxIds.dealId || targetDeal?.id;
+      fetchedDealId = String(reqDealId).toLowerCase();
+      await Promise.race([
+        fetchDealObtainingViaGql(reqDealId, ctxIds.chatId).catch(() => null),
+        delay(3000)
+      ]);
+      ctxIds = resolveCurrentChatContextIds(options);
+      targetDeal = resolveTargetRichDeal(ctxIds.chatId, ctxIds.dealId);
+    }
+
+    if (ctxIds.chatId) {
       const preMap = chatMessagesByChatId.get(ctxIds.chatId.toLowerCase());
       const buyerMsgCount = preMap
         ? Array.from(preMap.values()).filter((m) => m.isFromBuyer).length
         : 0;
-      if (buyerMsgCount < 2) {
+      if (!hasInitialObtaining() || buyerMsgCount < 2) {
         await Promise.race([
           pollPlayerokChatMessagesForChat(ctxIds.chatId).catch(() => null),
           delay(2500)
         ]);
         ctxIds = resolveCurrentChatContextIds(options);
+        targetDeal = resolveTargetRichDeal(ctxIds.chatId, ctxIds.dealId);
+        const postDealId = ctxIds.dealId || targetDeal?.id || null;
+        if (!hasInitialObtaining() && postDealId && String(postDealId).toLowerCase() !== fetchedDealId) {
+          await Promise.race([
+            fetchDealObtainingViaGql(postDealId, ctxIds.chatId).catch(() => null),
+            delay(2500)
+          ]);
+          ctxIds = resolveCurrentChatContextIds(options);
+          targetDeal = resolveTargetRichDeal(ctxIds.chatId, ctxIds.dealId);
+        }
       }
     }
 
     const { chatId, dealId, buyerUsername } = ctxIds;
     const chatKey = chatId ? chatId.toLowerCase() : null;
-    const deals = chatKey ? [...(chatDealsByChatId.get(chatKey) || [])] : [];
-    deals.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-
-    const targetDeal =
-      (dealId && deals.find((d) => d.id.toLowerCase() === dealId.toLowerCase())) ||
-      deals.find((d) => !['REFUNDED', 'CONFIRMED', 'COMPLETED'].includes(d.status)) ||
-      deals[0] ||
-      null;
-
     const resolvedBuyer = targetDeal?.buyerUsername || buyerUsername || 'Buyer';
     const ignoredTokens = [resolvedBuyer, currentSellerIdentity.username].filter(Boolean);
     const parseOpts = { ignoredTokens };
+
+    if (onChatOrDealPage) {
+      domData = extractActiveChatDomData(chatId, resolvedBuyer);
+    }
 
     const checkoutCombos = [];
     const extraEmails = [];
@@ -3868,14 +4650,6 @@
       extraEmails.push(...fromCheckout.emails);
       extraPasswords.push(...fromCheckout.passwords);
     }
-
-    const onChatOrDealPage = Boolean(
-      (chatId && window.location.pathname.toLowerCase().includes(chatId.toLowerCase())) ||
-      getCurrentDealIdFromUrl()
-    );
-    const domData = onChatOrDealPage
-      ? extractActiveChatDomData(chatId, resolvedBuyer)
-      : { checkoutLines: [], chatLines: [] };
 
     if (domData.checkoutLines.length > 0) {
       const fromDomCheckout = parseCredentialsFromOrderedLines(domData.checkoutLines, parseOpts);
@@ -3944,15 +4718,32 @@
       return out;
     };
 
+    const finalCheckoutCombos = dedupCombos(checkoutCombos);
+    const finalChatCombos = dedupCombos(chatCombos);
+    const finalExtraEmails = dedupStrings(extraEmails, true);
+    const finalExtraPasswords = dedupStrings(extraPasswords, false);
+
+    console.log('[Playerok Bridge] Epic queue context:', {
+      chatId,
+      dealId: targetDeal?.id || dealId || null,
+      buyer: resolvedBuyer,
+      obtainingFieldCount: targetDeal?.obtainingFields?.length || 0,
+      domCheckoutLines: domData.checkoutLines.length,
+      checkoutCombos: finalCheckoutCombos.length,
+      chatCombos: finalChatCombos.length,
+      extraEmails: finalExtraEmails.length,
+      extraPasswords: finalExtraPasswords.length
+    });
+
     return {
       buyerUsername: resolvedBuyer,
       chatId,
       dealId: targetDeal?.id || dealId || null,
       dealForWebhook: targetDeal?.dealForWebhook || null,
-      checkoutCombos: dedupCombos(checkoutCombos),
-      chatCombos: dedupCombos(chatCombos),
-      extraEmails: dedupStrings(extraEmails, true),
-      extraPasswords: dedupStrings(extraPasswords, false),
+      checkoutCombos: finalCheckoutCombos,
+      chatCombos: finalChatCombos,
+      extraEmails: finalExtraEmails,
+      extraPasswords: finalExtraPasswords,
       seenMessageIds,
       latestMessageAtMs
     };
