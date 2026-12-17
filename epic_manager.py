@@ -1084,15 +1084,26 @@ const hasEmailChoice = /email|e-?mail|почт|эл\.\s*почт/i.test(bodyLowe
   /authenticator|sms|аутентификатор|приложен|телефон|sms-сообщен|другой способ|choose.*method|select.*method/i.test(bodyLower) &&
   !emailInput && !passwordInput && singleCharInputs.length < 4 && !namedCodeInput;
 
+const hasMaskedOrPlainEmail = /[a-z0-9*._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/i.test(bodyLower);
+const hasInboxCue = /check your inbox|\binbox\b|проверьте\s+входящ|входящ/i.test(bodyLower);
+const hasEmailTextCue = /sent.*email|check your email|security code.*sent to|code sent to|emailed|email address|отправлен.*почт|код.*на.*почт|на вашу почту|по электронной почте|\bemail\b|\be-mail\b|почт/i.test(bodyLower);
+const hasEmailMfaCue = hasInboxCue || hasMaskedOrPlainEmail || hasEmailTextCue;
+const hasAppMfaCue = /authenticator app|authenticator|аутентификатор|приложение.*аутентификац/i.test(bodyLower);
+const hasSmsMfaCue = /\bsms\b|text message|phone number|телефон|на номер|sms-сообщен|\+\d[\d*\s\-]{4,}/i.test(bodyLower);
+
 let mfaChannel = 'unknown';
-if (/authenticator app|authenticator|аутентификатор|приложение.*аутентификац/i.test(bodyLower) && !/sent to .*email|отправлен.*почт|отправлен.*адрес/i.test(bodyLower)) {
+if (hasInboxCue || (hasMaskedOrPlainEmail && !hasAppMfaCue && !hasSmsMfaCue)) {
+  mfaChannel = 'email';
+} else if (hasAppMfaCue && !hasEmailMfaCue) {
   mfaChannel = 'app';
-} else if (/sms|text message|phone|телефон|на номер/i.test(bodyLower) && !/email|почт/i.test(bodyLower)) {
+} else if (hasSmsMfaCue && !hasEmailMfaCue) {
   mfaChannel = 'sms';
-} else if (/sent.*email|check your email|code sent to|emailed|отправлен.*почт|код.*на.*почт|код.*адрес.*@/i.test(bodyLower)) {
+} else if (hasEmailMfaCue && !hasAppMfaCue) {
   mfaChannel = 'email';
-} else if (/email|e-?mail|почт/i.test(bodyLower) && !/authenticator|аутентификатор/i.test(bodyLower)) {
-  mfaChannel = 'email';
+} else if (hasAppMfaCue) {
+  mfaChannel = 'app';
+} else if (hasSmsMfaCue) {
+  mfaChannel = 'sms';
 }
 
 const isActivatePage = /\/activate\b/i.test(lowerHref);
@@ -1892,12 +1903,37 @@ class EpicManagerApp:
             except Exception:
                 pass
 
+    def _configure_profile_preferences(self, profile_dir):
+        """Suppress Chrome's Save Password / leak detection prompts in temp buyer profiles."""
+        try:
+            default_dir = os.path.join(profile_dir, "Default")
+            os.makedirs(default_dir, exist_ok=True)
+            prefs_path = os.path.join(default_dir, "Preferences")
+            prefs = {}
+            if os.path.exists(prefs_path):
+                with open(prefs_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        prefs = loaded
+            prefs["credentials_enable_service"] = False
+            profile_cfg = prefs.get("profile")
+            if not isinstance(profile_cfg, dict):
+                profile_cfg = {}
+            profile_cfg["password_manager_enabled"] = False
+            profile_cfg["password_manager_leak_detection"] = False
+            prefs["profile"] = profile_cfg
+            with open(prefs_path, "w", encoding="utf-8") as f:
+                json.dump(prefs, f, separators=(",", ":"))
+        except Exception:
+            pass
+
     def _spawn_chrome_process(self, safe_name):
         chrome_path = self.get_chrome_path()
         if not chrome_path:
             raise RuntimeError("Could not find Google Chrome.")
 
         profile_dir = os.path.join(self.base_dir, safe_name)
+        self._configure_profile_preferences(profile_dir)
         port = self.get_free_port()
 
         proc = subprocess.Popen(
@@ -2445,32 +2481,40 @@ class EpicManagerApp:
                 return False
             time.sleep(0.15)
 
-    def _try_switch_2fa_to_email(self, session):
+    def _try_switch_2fa_to_email(self, session, initial_kind="MFA_PROMPT"):
         buyer_key = session["buyer_key"]
         cdp = session["cdp"]
         self.set_session_status(buyer_key, "SWITCHING_2FA_EMAIL")
 
-        clicked_another = cdp.click_by_js(
-            f"""
-            (() => {{
-              {SHARED_VISIBILITY_JS}
-              const els = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => isVisible(el, 12, 12));
-              return els.find(el => /try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ/i.test(el.innerText || '')) || null;
-            }})()
-            """
-        )
-        if not clicked_another:
-            return False
+        if initial_kind != "MFA_METHOD_CHOOSER":
+            clicked_another = cdp.click_by_js(
+                f"""
+                (() => {{
+                  {SHARED_VISIBILITY_JS}
+                  const els = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => isVisible(el, 12, 12));
+                  return els.find(el => /try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ/i.test(el.innerText || '')) || null;
+                }})()
+                """
+            )
+            if not clicked_another:
+                return False
 
-        # Wait up to 6s for method chooser screen to appear
-        deadline = time.time() + 6.0
-        while time.time() < deadline and self._session_alive(buyer_key):
-            st = self._detect_state_safe(session)
-            if st.get("kind") == "CAPTCHA":
-                st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
-            if st.get("kind") == "MFA_METHOD_CHOOSER" or st.get("mfaChannel") == "email":
-                break
-            time.sleep(0.25)
+            # Wait up to 8s for method chooser screen (or direct switch to email prompt)
+            deadline = time.time() + 8.0
+            landed_kind = None
+            while time.time() < deadline and self._session_alive(buyer_key):
+                st = self._detect_state_safe(session)
+                if st.get("kind") == "CAPTCHA":
+                    st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
+                landed_kind = st.get("kind")
+                if landed_kind == "MFA_PROMPT" and st.get("mfaChannel") == "email":
+                    return True
+                if landed_kind == "MFA_METHOD_CHOOSER":
+                    break
+                time.sleep(0.25)
+
+            if landed_kind != "MFA_METHOD_CHOOSER":
+                return False
 
         clicked_email = cdp.click_by_js(
             f"""
@@ -2479,7 +2523,7 @@ class EpicManagerApp:
               const candidates = Array.from(document.querySelectorAll('button, [role="radio"], [role="button"], label, li, a')).filter(el => !el.disabled && isVisible(el, 12, 12));
               return candidates.find(el => {{
                 const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
-                const hasEmail = /email|e-?mail|почт|эл\\.\\s*почт|@/i.test(txt);
+                const hasEmail = /email|e-?mail|почт|эл\\.\\s*почт|inbox|входящ|@/i.test(txt);
                 const isOther = /authenticator|auth app|приложен|sms|phone|телефон/i.test(txt);
                 return hasEmail && !isOther && txt.length < 180;
               }}) || null;
@@ -2490,7 +2534,9 @@ class EpicManagerApp:
             return False
 
         time.sleep(0.35)
-        self._click_primary_continue_button(cdp)
+        cur_st = self._detect_state_safe(session)
+        if cur_st.get("kind") == "MFA_METHOD_CHOOSER":
+            self._click_primary_continue_button(cdp)
 
         deadline = time.time() + 8.0
         while time.time() < deadline and self._session_alive(buyer_key):
@@ -2780,11 +2826,17 @@ class EpicManagerApp:
 
             st = self._detect_state_safe(session)
             kind = st.get("kind")
-            state_sig = (kind, st.get("hasEmailInput"), st.get("hasPasswordInput"), (st.get("errorText") or "")[:80])
+            state_sig = (
+                kind,
+                st.get("mfaChannel"),
+                st.get("hasEmailInput"),
+                st.get("hasPasswordInput"),
+                (st.get("errorText") or "")[:80],
+            )
             if state_sig != last_logged_state:
                 last_logged_state = state_sig
                 self._log_diag(
-                    f"[EPIC] buyer={session.get('buyer_username')} kind={kind} "
+                    f"[EPIC] buyer={session.get('buyer_username')} kind={kind} mfa={st.get('mfaChannel')} "
                     f"hasEmail={st.get('hasEmailInput')} hasPass={st.get('hasPasswordInput')} "
                     f"err={repr((st.get('errorText') or '')[:80])}"
                 )
@@ -2839,15 +2891,25 @@ class EpicManagerApp:
 
             if kind in ("MFA_METHOD_CHOOSER", "MFA_PROMPT"):
                 channel = st.get("mfaChannel")
-                if (
-                    channel != "email"
-                    and not session.get("mfa_email_switch_attempted")
-                    and (kind == "MFA_METHOD_CHOOSER" or st.get("hasTryAnotherWay"))
-                ):
+                should_switch_to_email = (
+                    not session.get("mfa_email_switch_attempted")
+                    and (
+                        kind == "MFA_METHOD_CHOOSER"
+                        or (channel in ("app", "sms") and st.get("hasTryAnotherWay"))
+                    )
+                )
+                if should_switch_to_email:
                     session["mfa_email_switch_attempted"] = True
-                    switched = self._try_switch_2fa_to_email(session)
+                    switched = self._try_switch_2fa_to_email(session, initial_kind=kind)
                     if not switched:
                         session["mfa_email_unavailable"] = True
+                    continue
+
+                if kind == "MFA_METHOD_CHOOSER":
+                    # Email option unavailable on chooser: keep browser awake so user can choose manually
+                    self.set_session_status(buyer_key, "WAITING_2FA_APP", "Choose 2FA method")
+                    session["wake_event"].wait(timeout=1.5)
+                    session["wake_event"].clear()
                     continue
 
                 code = None
