@@ -118,6 +118,32 @@
         .catch(() => sendResponse({ ok: false, error: 'Could not poll chat messages.' }));
       return true;
     }
+    if (msg.type === 'EXTRACT_EPIC_QUEUE_CONTEXT') {
+      relayWindowRpc(
+        'PLAYEROK_EXTRACT_EPIC_QUEUE_CONTEXT',
+        'PLAYEROK_EPIC_QUEUE_CONTEXT_RESULT',
+        {
+          chatId: msg.chatId,
+          dealId: msg.dealId || undefined,
+          buyerUsernameHint: msg.buyerUsernameHint || undefined
+        },
+        15000
+      )
+        .then(sendResponse)
+        .catch(() => sendResponse({ error: 'Could not read chat context.' }));
+      return true;
+    }
+    if (msg.type === 'POLL_RECENT_PLAYEROK_DEALS') {
+      relayWindowRpc(
+        'PLAYEROK_POLL_RECENT_DEALS',
+        'PLAYEROK_POLL_RECENT_DEALS_RESULT',
+        { requestId: msg.requestId },
+        10000
+      )
+        .then(sendResponse)
+        .catch(() => sendResponse({ ok: false, count: 0 }));
+      return true;
+    }
     if (msg.type === 'SEND_SINGLE_PLAYEROK_MESSAGE') {
       relayWindowRpc('PLAYEROK_SEND_SINGLE_MESSAGE', 'PLAYEROK_SEND_SINGLE_MESSAGE_RESULT', {
         requestId: msg.requestId,
@@ -443,8 +469,44 @@
           Sync Cookies
         </button>
       </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid rgba(255,255,255,0.12);padding-top:6px;">
+        <span id="pk-autoauth-status" style="color:#94a3b8;font-weight:500;">Auto-Auth: OFF</span>
+        <button id="pk-autoauth-btn" style="background:#475569;color:#fff;border:none;padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;">
+          Turn ON
+        </button>
+      </div>
     `;
     document.body.appendChild(bar);
+
+    function renderAutoAuthState(enabled) {
+      const statusEl = document.getElementById('pk-autoauth-status');
+      const btn = document.getElementById('pk-autoauth-btn');
+      if (!statusEl || !btn) return;
+      statusEl.innerText = enabled ? 'Auto-Auth: ON (new orders)' : 'Auto-Auth: OFF';
+      statusEl.style.color = enabled ? '#10b981' : '#94a3b8';
+      btn.innerText = enabled ? 'Turn OFF' : 'Turn ON';
+      btn.style.background = enabled ? '#dc2626' : '#475569';
+    }
+
+    if (chrome.storage?.local) {
+      chrome.storage.local.get('autoAuthEnabled', (stored) => {
+        renderAutoAuthState(Boolean(stored?.autoAuthEnabled));
+      });
+      chrome.storage.onChanged?.addListener((changes, areaName) => {
+        if (areaName === 'local' && changes?.autoAuthEnabled) {
+          renderAutoAuthState(Boolean(changes.autoAuthEnabled.newValue));
+        }
+      });
+      document.getElementById('pk-autoauth-btn').onclick = () => {
+        chrome.storage.local.get('autoAuthEnabled', (stored) => {
+          const next = !stored?.autoAuthEnabled;
+          chrome.runtime.sendMessage({ type: 'SET_AUTO_AUTH', enabled: next }, (res) => {
+            if (chrome.runtime.lastError) return;
+            if (res?.ok) renderAutoAuthState(Boolean(res.enabled));
+          });
+        });
+      };
+    }
 
     function renderSyncedCookiesTimestamp(timestampMs) {
       const cookiesStatusEl = document.getElementById('pk-cookies-status');

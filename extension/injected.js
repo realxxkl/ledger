@@ -65,6 +65,31 @@
     'empty', 'changed', 'updated', 'steam', 'xbox', 'psn', 'google', 'apple',
     'nintendo', 'account', 'reset', 'change', 'here', 'none', 'null'
   ]);
+  const EPIC_QUEUE_PRODUCT_NOISE = new Set([
+    'vbucks', 'v-bucks', 'vbuck', 'v-buck', 'fortnite', 'epicgames', 'playstation',
+    'psn', 'xbox', 'nintendo', 'steam', 'playerok', 'battlepass', 'iphone', 'android',
+    'google', 'apple', 'yandex', 'rambler', 'outlook', 'icloud', 'gmail', 'mail',
+    'telegram', 'discord', 'support', 'admin', 'moderator', 'account', 'login',
+    'password', 'email', 'authenticator', 'microsoft', 'windows', 'samsung',
+    'xiaomi', 'huawei', 'redmi', 'poco'
+  ]);
+  const EPIC_KNOWN_EMAIL_DOMAINS = new Set([
+    'gmail.com', 'mail.ru', 'yandex.ru', 'ya.ru', 'icloud.com', 'outlook.com',
+    'hotmail.com', 'live.com', 'rambler.ru', 'bk.ru', 'inbox.ru', 'list.ru',
+    'yahoo.com', 'proton.me', 'protonmail.com'
+  ]);
+  const EPIC_KNOWN_TLDS_SRC = '(?:com|ru|net|org|ua|by|kz|me|io|co|uk|de|fr|pl|info|xyz|pro|gg|tv|su|biz|eu)';
+  const EPIC_CYR_TO_LAT_DOMAIN_MAP = {
+    'а': 'a', 'е': 'e', 'о': 'o', 'с': 'c', 'р': 'p', 'х': 'x', 'у': 'y', 'к': 'k', 'м': 'm', 'т': 't',
+    'А': 'a', 'Е': 'e', 'О': 'o', 'С': 'c', 'Р': 'p', 'Х': 'x', 'У': 'y', 'К': 'k', 'М': 'm', 'Т': 't'
+  };
+  const EPIC_PASS_CONNECTORS = new Set([
+    'мой', 'моя', 'новый', 'новая', 'вот', 'это', 'этот', 'эта', 'от', 'на', 'для',
+    'поменял', 'поменяла', 'сменил', 'сменила', 'такой', 'теперь', 'правильный',
+    'верный', 'другой', 'тоже', 'или', 'либо', 'попробуй', 'попробуйте', 'забыл',
+    'забыла', 'сорри', 'сори', 'ой', 'акка', 'аккаунта', 'эпика', 'почты',
+    'is', 'my', 'new', 'the', 'here', 'try', 'or', 'now', 'changed', 'to'
+  ]);
   const EPIC_EMAIL_LABEL_WORDS_SRC = '(?:почт[аы]?|майл|мэйл|меил|мэил|мыло|е-?м[еэ]йл|и-?м[еэ]йл|e-?mail|mail|логин|лог|login)';
   const EPIC_PASS_LABEL_WORDS_SRC = '(?:парол[ьяи]?|пасс?ворд|pass(?:word)?|pwd|пасс+|пас|parol)';
   const EPIC_PASS_PREPOSITION_SRC = '(?:\\s+(?:от|для|for)\\s+(?:почт[аы]?|майл[а]?|акк(?:аунт)?[а]?|эпик[а]?|e-?mail|mail|epic))?';
@@ -469,7 +494,8 @@
       buyerUsername,
       chatId,
       credentials: credentials || null,
-      timestamp: deal.createdAt || transaction.createdAt || new Date().toISOString()
+      timestamp: deal.createdAt || transaction.createdAt || new Date().toISOString(),
+      hasRealTimestamp: Boolean(deal.createdAt || transaction.createdAt)
     };
 
     const richPayload = {
@@ -855,7 +881,8 @@
           currency: 'RUB',
           buyerUsername: null,
           chatId: dealChatMap.get(match[1])?.chatId || null,
-          timestamp: new Date().toISOString()
+          timestamp: new Date().toISOString(),
+          hasRealTimestamp: false
         });
       } catch {}
     }
@@ -908,7 +935,8 @@
           currency: 'RUB',
           buyerUsername: null,
           chatId: dealChatMap.get(match[1])?.chatId || null,
-          timestamp: new Date().toISOString()
+          timestamp: new Date().toISOString(),
+          hasRealTimestamp: false
         });
       }
       if (deals.length > 0) {
@@ -2696,7 +2724,8 @@
         buyerUsername: buyerUsername || null,
         chatId: chatId || null,
         credentials: null,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
+        hasRealTimestamp: false
       };
     } catch {
       return null;
@@ -3152,12 +3181,16 @@
           const lines = String(event.data || '').split('\n').filter((line) => line.trim().startsWith('{'));
           for (const line of lines) {
             const parsed = JSON.parse(line);
+            let wsDeals = [];
             if (parsed?.payload?.data) {
-              extractDealsAndChats(parsed.payload.data, {}, { emitLive: true });
+              wsDeals = extractDealsAndChats(parsed.payload.data, {}, { emitLive: true });
             } else if (parsed?.push?.pub?.data) {
-              extractDealsAndChats(parsed.push.pub.data, {}, { emitLive: true });
+              wsDeals = extractDealsAndChats(parsed.push.pub.data, {}, { emitLive: true });
             } else if (parsed?.result || parsed?.data) {
-              extractDealsAndChats(parsed.result || parsed.data, {}, { emitLive: true });
+              wsDeals = extractDealsAndChats(parsed.result || parsed.data, {}, { emitLive: true });
+            }
+            if (wsDeals.length > 0) {
+              emitDeals(wsDeals, false);
             }
           }
         } catch {}
@@ -3268,7 +3301,28 @@
   }, { once: true });
 
   function cleanEmailTokenJs(rawEmail) {
-    return String(rawEmail || '').trim().replace(/[.,;:!?)]+$/, '');
+    return stripBalancedWrappersJs(String(rawEmail || '').trim()).replace(/[.,;:!?)\]»>]+$/, '');
+  }
+
+  function stripBalancedWrappersJs(raw) {
+    let s = String(raw || '').trim();
+    const pairs = [['(', ')'], ['[', ']'], ['{', '}'], ['<', '>'], ['«', '»'], ['“', '”'], ['‘', '’'], ['"', '"'], ["'", "'"], ['`', '`']];
+    for (let pass = 0; pass < 4; pass++) {
+      let changed = false;
+      for (const [open, close] of pairs) {
+        if (s.length >= 2 && s.startsWith(open) && s.endsWith(close)) {
+          s = s.slice(open.length, s.length - close.length).trim();
+          changed = true;
+        }
+      }
+      const strippedQuotes = s.replace(/^[`'"«»“”‘’]+|[`'"«»“”‘’]+$/g, '').trim();
+      if (strippedQuotes !== s) {
+        s = strippedQuotes;
+        changed = true;
+      }
+      if (!changed) break;
+    }
+    return s;
   }
 
   function isValidBuyerEmailJs(rawEmail) {
@@ -3309,7 +3363,7 @@
   }
 
   function isUsableLabeledPasswordJs(cand, ignoredSet = null) {
-    const c = String(cand || '').trim().replace(/^[`'"]+|[`'"]+$/g, '');
+    const c = stripBalancedWrappersJs(cand);
     if (c.length < 4 || c.length > 96 || /\s/.test(c)) return false;
     if (new RegExp(`^${EPIC_QUEUE_EMAIL_RE.source}$`, 'i').test(c)) return false;
     if (/^https?:\/\//i.test(c) || isValidUuid(c)) return false;
@@ -3324,7 +3378,7 @@
 
   function isCleanPasswordTokenJs(token, strictStandalone = false, ignoredTokens = null) {
     if (typeof token !== 'string') return false;
-    const t = token.trim().replace(/^[`'"]+|[`'"]+$/g, '');
+    const t = stripBalancedWrappersJs(token);
     const minLen = strictStandalone ? 6 : 5;
     if (t.length < minLen || t.length > 96 || /\s/.test(t)) return false;
     if (t.includes('@') && EPIC_QUEUE_EMAIL_RE.test(t)) return false;
@@ -3333,7 +3387,7 @@
     if (EPIC_QUEUE_TIME_RE.test(t) || EPIC_QUEUE_DATE_RE.test(t)) return false;
     if (/[₽$€]/.test(t) || /^\d+(?:[.,]\d+)?(?:руб\.?|rub|usd)$/i.test(t)) return false;
     const lowClean = t.toLowerCase().replace(/[.,!?:;]+$/, '');
-    if (EPIC_QUEUE_FILLER.has(lowClean)) return false;
+    if (EPIC_QUEUE_FILLER.has(lowClean) || EPIC_QUEUE_PRODUCT_NOISE.has(lowClean)) return false;
     const ignoredSet = ignoredTokens instanceof Set ? ignoredTokens : buildIgnoredTokenSet(ignoredTokens);
     if (ignoredSet.has(t.toLowerCase()) || ignoredSet.has(lowClean)) return false;
     if (!EPIC_QUEUE_ASCII_RE.test(t)) return false;
@@ -3352,7 +3406,7 @@
     if (!trimmed) return null;
     const words = trimmed.split(/\s+/);
     if (!hasExplicitSep && words.length > 2) return null;
-    const tok = words[0].replace(/^[`'"]+|[`'"]+$/g, '').replace(/[.,;:!?)]+$/, '');
+    const tok = stripBalancedWrappersJs(words[0]).replace(/[.,;:!?)]+$/, '');
     if (words.length > 3 && !/[@\d]/.test(tok)) return null;
     if (tok.length < 3 || tok.length > 96) return null;
     if (isValidBuyerEmailJs(tok)) return null;
@@ -3369,8 +3423,8 @@
     return tok;
   }
 
-  function normalizeAndSplitCredentialLinesJs(rawLines) {
-    const lines = [];
+  function normalizeAndSplitCredentialEntriesJs(rawLines) {
+    const entries = [];
     const anyLabelSrc = `(?:${EPIC_EMAIL_LABEL_WORDS_SRC}|${EPIC_PASS_LABEL_WORDS_SRC})`;
     const splitExplicitRe = new RegExp(
       `(\\S)([\\s;,|]+|\\/\\s*)(${anyLabelSrc}${EPIC_PASS_PREPOSITION_SRC}\\s*(?:[:=\\-–—−―→]|->))`,
@@ -3380,6 +3434,17 @@
       `(\\S)([\\s;,|]+)(${anyLabelSrc})(?=\\s+\\S)`,
       'gi'
     );
+    const cyrDomainRe = /([A-Za-z0-9._%+\-]+)@([A-Za-z0-9аеосрхукмтАЕОСРХУКМТ.\-]+\.[A-Za-zаеосрхукмтАЕОСРХУКМТ]{2,})/g;
+    const commaTldRe = new RegExp(
+      `@([A-Za-z0-9\\-]+),(${EPIC_KNOWN_TLDS_SRC})(?=$|[\\s,;:.!?()\\[\\]<>"'])`,
+      'gi'
+    );
+    const spacedDotTldRe = new RegExp(
+      `@([A-Za-z0-9\\-]+)[ \\t]*\\.[ \\t]*(${EPIC_KNOWN_TLDS_SRC})(?=$|[\\s,;:.!?()\\[\\]<>"'])`,
+      'gi'
+    );
+    const gluedPassRe = /(^|.)((?:парол[ьяи]?|пасс+|пас))(?=[A-Za-z0-9!@#$%^&*_])/gi;
+    const gluedEmailRe = /(^|.)((?:почт[аы]?|майл|мэйл|меил|мэил|мыло|логин))(?=[A-Za-z0-9_])/gi;
     const isLabelPreposition = (prefix) => /(?:^|\s)(?:от|для|for|from)$/i.test(prefix);
     const isPureLabelWord = (prefix) => {
       const m = prefix.match(/([^\s/:;=,\-]+)\s*$/);
@@ -3387,14 +3452,24 @@
       return new RegExp(`^${anyLabelSrc}$`, 'i').test(m[1]);
     };
 
-    for (const chunk of rawLines) {
+    for (let chunkIdx = 0; chunkIdx < rawLines.length; chunkIdx++) {
+      const chunk = rawLines[chunkIdx];
       if (typeof chunk !== 'string' || !chunk.trim()) continue;
       const cleaned = chunk
         .replace(EPIC_QUEUE_URL_RE, ' ')
         .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ' ');
       for (const rawLn of cleaned.split(/[\r\n]+/)) {
-        let ln = rawLn.replace(/\s+\d{1,2}:\d{2}(?::\d{2})?$/, '').trim();
+        let ln = rawLn
+          .replace(/\s+\d{1,2}:\d{2}(?::\d{2})?$/, '')
+          .replace(/^(?:[-•*–—>→]+|\d+[.)])\s+(?=\S)/, '')
+          .trim();
         if (!ln) continue;
+        ln = ln.replace(cyrDomainRe, (full, local, dom) => {
+          const mapped = dom.replace(/[аеосрхукмтАЕОСРХУКМТ]/g, (ch) => EPIC_CYR_TO_LAT_DOMAIN_MAP[ch] || ch);
+          return EPIC_KNOWN_EMAIL_DOMAINS.has(mapped.toLowerCase()) ? `${local}@${mapped}` : full;
+        });
+        ln = ln.replace(commaTldRe, '@$1.$2');
+        ln = ln.replace(spacedDotTldRe, '@$1.$2');
         ln = ln.replace(
           /\b([A-Za-z0-9._%+\-]+)([ \t]*)@([ \t]*)([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b/g,
           (full, local, sp1, sp2, domain) => {
@@ -3402,6 +3477,14 @@
             return `${local}@${domain}`;
           }
         );
+        ln = ln.replace(gluedPassRe, (m, prev, label) => {
+          if (prev && /[а-яёА-ЯЁ]/.test(prev)) return m;
+          return prev && /\S/.test(prev) ? `${prev}\n${label}: ` : `${label}: `;
+        });
+        ln = ln.replace(gluedEmailRe, (m, prev, label) => {
+          if (prev && /[а-яёА-ЯЁ]/.test(prev)) return m;
+          return prev && /\S/.test(prev) ? `${prev}\n${label}: ` : `${label}: `;
+        });
         ln = ln.replace(splitExplicitRe, (m, prev, sep, labelPart, offset, str) => {
           const before = str.slice(0, offset + 1);
           if (isLabelPreposition(before)) return m;
@@ -3415,11 +3498,44 @@
         });
         for (const subLn of ln.split('\n')) {
           const trimmed = subLn.trim();
-          if (trimmed) lines.push(trimmed);
+          if (trimmed) entries.push({ text: trimmed, chunkIdx });
         }
       }
     }
-    return lines;
+    return entries;
+  }
+
+  function normalizeAndSplitCredentialLinesJs(rawLines) {
+    return normalizeAndSplitCredentialEntriesJs(rawLines).map((e) => e.text);
+  }
+
+  function extractPasswordTokensFromSentenceJs(line, permissive = false, ignoredSet = null) {
+    if (typeof line !== 'string' || !/\s/.test(line)) return [];
+    const hasCyrillic = /[а-яё]/i.test(line);
+    const hasHint = /(?:^|[\s:.,!?])(?:парол|пас+|новый|новая|правильн|верн|поменял|сменил|попробуй|вот|или|либо|другой|acc|pass(?:word)?|pwd|new|correct|fixed|try|or|here)(?=$|[\s:.,!?])/i.test(line);
+    if (!hasCyrillic && !hasHint) return [];
+
+    const hasNegative = /(?:^|\s)(?:не|нет|not|no|never|dont|don't)(?=$|\s|[:.,!?])/i.test(line);
+    const out = [];
+    for (const rawTok of line.split(/\s+/)) {
+      let tok = stripBalancedWrappersJs(rawTok).replace(/[,;]+$/, '');
+      if (!tok) continue;
+      if (tok.endsWith('.') && !tok.slice(0, -1).includes('.')) {
+        tok = tok.slice(0, -1);
+      }
+      if (!tok || tok.includes('@') || /^https?:\/\//i.test(tok) || isValidUuid(tok)) continue;
+      const strictOk = isCleanPasswordTokenJs(tok, true, ignoredSet);
+      const permissiveOk =
+        permissive &&
+        hasHint &&
+        !hasNegative &&
+        isCleanPasswordTokenJs(tok, false, ignoredSet) &&
+        !EPIC_PASS_CONNECTORS.has(tok.toLowerCase());
+      if (strictOk || permissiveOk) {
+        if (!out.includes(tok)) out.push(tok);
+      }
+    }
+    return out;
   }
 
   function parseCredentialsFromOrderedLines(rawLines, options = {}) {
@@ -3432,6 +3548,7 @@
     }
 
     const permissive = options.permissive === true;
+    const newestFirst = options.newestFirst === true;
     const ignoredSet = buildIgnoredTokenSet(options.ignoredTokens);
     const labelOnlyPassRe = new RegExp(
       `^(?:${EPIC_PASS_LABEL_WORDS_SRC})${EPIC_PASS_PREPOSITION_SRC}\\s*(?:[:=\\-–—−―→]|->)?\\s*$`,
@@ -3456,7 +3573,7 @@
 
     const isAcceptedPassCandidate = (labelWord, hasExplicitSep, rawRest, candTok) => {
       if (!isUsableLabeledPasswordJs(candTok, ignoredSet)) return false;
-      const cleanTok = candTok.replace(/^[`'"]+|[`'"]+$/g, '');
+      const cleanTok = stripBalancedWrappersJs(candTok);
       const isEngLabel = /^(?:pass(?:word)?|pwd|parol)$/i.test(labelWord || '');
       if (!hasExplicitSep) {
         const restWords = String(rawRest || '').trim().split(/\s+/);
@@ -3472,32 +3589,81 @@
       return true;
     };
 
-    const lines = normalizeAndSplitCredentialLinesJs(rawLines);
+    const entries = normalizeAndSplitCredentialEntriesJs(rawLines);
+    const taggedCombos = [];
+    const taggedEmails = [];
+    const taggedPasswords = [];
+    const taggedInvalid = [];
+
+    const pushCombo = (email, password, chunkIdx) => {
+      taggedCombos.push({ email, password: stripBalancedWrappersJs(password), chunkIdx });
+    };
+    const pushEmail = (email, chunkIdx) => {
+      taggedEmails.push({ value: email, chunkIdx });
+    };
+    const pushPassword = (password, chunkIdx) => {
+      taggedPasswords.push({ value: stripBalancedWrappersJs(password), chunkIdx });
+    };
+    const pushInvalid = (login, chunkIdx) => {
+      taggedInvalid.push({ value: login, chunkIdx });
+    };
+
+    const collectAltPasswordsAfterSlice = (textSlice, chunkIdx, pairedEmail = null) => {
+      if (!textSlice) return;
+      const tokens = textSlice.trim().split(/\s+/);
+      let expectAlt = false;
+      for (const rawT of tokens) {
+        const lowRaw = rawT.toLowerCase().replace(/[,;:.!?]+$/, '');
+        if (/^(?:или|либо|or|\/)$/i.test(lowRaw)) {
+          expectAlt = true;
+          continue;
+        }
+        if (expectAlt) {
+          expectAlt = false;
+          const cleanAlt = stripBalancedWrappersJs(rawT).replace(/[,;]+$/, '');
+          if (isCleanPasswordTokenJs(cleanAlt, true, ignoredSet) || (permissive && isCleanPasswordTokenJs(cleanAlt, false, ignoredSet))) {
+            if (pairedEmail) {
+              pushCombo(pairedEmail, cleanAlt, chunkIdx);
+            } else {
+              if (newestFirst && lastEmail) pushCombo(lastEmail, cleanAlt, chunkIdx);
+              pushPassword(cleanAlt, chunkIdx);
+            }
+          }
+        }
+      }
+    };
 
     let pendingEmail = null;
+    let lastEmail = null;
     let pendingPassword = null;
     let expectNextLine = null;
 
-    const handleEmailMatch = (lineText, emailHit) => {
+    const handleEmailMatch = (lineText, emailHit, chunkIdx) => {
       const em = emailHit.email;
-      extraEmails.push(em);
+      pushEmail(em, chunkIdx);
+      lastEmail = em;
       const afterRaw = lineText.slice(emailHit.end);
       const pwInline = afterRaw.match(inlinePassAfterEmailRe);
       if (pwInline && isAcceptedPassCandidate(pwInline[1], Boolean(pwInline[2]), pwInline[3], pwInline[3])) {
-        combos.push({ email: em, password: pwInline[3].trim().replace(/^[`'"]+|[`'"]+$/g, '') });
+        const pwClean = stripBalancedWrappersJs(pwInline[3]);
+        pushCombo(em, pwClean, chunkIdx);
         pendingEmail = null;
         pendingPassword = null;
+        const afterMatchEnd = (pwInline.index || 0) + pwInline[0].length;
+        collectAltPasswordsAfterSlice(afterRaw.slice(afterMatchEnd), chunkIdx, em);
         return;
       }
-      const delimM = afterRaw.match(/^[\s:;|\-,/]+(\S+)/);
+      const delimM = afterRaw.match(/^[\s:;|\-,/–—−=→>]+(\S+)/);
       if (delimM && isCleanPasswordTokenJs(delimM[1], false, ignoredSet)) {
-        combos.push({ email: em, password: delimM[1].trim().replace(/^[`'"]+|[`'"]+$/g, '') });
+        const pwClean = stripBalancedWrappersJs(delimM[1]);
+        pushCombo(em, pwClean, chunkIdx);
         pendingEmail = null;
         pendingPassword = null;
+        collectAltPasswordsAfterSlice(afterRaw.slice(delimM[0].length), chunkIdx, em);
         return;
       }
       if (pendingPassword) {
-        combos.push({ email: em, password: pendingPassword });
+        pushCombo(em, pendingPassword, chunkIdx);
         pendingPassword = null;
         pendingEmail = null;
         return;
@@ -3505,7 +3671,9 @@
       pendingEmail = em;
     };
 
-    for (const line of lines) {
+    for (const entry of entries) {
+      const line = entry.text;
+      const chunkIdx = entry.chunkIdx;
       const startsNewLabel =
         labelOnlyPassRe.test(line) ||
         labelOnlyEmailRe.test(line) ||
@@ -3518,13 +3686,13 @@
       if (expectNextLine === 'password') {
         expectNextLine = null;
         if (isUsableLabeledPasswordJs(line, ignoredSet) && !/\s/.test(line)) {
-          const cand = line.trim().replace(/^[`'"]+|[`'"]+$/g, '');
+          const cand = stripBalancedWrappersJs(line);
           if (pendingEmail) {
-            combos.push({ email: pendingEmail, password: cand });
+            pushCombo(pendingEmail, cand, chunkIdx);
             pendingEmail = null;
             pendingPassword = null;
           } else {
-            extraPasswords.push(cand);
+            pushPassword(cand, chunkIdx);
             pendingPassword = cand;
           }
           continue;
@@ -3535,12 +3703,12 @@
         expectNextLine = null;
         const emailHit = findFirstBuyerEmailInText(line);
         if (emailHit) {
-          handleEmailMatch(line, emailHit);
+          handleEmailMatch(line, emailHit, chunkIdx);
           continue;
         }
         const badLogin = extractInvalidLoginCandidateJs(line, 'логин', true, ignoredSet);
         if (badLogin) {
-          invalidLogins.push(badLogin);
+          pushInvalid(badLogin, chunkIdx);
           continue;
         }
       }
@@ -3563,16 +3731,66 @@
         const firstTok = line.split(/\s+/)[0] || '';
         const isHyphenEmailToken = (!passSep || passSep === '-') && !/\s/.test(firstTok) && isValidBuyerEmailJs(firstTok);
         if (!isHyphenEmailToken) {
-          const cand = passRest.split(/\s+/)[0] || '';
+          const rawTok0 = passRest.split(/\s+/)[0] || '';
+          const cand = stripBalancedWrappersJs(rawTok0);
           if (isAcceptedPassCandidate(passLabelWord, Boolean(passSep), passRest, cand)) {
-            const cleanPw = cand.replace(/^[`'"]+|[`'"]+$/g, '');
-            if (pendingEmail) {
-              combos.push({ email: pendingEmail, password: cleanPw });
+            const pairedEm = pendingEmail;
+            if (pairedEm) {
+              pushCombo(pairedEm, cand, chunkIdx);
               pendingEmail = null;
               pendingPassword = null;
             } else {
-              extraPasswords.push(cleanPw);
-              pendingPassword = cleanPw;
+              if (newestFirst && lastEmail) pushCombo(lastEmail, cand, chunkIdx);
+              pushPassword(cand, chunkIdx);
+              pendingPassword = cand;
+            }
+            collectAltPasswordsAfterSlice(passRest.slice(rawTok0.length), chunkIdx, pairedEm);
+          } else {
+            let skippedConnector = false;
+            let hasNegative = false;
+            let hasHintConnector = false;
+            const kept = [];
+            for (const rawT of passRest.split(/\s+/)) {
+              let tClean = stripBalancedWrappersJs(rawT).replace(/[,;]+$/, '');
+              if (tClean.endsWith('.') && !tClean.slice(0, -1).includes('.')) {
+                tClean = tClean.slice(0, -1);
+              }
+              const tLow = tClean.replace(/[!?]+$/, '').toLowerCase();
+              if (/^(?:не|нет|not|no|never|dont|don't)$/i.test(tLow)) {
+                hasNegative = true;
+                skippedConnector = true;
+                continue;
+              }
+              if (EPIC_PASS_CONNECTORS.has(tLow) || EPIC_QUEUE_FILLER.has(tLow) || /^[а-яё]+$/i.test(tClean)) {
+                if (/^(?:новый|новая|правильный|верный|теперь|поменял|сменил|другой|или|либо|попробуй|вот|pass|new|correct|try|or)$/i.test(tLow)) {
+                  hasHintConnector = true;
+                }
+                skippedConnector = true;
+                continue;
+              }
+              if (tClean) kept.push(tClean);
+            }
+            if (skippedConnector && !hasNegative && kept.length > 0) {
+              const isEngLabel = /^(?:pass(?:word)?|pwd|parol)$/i.test(passLabelWord || '');
+              const pairedEm = pendingEmail;
+              let pairedAny = false;
+              for (const tok of kept) {
+                const strictReq = !(permissive || (kept.length === 1 && !isEngLabel && (hasHintConnector || Boolean(passSep))));
+                if (isCleanPasswordTokenJs(tok, strictReq, ignoredSet)) {
+                  if (pairedEm) {
+                    pushCombo(pairedEm, tok, chunkIdx);
+                    pairedAny = true;
+                  } else {
+                    if (newestFirst && lastEmail) pushCombo(lastEmail, tok, chunkIdx);
+                    pushPassword(tok, chunkIdx);
+                    if (!pendingPassword) pendingPassword = tok;
+                  }
+                }
+              }
+              if (pairedAny) {
+                pendingEmail = null;
+                pendingPassword = null;
+              }
             }
           }
           continue;
@@ -3586,12 +3804,12 @@
         const sub = emailLabelMatch[3];
         const emailHit = findFirstBuyerEmailInText(sub);
         if (emailHit) {
-          handleEmailMatch(sub, emailHit);
+          handleEmailMatch(sub, emailHit, chunkIdx);
           continue;
         }
         const badLogin = extractInvalidLoginCandidateJs(sub, emailLabelWord, hasExplicitSep, ignoredSet);
         if (badLogin) {
-          invalidLogins.push(badLogin);
+          pushInvalid(badLogin, chunkIdx);
           continue;
         }
         if (hasExplicitSep) {
@@ -3601,21 +3819,50 @@
 
       const emailHit = findFirstBuyerEmailInText(line);
       if (emailHit) {
-        handleEmailMatch(line, emailHit);
+        handleEmailMatch(line, emailHit, chunkIdx);
         continue;
       }
 
       if (pendingEmail && isCleanPasswordTokenJs(line, false, ignoredSet)) {
-        combos.push({ email: pendingEmail, password: line.trim().replace(/^[`'"]+|[`'"]+$/g, '') });
+        pushCombo(pendingEmail, stripBalancedWrappersJs(line), chunkIdx);
         pendingEmail = null;
         pendingPassword = null;
         continue;
       }
 
       if (isCleanPasswordTokenJs(line, !permissive, ignoredSet)) {
-        extraPasswords.push(line.trim().replace(/^[`'"]+|[`'"]+$/g, ''));
+        const cleanTok = stripBalancedWrappersJs(line);
+        if (newestFirst && lastEmail) pushCombo(lastEmail, cleanTok, chunkIdx);
+        pushPassword(cleanTok, chunkIdx);
+        continue;
+      }
+
+      if (/\s/.test(line)) {
+        const sentTokens = extractPasswordTokensFromSentenceJs(line, permissive, ignoredSet);
+        for (const sTok of sentTokens) {
+          if (pendingEmail) {
+            pushCombo(pendingEmail, sTok, chunkIdx);
+            pendingEmail = null;
+            pendingPassword = null;
+          } else {
+            if (newestFirst && lastEmail) pushCombo(lastEmail, sTok, chunkIdx);
+            pushPassword(sTok, chunkIdx);
+          }
+        }
       }
     }
+
+    if (newestFirst) {
+      taggedCombos.sort((a, b) => b.chunkIdx - a.chunkIdx);
+      taggedEmails.sort((a, b) => b.chunkIdx - a.chunkIdx);
+      taggedPasswords.sort((a, b) => b.chunkIdx - a.chunkIdx);
+      taggedInvalid.sort((a, b) => b.chunkIdx - a.chunkIdx);
+    }
+
+    for (const c of taggedCombos) combos.push({ email: c.email, password: c.password });
+    for (const e of taggedEmails) extraEmails.push(e.value);
+    for (const p of taggedPasswords) extraPasswords.push(p.value);
+    for (const inv of taggedInvalid) invalidLogins.push(inv.value);
 
     return { combos, extraEmails, extraPasswords, invalidLogins };
   }
@@ -4257,12 +4504,19 @@
   function resolveCurrentChatContextIds(options = {}) {
     const path = window.location.pathname || '';
     const chatMatch = path.match(/^\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-    let chatId = (options.chatIdHint && isValidUuid(options.chatIdHint) ? options.chatIdHint.trim() : null) ||
-      (chatMatch ? chatMatch[1] : null);
-    let dealId = getCurrentDealIdFromUrl();
+    const urlDealId = getCurrentDealIdFromUrl();
+    const hintedChatId = options.chatIdHint && isValidUuid(options.chatIdHint) ? options.chatIdHint.trim() : null;
+    const hintedDealId = options.dealIdHint && isValidUuid(options.dealIdHint) ? options.dealIdHint.trim() : null;
+    const isExternalHint = Boolean(
+      (hintedDealId && (!urlDealId || urlDealId.toLowerCase() !== hintedDealId.toLowerCase())) ||
+      (hintedChatId && (!chatMatch?.[1] || chatMatch[1].toLowerCase() !== hintedChatId.toLowerCase()))
+    );
+
+    let chatId = hintedChatId || (chatMatch ? chatMatch[1] : null);
+    let dealId = hintedDealId || (isExternalHint ? null : urlDealId);
     let buyerUsername = options.buyerUsernameHint ? String(options.buyerUsernameHint).trim() : null;
 
-    if (!dealId) {
+    if (!dealId && !isExternalHint) {
       const scopeRoot = findActiveChatPaneInMain() || document;
       for (const link of scopeRoot.querySelectorAll('a[href*="/deal/"]')) {
         if (link.closest('nav, footer')) continue;
@@ -4289,7 +4543,7 @@
       if (richById?.buyerUsername) buyerUsername = richById.buyerUsername;
     }
 
-    if (!chatId) {
+    if (!chatId && !isExternalHint) {
       for (const link of document.querySelectorAll('a[href*="/chats/"], a[href*="/chat/"]')) {
         if (link.closest('nav, footer')) continue;
         const href = link.getAttribute('href') || link.href || '';
@@ -4317,7 +4571,7 @@
           }
         }
       }
-      if (!buyerUsername) {
+      if (!buyerUsername && !isExternalHint) {
         const activeLink = document.querySelector(`a[href*="${chatId}"]`);
         if (activeLink) {
           const t = (activeLink.innerText || '').trim().split('\n')[0]?.trim();
@@ -4801,9 +5055,17 @@
       extractApolloDataForChat(ctxIds.chatId);
     }
 
-    const onChatOrDealPage = Boolean(
-      (ctxIds.chatId && window.location.pathname.toLowerCase().includes(ctxIds.chatId.toLowerCase())) ||
-      getCurrentDealIdFromUrl()
+    const pathLower = (window.location.pathname || '').toLowerCase();
+    const urlDealId = getCurrentDealIdFromUrl();
+    const hintedChat = options.chatIdHint && isValidUuid(options.chatIdHint) ? options.chatIdHint.trim().toLowerCase() : null;
+    const hintedDeal = options.dealIdHint && isValidUuid(options.dealIdHint) ? options.dealIdHint.trim().toLowerCase() : null;
+    const isExplicitExternal = Boolean(
+      (hintedChat && !pathLower.includes(hintedChat)) ||
+      (hintedDeal && (!urlDealId || urlDealId.toLowerCase() !== hintedDeal))
+    );
+    const onChatOrDealPage = !isExplicitExternal && Boolean(
+      (ctxIds.chatId && pathLower.includes(ctxIds.chatId.toLowerCase())) ||
+      urlDealId
     );
     let domData = onChatOrDealPage
       ? extractActiveChatDomData(ctxIds.chatId, ctxIds.buyerUsername || '')
@@ -4908,7 +5170,7 @@
     }
 
     if (buyerOrderedLines.length > 0) {
-      const fromApiChat = parseCredentialsFromOrderedLines(buyerOrderedLines, parseOpts);
+      const fromApiChat = parseCredentialsFromOrderedLines(buyerOrderedLines, { ...parseOpts, newestFirst: true });
       chatCombos.push(...fromApiChat.combos);
       extraEmails.push(...fromApiChat.extraEmails);
       extraPasswords.push(...fromApiChat.extraPasswords);
@@ -5010,12 +5272,85 @@
       if (typeof requestId !== 'string' || !requestId.trim()) return;
       extractEpicQueueContext({
         chatIdHint: event.data.chatId,
+        dealIdHint: event.data.dealId,
         buyerUsernameHint: event.data.buyerUsernameHint
       })
         .catch((err) => ({ error: err?.message || 'Failed to read chat context.' }))
         .then((payload) => {
           window.postMessage({
             source: 'PLAYEROK_EPIC_QUEUE_CONTEXT_RESULT',
+            requestId,
+            payload
+          }, window.location.origin);
+        });
+      return;
+    }
+
+    if (event.data?.source === 'PLAYEROK_POLL_RECENT_DEALS') {
+      if (event.origin !== window.location.origin) return;
+      const requestId = event.data.requestId;
+      if (typeof requestId !== 'string' || !requestId.trim()) return;
+      (async () => {
+        let pageReq = firstOrdersQuery?.request || null;
+        if (!pageReq) {
+          let payload = null;
+          try {
+            const saved = localStorage.getItem('__pk_orders_query__') || sessionStorage.getItem('__pk_orders_query__');
+            if (saved) {
+              const parsed = JSON.parse(saved);
+              if (parsed?.query && !parsed.query.includes('profileLegacyUser')) {
+                payload = parsed;
+              }
+            }
+          } catch {}
+          if (!payload) {
+            payload = scanApolloClientForOrdersQuery();
+          }
+          if (payload?.query) {
+            pageReq = {
+              url: window.location.origin + '/graphql',
+              method: 'POST',
+              headers: {
+                accept: '*/*',
+                'content-type': 'application/json',
+                'apollo-require-preflight': 'true',
+                'apollographql-client-name': 'web'
+              },
+              credentials: 'include',
+              payload,
+              batchPayload: null,
+              payloadIndex: 0,
+              cursorPath: null,
+              cursorVariable: getCursorVariable(payload)
+            };
+          }
+        }
+        if (!pageReq) return { ok: false, count: 0 };
+        const cursorVar = pageReq.cursorVariable || getCursorVariable(pageReq.payload);
+        const nextReq = buildNextRequest({ ...pageReq, cursorVariable: cursorVar }, null);
+        try {
+          if (nextReq.method === 'POST' && typeof nextReq.init?.body === 'string') {
+            const b = JSON.parse(nextReq.init.body);
+            const op = Array.isArray(b) ? b[pageReq.payloadIndex || 0] : b;
+            if (op?.variables?.pagination && typeof op.variables.pagination === 'object') {
+              if ('after' in op.variables.pagination) op.variables.pagination.after = null;
+              if ('cursor' in op.variables.pagination) op.variables.pagination.cursor = null;
+              nextReq.init.body = JSON.stringify(b);
+            }
+          }
+        } catch {}
+        const resp = await originalFetch.call(window, nextReq.url, nextReq.init);
+        if (!resp.ok) return { ok: false, count: 0, status: resp.status };
+        const data = await resp.json().catch(() => null);
+        const pageData = Array.isArray(data) ? data[pageReq.payloadIndex || 0] : data;
+        const deals = extractDealsAndChats(pageData?.data ?? pageData);
+        if (deals.length > 0) emitDeals(deals, false);
+        return { ok: true, count: deals.length };
+      })()
+        .catch((err) => ({ ok: false, count: 0, error: err?.message || 'Poll failed' }))
+        .then((payload) => {
+          window.postMessage({
+            source: 'PLAYEROK_POLL_RECENT_DEALS_RESULT',
             requestId,
             payload
           }, window.location.origin);

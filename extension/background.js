@@ -25,6 +25,19 @@ let epicWatchBusy = false;
 let cachedChatMessagesQuery = null;
 let cachedSellerIdentity = { id: null, username: null };
 
+const AUTO_AUTH_STATUSES = new Set(['PAID', 'IN_PROGRESS', 'PENDING']);
+const AUTO_AUTH_MAX_ATTEMPTS = 8;
+const AUTO_AUTH_RETRY_MS = 20000;
+const AUTO_AUTH_BACKDATE_GRACE_MS = 2 * 60 * 1000;
+const AUTO_AUTH_MAX_REMEMBERED = 500;
+const AUTO_AUTH_STAGGER_MS = 2500;
+const autoAuthInFlight = new Set();
+const autoAuthAttempts = new Map();
+let autoAuthEnabledCache = false;
+let lastAutoAuthOrderPollAt = 0;
+let activeEpicBuyersList = [];
+let autoAuthSerialChain = Promise.resolve();
+
 const BG_BOT_SELF_PREFIXES = [
   'Неверная почта. Пожалуйста',
   'Неверный пароль. Пожалуйста',
@@ -54,7 +67,7 @@ function ensureKeepaliveAlarm() {
 if (chrome.runtime.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
     ensureKeepaliveAlarm();
-syncEpicWatchAndPoll(false).catch(() => {});
+    syncEpicWatchAndPoll(false).catch(() => {});
     collectPlayerokCookieData()
       .then(({ count, hasNonAnalyticsCookie }) => {
         if (count > 0 && hasNonAnalyticsCookie) {
@@ -72,8 +85,15 @@ syncEpicWatchAndPoll(false).catch(() => {});
 if (chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
     ensureKeepaliveAlarm();
-syncEpicWatchAndPoll(false).catch(() => {});
-    syncEpicWatchAndPoll(false).catch(() => {});
+    if (chrome.storage?.local) {
+      chrome.storage.local.get('autoAuthEnabled', (stored) => {
+        autoAuthEnabledCache = Boolean(stored?.autoAuthEnabled);
+        updateEpicWatchInterval();
+        syncEpicWatchAndPoll(false).catch(() => {});
+      });
+    } else {
+      syncEpicWatchAndPoll(false).catch(() => {});
+    }
   });
 }
 
@@ -117,7 +137,15 @@ if (chrome.cookies?.onChanged) {
 }
 
 ensureKeepaliveAlarm();
-syncEpicWatchAndPoll(false).catch(() => {});
+if (chrome.storage?.local) {
+  chrome.storage.local.get('autoAuthEnabled', (stored) => {
+    autoAuthEnabledCache = Boolean(stored?.autoAuthEnabled);
+    updateEpicWatchInterval();
+    syncEpicWatchAndPoll(false).catch(() => {});
+  });
+} else {
+  syncEpicWatchAndPoll(false).catch(() => {});
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'LEDGER_PLAYEROK_PRESENCE_SCAN') {
@@ -213,6 +241,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then(sendResponse)
       .catch((err) => {
         sendResponse({ ok: false, error: err?.message || 'Could not reach epic_manager.py on 127.0.0.1:48123.' });
+      });
+    return true;
+  }
+  if (message?.type === 'SET_AUTO_AUTH') {
+    setAutoAuthEnabled(message.enabled, { fromManager: message.fromManager === true })
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({ ok: false, error: err?.message || 'Failed to update Auto-Auth state.' });
       });
     return true;
   }
@@ -367,10 +403,150 @@ async function sendPlayerokMessages(recipients, message) {
   }
 }
 
+async function setAutoAuthEnabled(enabled, options = {}) {
+  const next = Boolean(enabled);
+  autoAuthEnabledCache = next;
+  if (chrome.storage?.local) {
+    if (next) {
+      const stored = await chrome.storage.local.get(['loggedDeals', 'autoAuthKnownDeals']);
+      const known =
+        stored.autoAuthKnownDeals && typeof stored.autoAuthKnownDeals === 'object'
+          ? { ...stored.autoAuthKnownDeals }
+          : {};
+      const now = Date.now();
+      for (const dealId of Object.keys(stored.loggedDeals || {})) {
+        if (dealId && !known[dealId]) {
+          known[dealId] = now;
+        }
+      }
+      await chrome.storage.local.set({
+        autoAuthEnabled: true,
+        autoAuthEnabledAt: now,
+        autoAuthKnownDeals: known
+      });
+    } else {
+      await chrome.storage.local.set({ autoAuthEnabled: false });
+    }
+  }
+  updateEpicWatchInterval();
+  if (!options.fromManager) {
+    callEpicManager('/api/auto-auth-state', {
+      method: 'POST',
+      body: { enabled: autoAuthEnabledCache }
+    }).catch(() => {});
+  }
+  return { ok: true, enabled: autoAuthEnabledCache };
+}
+
+async function maybeAutoAuthenticateDeals(deals, tabId) {
+  if (!Array.isArray(deals) || deals.length === 0) return;
+  const stored = await chrome.storage.local.get([
+    'autoAuthEnabled',
+    'autoAuthEnabledAt',
+    'autoAuthedDeals',
+    'autoAuthKnownDeals'
+  ]);
+  autoAuthEnabledCache = Boolean(stored.autoAuthEnabled);
+  if (!stored.autoAuthEnabled) return;
+  const enabledAt = Number(stored.autoAuthEnabledAt) || Date.now();
+  const done = stored.autoAuthedDeals && typeof stored.autoAuthedDeals === 'object' ? stored.autoAuthedDeals : {};
+  const known = stored.autoAuthKnownDeals && typeof stored.autoAuthKnownDeals === 'object' ? stored.autoAuthKnownDeals : {};
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const now = Date.now();
+
+  for (const deal of deals) {
+    const dealId = deal?.id ? String(deal.id) : '';
+    if (!dealId || done[dealId] || known[dealId] || autoAuthInFlight.has(dealId)) continue;
+    if (deal?.hasRealTimestamp === false) continue;
+    if (!AUTO_AUTH_STATUSES.has(String(deal.status || '').toUpperCase())) continue;
+    const chatId = typeof deal.chatId === 'string' ? deal.chatId.trim() : '';
+    const buyer = typeof deal.buyerUsername === 'string' ? deal.buyerUsername.trim() : '';
+    if (!uuidRe.test(chatId) || !buyer || buyer.toLowerCase() === 'buyer') continue;
+
+    const alreadyOpen = activeEpicBuyersList.some((active) => {
+      if (!active) return false;
+      if (active.dealId && String(active.dealId).toLowerCase() === dealId.toLowerCase()) return true;
+      if (active.chatId && String(active.chatId).toLowerCase() === chatId.toLowerCase()) return true;
+      const activeUser = String(active.buyerUsername || active.buyer || '').trim().toLowerCase();
+      return Boolean(activeUser && activeUser === buyer.toLowerCase());
+    });
+    if (alreadyOpen) continue;
+
+    const createdMs = Date.parse(deal.timestamp || '');
+    if (!Number.isFinite(createdMs) || createdMs < enabledAt - AUTO_AUTH_BACKDATE_GRACE_MS) continue;
+
+    const attempt = autoAuthAttempts.get(dealId) || { count: 0, lastAt: 0 };
+    if (attempt.count >= AUTO_AUTH_MAX_ATTEMPTS || now - attempt.lastAt < AUTO_AUTH_RETRY_MS) continue;
+    autoAuthAttempts.set(dealId, { count: attempt.count + 1, lastAt: now });
+
+    autoAuthInFlight.add(dealId);
+    autoAuthSerialChain = autoAuthSerialChain
+      .then(async () => {
+        try {
+          await autoAuthenticateDeal(deal, chatId, buyer, tabId);
+        } catch (err) {
+          console.warn('[Playerok Bridge] Auto-authenticate failed:', err);
+        } finally {
+          autoAuthInFlight.delete(dealId);
+        }
+        await new Promise((r) => setTimeout(r, AUTO_AUTH_STAGGER_MS));
+      })
+      .catch(() => {
+        autoAuthInFlight.delete(dealId);
+      });
+  }
+}
+
+async function autoAuthenticateDeal(deal, chatId, buyer, preferredTabId) {
+  const tabs = await getCandidatePlayerokTabs(preferredTabId);
+  let context = null;
+  let usedTabId = null;
+  for (const tab of tabs) {
+    try {
+      const ctx = await chrome.tabs.sendMessage(tab.id, {
+        type: 'EXTRACT_EPIC_QUEUE_CONTEXT',
+        chatId,
+        dealId: String(deal.id),
+        buyerUsernameHint: buyer
+      });
+      if (ctx && !ctx.error) {
+        context = ctx;
+        usedTabId = tab.id;
+        break;
+      }
+    } catch {}
+  }
+  if (!context) return false;
+
+  context.chatId = context.chatId || chatId;
+  context.dealId = context.dealId || String(deal.id);
+  if (!context.buyerUsername || String(context.buyerUsername).toLowerCase() === 'buyer') {
+    context.buyerUsername = buyer;
+  }
+
+  const res = await queueBuyerInEpicManager(context, usedTabId);
+  if (!res?.ok) return false;
+
+  const { autoAuthedDeals = {} } = await chrome.storage.local.get('autoAuthedDeals');
+  autoAuthedDeals[String(deal.id)] = Date.now();
+  const keys = Object.keys(autoAuthedDeals);
+  if (keys.length > AUTO_AUTH_MAX_REMEMBERED) {
+    keys
+      .sort((a, b) => autoAuthedDeals[a] - autoAuthedDeals[b])
+      .slice(0, keys.length - AUTO_AUTH_MAX_REMEMBERED)
+      .forEach((k) => delete autoAuthedDeals[k]);
+  }
+  await chrome.storage.local.set({ autoAuthedDeals });
+  console.log('[Playerok Bridge] Auto-authenticate started for buyer', buyer);
+  return true;
+}
+
 async function processDealsPayload(deals, tabId, forceSync) {
   if (!Array.isArray(deals)) {
     return { accepted: 0, alreadyLogged: 0, missingCostPreset: 0, skipped: 0, failed: 0, error: 'Invalid order batch' };
   }
+
+  maybeAutoAuthenticateDeals(deals, tabId).catch(() => {});
 
   const { loggedDeals = {} } = await chrome.storage.local.get('loggedDeals');
   const result = { accepted: 0, repaired: 0, alreadyLogged: 0, missingCostPreset: 0, skipped: 0, failed: 0 };
@@ -814,7 +990,11 @@ async function getBestPlayerokTab(preferredTabId = null) {
 }
 
 function updateEpicWatchInterval() {
-  const shouldWatch = watchedChatsById.size > 0 || activeEpicBuyersCount > 0 || hasPendingEpicWork;
+  const shouldWatch =
+    watchedChatsById.size > 0 ||
+    activeEpicBuyersCount > 0 ||
+    hasPendingEpicWork ||
+    autoAuthEnabledCache;
   if (shouldWatch && !epicWatchTimer) {
     epicWatchTimer = setInterval(() => {
       syncEpicWatchAndPoll(false).catch(() => {});
@@ -1227,12 +1407,31 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
     if (!health || !health.ok || !health.data?.ok) {
       watchedChatsById.clear();
       activeEpicBuyersCount = 0;
+      activeEpicBuyersList = [];
       hasPendingEpicWork = false;
       updateEpicWatchInterval();
       return;
     }
 
-    activeEpicBuyersCount = Array.isArray(health.data.activeBuyers) ? health.data.activeBuyers.length : 0;
+    activeEpicBuyersList = Array.isArray(health.data.activeBuyers) ? health.data.activeBuyers : [];
+    activeEpicBuyersCount = activeEpicBuyersList.length;
+
+    if (typeof health.data.pendingAutoAuth === 'boolean') {
+      await setAutoAuthEnabled(health.data.pendingAutoAuth, { fromManager: true });
+      await callEpicManager('/api/auto-auth-state', {
+        method: 'POST',
+        body: { enabled: autoAuthEnabledCache, ackPending: true }
+      }).catch(() => {});
+    } else if (
+      typeof health.data.autoAuthEnabled === 'boolean' &&
+      health.data.autoAuthEnabled !== autoAuthEnabledCache
+    ) {
+      callEpicManager('/api/auto-auth-state', {
+        method: 'POST',
+        body: { enabled: autoAuthEnabledCache }
+      }).catch(() => {});
+    }
+
     watchedChatsById.clear();
     for (const item of health.data.watchedChats || []) {
       if (item?.chatId) {
@@ -1251,12 +1450,23 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
 
     const nowMs = Date.now();
     const shouldPollChats = !skipMessagePoll && watchedChatsById.size > 0 && nowMs - lastEpicChatPollAt >= 4000;
-    if (outbox.length === 0 && !shouldPollChats) {
+    const shouldPollRecentDeals = !skipMessagePoll && autoAuthEnabledCache && nowMs - lastAutoAuthOrderPollAt >= 15000;
+    if (outbox.length === 0 && !shouldPollChats && !shouldPollRecentDeals) {
       return;
     }
 
     const tabs = await getCandidatePlayerokTabs();
     const primaryTab = tabs[0] || null;
+
+    if (shouldPollRecentDeals) {
+      lastAutoAuthOrderPollAt = nowMs;
+      if (primaryTab?.id !== undefined) {
+        chrome.tabs.sendMessage(primaryTab.id, {
+          type: 'POLL_RECENT_PLAYEROK_DEALS',
+          requestId: crypto.randomUUID()
+        }).catch(() => {});
+      }
+    }
 
     for (const outItem of outbox) {
       if (!outItem?.id || !outItem?.chatId || !outItem?.text) continue;

@@ -3,6 +3,7 @@ from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -55,6 +56,10 @@ LEDGER_BASE_URL = os.environ.get("LEDGER_BASE_URL", "https://ledger-one-gules.ve
 SESSION_META_FILENAME = ".epic_session_meta.json"
 COMPLETED_REAP_INTERVAL_SEC = 12.0
 MANUAL_REAP_GRACE_SEC = 60.0
+MAX_AUTO_PW_ATTEMPTS_PER_WAVE = 3
+MAX_AUTO_EMAIL_ATTEMPTS_PER_WAVE = 3
+PW_RETRY_COOLDOWNS = (4.5, 8.0, 12.0)
+EMAIL_RETRY_COOLDOWN_RANGE = (3.5, 5.5)
 
 MSG_WRONG_EMAIL = (
     "Неверная почта. Пожалуйста, проверьте и отправьте правильную почту от Epic Games."
@@ -155,6 +160,33 @@ NON_LOGIN_WORDS = {
     "nintendo", "account", "reset", "change", "here", "none", "null",
 }
 
+PRODUCT_NOISE_WORDS = {
+    "vbucks", "v-bucks", "vbuck", "v-buck", "fortnite", "epicgames", "playstation",
+    "psn", "xbox", "nintendo", "steam", "playerok", "battlepass", "iphone", "android",
+    "google", "apple", "yandex", "rambler", "outlook", "icloud", "gmail", "mail",
+    "telegram", "discord", "support", "admin", "moderator", "account", "login",
+    "password", "email", "authenticator", "microsoft", "windows", "samsung",
+    "xiaomi", "huawei", "redmi", "poco",
+}
+
+KNOWN_EMAIL_DOMAINS = {
+    "gmail.com", "mail.ru", "yandex.ru", "ya.ru", "icloud.com", "outlook.com",
+    "hotmail.com", "live.com", "rambler.ru", "bk.ru", "inbox.ru", "list.ru",
+    "yahoo.com", "proton.me", "protonmail.com",
+}
+KNOWN_TLDS_SRC = r"(?:com|ru|net|org|ua|by|kz|me|io|co|uk|de|fr|pl|info|xyz|pro|gg|tv|su|biz|eu)"
+CYR_TO_LAT_DOMAIN_MAP = str.maketrans(
+    "аеосрхукмтАЕОСРХУКМТ",
+    "aeocpxykmtAEOCPXYKMT",
+)
+PASS_CONNECTORS = {
+    "мой", "моя", "новый", "новая", "вот", "это", "этот", "эта", "от", "на", "для",
+    "поменял", "поменяла", "сменил", "сменила", "такой", "теперь", "правильный",
+    "верный", "другой", "тоже", "или", "либо", "попробуй", "попробуйте", "забыл",
+    "забыла", "сорри", "сори", "ой", "акка", "аккаунта", "эпика", "почты",
+    "is", "my", "new", "the", "here", "try", "or", "now", "changed", "to",
+}
+
 EMAIL_LABEL_WORDS_SRC = r"(?:почт[аы]?|майл|мэйл|меил|мэил|мыло|е-?м[еэ]йл|и-?м[еэ]йл|e-?mail|mail|логин|лог|login)"
 PASS_LABEL_WORDS_SRC = r"(?:парол[ьяи]?|пасс?ворд|pass(?:word)?|pwd|пасс+|пас|parol)"
 PASS_PREPOSITION_SRC = r"(?:\s+(?:от|для|for)\s+(?:почт[аы]?|майл[а]?|акк(?:аунт)?[а]?|эпик[а]?|e-?mail|mail|epic))?"
@@ -191,14 +223,46 @@ _SPLIT_SPACE_INLINE_RE = re.compile(
 _SPACED_AT_EMAIL_RE = re.compile(
     r"\b([A-Za-z0-9._%+\-]+)([ \t]*)@([ \t]*)([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b"
 )
+_CYR_DOMAIN_RE = re.compile(
+    r"([A-Za-z0-9._%+\-]+)@([A-Za-z0-9аеосрхукмтАЕОСРХУКМТ.\-]+\.[A-Za-zаеосрхукмтАЕОСРХУКМТ]{2,})"
+)
+_COMMA_TLD_RE = re.compile(
+    rf"@([A-Za-z0-9\-]+),({KNOWN_TLDS_SRC})(?=$|[\s,;:.!?()\[\]<>\"'])",
+    re.IGNORECASE,
+)
+_SPACED_DOT_TLD_RE = re.compile(
+    rf"@([A-Za-z0-9\-]+)[ \t]*\.[ \t]*({KNOWN_TLDS_SRC})(?=$|[\s,;:.!?()\[\]<>\"'])",
+    re.IGNORECASE,
+)
+_GLUED_PASS_RE = re.compile(r"(^|.)((?:парол[ьяи]?|пасс+|пас))(?=[A-Za-z0-9!@#$%^&*_])", re.IGNORECASE)
+_GLUED_EMAIL_RE = re.compile(r"(^|.)((?:почт[аы]?|майл|мэйл|меил|мэил|мыло|логин))(?=[A-Za-z0-9_])", re.IGNORECASE)
 _PREPOSITION_BEFORE_SPLIT_RE = re.compile(r"(?:^|\s)(?:от|для|for|from)$", re.IGNORECASE)
 _PURE_LABEL_TAIL_RE = re.compile(rf"([^\s/:;=,\-]+)\s*$")
 _TRAILING_BUBBLE_TIME_RE = re.compile(r"\s+\d{1,2}:\d{2}(?::\d{2})?$")
+_BULLET_PREFIX_RE = re.compile(r"^(?:[-•*–—>→]+|\d+[.)])\s+(?=\S)")
 _INVALID_LOGIN_CHARS_RE = re.compile(r"^[A-Za-z0-9._%+\-@]+$")
 
 
+def _strip_balanced_wrappers(raw):
+    s = str(raw or "").strip()
+    pairs = (("(", ")"), ("[", "]"), ("{", "}"), ("<", ">"), ("«", "»"), ("“", "”"), ("‘", "’"), ('"', '"'), ("'", "'"), ("`", "`"))
+    for _ in range(4):
+        changed = False
+        for op, cl in pairs:
+            if len(s) >= 2 and s.startswith(op) and s.endswith(cl):
+                s = s[len(op) : len(s) - len(cl)].strip()
+                changed = True
+        stripped_q = s.strip("`'\"«»“”‘’").strip()
+        if stripped_q != s:
+            s = stripped_q
+            changed = True
+        if not changed:
+            break
+    return s
+
+
 def _clean_email_token(raw_email):
-    return str(raw_email or "").strip().rstrip(".,;:!?)")
+    return _strip_balanced_wrappers(raw_email).rstrip(".,;:!?)]»>")
 
 
 def _is_valid_buyer_email(email):
@@ -250,7 +314,7 @@ def load_webhook_secret():
 def is_clean_password_token(token, strict_standalone=False, ignored_tokens=None):
     if not isinstance(token, str):
         return False
-    t = token.strip().strip("`'\"")
+    t = _strip_balanced_wrappers(token)
     min_len = 6 if strict_standalone else 5
     if len(t) < min_len or len(t) > 96:
         return False
@@ -267,7 +331,7 @@ def is_clean_password_token(token, strict_standalone=False, ignored_tokens=None)
     if re.search(r"[₽$€]", t) or re.fullmatch(r"\d+(?:[.,]\d+)?(?:руб\.?|rub|usd)", t, re.IGNORECASE):
         return False
     low_clean = t.lower().rstrip(".,!?:;")
-    if low_clean in FILLER_WORDS:
+    if low_clean in FILLER_WORDS or low_clean in PRODUCT_NOISE_WORDS:
         return False
     if ignored_tokens:
         ignored_low = {str(x).strip().lower() for x in ignored_tokens if x and str(x).strip()}
@@ -305,7 +369,7 @@ def extract_2fa_code(text):
 
 
 def _is_usable_labeled_password(cand, ignored_tokens=None):
-    c = str(cand or "").strip().strip("`'\"")
+    c = _strip_balanced_wrappers(cand)
     if len(c) < 4 or len(c) > 96 or any(ch.isspace() for ch in c):
         return False
     if EMAIL_REGEX.fullmatch(c):
@@ -335,7 +399,7 @@ def _extract_invalid_login_candidate(raw_rest, label_word, has_explicit_sep, ign
     words = trimmed.split()
     if not has_explicit_sep and len(words) > 2:
         return None
-    tok = words[0].strip("`'\"").rstrip(".,;:!?)")
+    tok = _strip_balanced_wrappers(words[0]).rstrip(".,;:!?)")
     if len(words) > 3 and not re.search(r"[@\d]", tok):
         return None
     if len(tok) < 3 or len(tok) > 96:
@@ -370,6 +434,21 @@ def _normalize_and_split_credential_lines(text):
     cleaned = UUID_REGEX.sub(" ", cleaned)
     lines = []
 
+    def _sub_cyr_domain(match):
+        local, dom = match.groups()
+        mapped = dom.translate(CYR_TO_LAT_DOMAIN_MAP)
+        if mapped.lower() in KNOWN_EMAIL_DOMAINS:
+            return f"{local}@{mapped}"
+        return match.group(0)
+
+    def _sub_glued(match):
+        prev, label = match.groups()
+        if prev and re.match(r"[а-яёА-ЯЁ]", prev):
+            return match.group(0)
+        if prev and not prev.isspace():
+            return f"{prev}\n{label}: "
+        return f"{label}: "
+
     def _sub_explicit(match):
         before = match.string[: match.start() + 1]
         if _PREPOSITION_BEFORE_SPLIT_RE.search(before):
@@ -394,9 +473,15 @@ def _normalize_and_split_credential_lines(text):
 
     for raw_ln in re.split(r"[\r\n]+", cleaned):
         ln = _TRAILING_BUBBLE_TIME_RE.sub("", raw_ln).strip()
+        ln = _BULLET_PREFIX_RE.sub("", ln).strip()
         if not ln:
             continue
+        ln = _CYR_DOMAIN_RE.sub(_sub_cyr_domain, ln)
+        ln = _COMMA_TLD_RE.sub(r"@\1.\2", ln)
+        ln = _SPACED_DOT_TLD_RE.sub(r"@\1.\2", ln)
         ln = _SPACED_AT_EMAIL_RE.sub(_sub_spaced_at, ln)
+        ln = _GLUED_PASS_RE.sub(_sub_glued, ln)
+        ln = _GLUED_EMAIL_RE.sub(_sub_glued, ln)
         ln = _SPLIT_EXPLICIT_INLINE_RE.sub(_sub_explicit, ln)
         ln = _SPLIT_SPACE_INLINE_RE.sub(_sub_space, ln)
         for sub_ln in ln.split("\n"):
@@ -406,10 +491,46 @@ def _normalize_and_split_credential_lines(text):
     return lines
 
 
+def _extract_password_tokens_from_sentence(line, permissive=False, ignored_tokens=None):
+    if not isinstance(line, str) or not any(ch.isspace() for ch in line):
+        return []
+    has_cyrillic = bool(re.search(r"[а-яё]", line, re.IGNORECASE))
+    has_hint = bool(
+        re.search(
+            r"(?:^|[\s:.,!?])(?:парол|пас+|новый|новая|правильн|верн|поменял|сменил|попробуй|вот|или|либо|другой|acc|pass(?:word)?|pwd|new|correct|fixed|try|or|here)(?=$|[\s:.,!?])",
+            line,
+            re.IGNORECASE,
+        )
+    )
+    if not has_cyrillic and not has_hint:
+        return []
+    has_negative = bool(re.search(r"(?:^|\s)(?:не|нет|not|no|never|dont|don't)(?=$|\s|[:.,!?])", line, re.IGNORECASE))
+    out = []
+    for raw_tok in line.split():
+        tok = _strip_balanced_wrappers(raw_tok).rstrip(",;")
+        if not tok:
+            continue
+        if tok.endswith(".") and "." not in tok[:-1]:
+            tok = tok[:-1]
+        if not tok or "@" in tok or URL_REGEX.match(tok) or UUID_REGEX.match(tok):
+            continue
+        strict_ok = is_clean_password_token(tok, strict_standalone=True, ignored_tokens=ignored_tokens)
+        permissive_ok = (
+            permissive
+            and has_hint
+            and not has_negative
+            and is_clean_password_token(tok, strict_standalone=False, ignored_tokens=ignored_tokens)
+            and tok.lower() not in PASS_CONNECTORS
+        )
+        if (strict_ok or permissive_ok) and tok not in out:
+            out.append(tok)
+    return out
+
+
 def _is_accepted_pass_candidate(label_word, has_explicit_sep, raw_rest, cand_tok, ignored_tokens=None):
     if not _is_usable_labeled_password(cand_tok, ignored_tokens=ignored_tokens):
         return False
-    clean_tok = cand_tok.strip("`'\"")
+    clean_tok = _strip_balanced_wrappers(cand_tok)
     is_eng = bool(re.fullmatch(r"pass(?:word)?|pwd|parol", str(label_word or ""), re.IGNORECASE))
     if not has_explicit_sep:
         rest_words = str(raw_rest or "").strip().split()
@@ -438,6 +559,26 @@ def parse_chat_message_for_credentials_ex(text, permissive=False, ignored_tokens
     pending_password = None
     expect_next_line = None
 
+    def _collect_alt_passwords(text_slice, paired_email=None):
+        if not text_slice:
+            return
+        expect_alt = False
+        for raw_t in text_slice.strip().split():
+            low_raw = raw_t.lower().rstrip(",;:.!?")
+            if re.fullmatch(r"или|либо|or|/", low_raw):
+                expect_alt = True
+                continue
+            if expect_alt:
+                expect_alt = False
+                clean_alt = _strip_balanced_wrappers(raw_t).rstrip(",;")
+                if is_clean_password_token(clean_alt, strict_standalone=True, ignored_tokens=ignored_tokens) or (
+                    permissive and is_clean_password_token(clean_alt, strict_standalone=False, ignored_tokens=ignored_tokens)
+                ):
+                    if paired_email:
+                        combos.append((paired_email, clean_alt))
+                    else:
+                        extra_passwords.append(clean_alt)
+
     def _handle_email_match(line_text, m_email):
         nonlocal pending_email, pending_password
         em = _clean_email_token(m_email.group(0))
@@ -451,15 +592,17 @@ def parse_chat_message_for_credentials_ex(text, permissive=False, ignored_tokens
             pw_inline.group(3),
             ignored_tokens=ignored_tokens,
         ):
-            combos.append((em, pw_inline.group(3).strip().strip("`'\"")))
+            combos.append((em, _strip_balanced_wrappers(pw_inline.group(3))))
             pending_email = None
             pending_password = None
+            _collect_alt_passwords(after_raw[pw_inline.end():], paired_email=em)
             return
-        delim_m = re.match(r"^[\s:;|\-,/]+(\S+)", after_raw)
+        delim_m = re.match(r"^[\s:;|\-,/–—−=→>]+(\S+)", after_raw)
         if delim_m and is_clean_password_token(delim_m.group(1), strict_standalone=False, ignored_tokens=ignored_tokens):
-            combos.append((em, delim_m.group(1).strip().strip("`'\"")))
+            combos.append((em, _strip_balanced_wrappers(delim_m.group(1))))
             pending_email = None
             pending_password = None
+            _collect_alt_passwords(after_raw[delim_m.end():], paired_email=em)
             return
         if pending_password:
             combos.append((em, pending_password))
@@ -481,7 +624,7 @@ def parse_chat_message_for_credentials_ex(text, permissive=False, ignored_tokens
         if expect_next_line == "password":
             expect_next_line = None
             if _is_usable_labeled_password(line, ignored_tokens=ignored_tokens) and not any(ch.isspace() for ch in line.strip()):
-                cand = line.strip().strip("`'\"")
+                cand = _strip_balanced_wrappers(line)
                 if pending_email:
                     combos.append((pending_email, cand))
                     pending_email = None
@@ -518,7 +661,8 @@ def parse_chat_message_for_credentials_ex(text, permissive=False, ignored_tokens
             first_tok = line.split()[0] if line.split() else ""
             is_hyphen_email_token = (not pass_sep or pass_sep == "-") and _is_valid_buyer_email(first_tok)
             if not is_hyphen_email_token:
-                cand = pass_rest.split()[0] if pass_rest else ""
+                raw_tok0 = pass_rest.split()[0] if pass_rest else ""
+                cand = _strip_balanced_wrappers(raw_tok0)
                 if _is_accepted_pass_candidate(
                     pass_label_word,
                     bool(pass_sep),
@@ -526,14 +670,56 @@ def parse_chat_message_for_credentials_ex(text, permissive=False, ignored_tokens
                     cand,
                     ignored_tokens=ignored_tokens,
                 ):
-                    clean_pw = cand.strip("`'\"")
-                    if pending_email:
-                        combos.append((pending_email, clean_pw))
+                    paired_em = pending_email
+                    if paired_em:
+                        combos.append((paired_em, cand))
                         pending_email = None
                         pending_password = None
                     else:
-                        extra_passwords.append(clean_pw)
-                        pending_password = clean_pw
+                        extra_passwords.append(cand)
+                        pending_password = cand
+                    _collect_alt_passwords(pass_rest[len(raw_tok0):], paired_email=paired_em)
+                else:
+                    skipped_connector = False
+                    has_negative = False
+                    has_hint_connector = False
+                    kept = []
+                    for raw_t in pass_rest.split():
+                        t_clean = _strip_balanced_wrappers(raw_t).rstrip(",;")
+                        if t_clean.endswith(".") and "." not in t_clean[:-1]:
+                            t_clean = t_clean[:-1]
+                        t_low = t_clean.rstrip("!?").lower()
+                        if re.fullmatch(r"не|нет|not|no|never|dont|don't", t_low):
+                            has_negative = True
+                            skipped_connector = True
+                            continue
+                        if t_low in PASS_CONNECTORS or t_low in FILLER_WORDS or re.fullmatch(r"[а-яё]+", t_clean, re.IGNORECASE):
+                            if re.fullmatch(
+                                r"новый|новая|правильный|верный|теперь|поменял|сменил|другой|или|либо|попробуй|вот|pass|new|correct|try|or",
+                                t_low,
+                            ):
+                                has_hint_connector = True
+                            skipped_connector = True
+                            continue
+                        if t_clean:
+                            kept.append(t_clean)
+                    if skipped_connector and not has_negative and kept:
+                        is_eng_label = bool(re.fullmatch(r"pass(?:word)?|pwd|parol", str(pass_label_word or ""), re.IGNORECASE))
+                        paired_em = pending_email
+                        paired_any = False
+                        for tok in kept:
+                            strict_req = not (permissive or (len(kept) == 1 and not is_eng_label and (has_hint_connector or bool(pass_sep))))
+                            if is_clean_password_token(tok, strict_standalone=strict_req, ignored_tokens=ignored_tokens):
+                                if paired_em:
+                                    combos.append((paired_em, tok))
+                                    paired_any = True
+                                else:
+                                    extra_passwords.append(tok)
+                                    if not pending_password:
+                                        pending_password = tok
+                        if paired_any:
+                            pending_email = None
+                            pending_password = None
                 continue
 
         email_label_match = EMAIL_LABEL_RE.match(line)
@@ -563,13 +749,23 @@ def parse_chat_message_for_credentials_ex(text, permissive=False, ignored_tokens
             continue
 
         if pending_email and is_clean_password_token(line, strict_standalone=False, ignored_tokens=ignored_tokens):
-            combos.append((pending_email, line.strip().strip("`'\"")))
+            combos.append((pending_email, _strip_balanced_wrappers(line)))
             pending_email = None
             pending_password = None
             continue
 
         if is_clean_password_token(line, strict_standalone=(not permissive), ignored_tokens=ignored_tokens):
-            extra_passwords.append(line.strip().strip("`'\""))
+            extra_passwords.append(_strip_balanced_wrappers(line))
+            continue
+
+        if any(ch.isspace() for ch in line):
+            for s_tok in _extract_password_tokens_from_sentence(line, permissive=permissive, ignored_tokens=ignored_tokens):
+                if pending_email:
+                    combos.append((pending_email, s_tok))
+                    pending_email = None
+                    pending_password = None
+                else:
+                    extra_passwords.append(s_tok)
 
     # Deduplicate while preserving order
     seen_c = set()
@@ -1033,25 +1229,31 @@ class CDPClient:
             try {{ el.focus(); }} catch (_) {{}}
             const r = el.getBoundingClientRect();
             if (!r || r.width <= 0 || r.height <= 0) return null;
-            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+            return {{ left: r.left, top: r.top, width: r.width, height: r.height }};
             """
         )
         if not rect:
             return False
-        x = float(rect["x"])
-        y = float(rect["y"])
+        if "left" in rect and "width" in rect and "top" in rect and "height" in rect:
+            x = float(rect["left"]) + float(rect["width"]) * random.uniform(0.35, 0.65)
+            y = float(rect["top"]) + float(rect["height"]) * random.uniform(0.35, 0.65)
+        else:
+            x = float(rect["x"])
+            y = float(rect["y"])
         needs_js_fallback = False
         try:
             self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+            time.sleep(random.uniform(0.06, 0.13))
             self.call(
                 "Input.dispatchMouseEvent",
                 {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
             )
+            time.sleep(random.uniform(0.04, 0.09))
             self.call(
                 "Input.dispatchMouseEvent",
                 {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
             )
-            time.sleep(0.06)
+            time.sleep(random.uniform(0.06, 0.12))
             click_state = self.eval_js("return window.__epicClickState || 'navigated';")
             needs_js_fallback = click_state == "armed"
         except Exception:
@@ -1073,24 +1275,31 @@ class CDPClient:
             el.scrollIntoView({{ block: 'center', inline: 'center' }});
             el.focus();
             const r = el.getBoundingClientRect();
-            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+            if (!r || r.width <= 0 || r.height <= 0) return null;
+            return {{ left: r.left, top: r.top, width: r.width, height: r.height }};
             """
         )
         if not rect:
             return False
         try:
-            x = float(rect["x"])
-            y = float(rect["y"])
+            if "left" in rect and "width" in rect and "top" in rect and "height" in rect:
+                x = float(rect["left"]) + float(rect["width"]) * random.uniform(0.35, 0.65)
+                y = float(rect["top"]) + float(rect["height"]) * random.uniform(0.35, 0.65)
+            else:
+                x = float(rect["x"])
+                y = float(rect["y"])
             self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+            time.sleep(random.uniform(0.05, 0.11))
             self.call(
                 "Input.dispatchMouseEvent",
                 {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
             )
+            time.sleep(random.uniform(0.04, 0.08))
             self.call(
                 "Input.dispatchMouseEvent",
                 {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
             )
-            time.sleep(0.08)
+            time.sleep(random.uniform(0.10, 0.18))
             # Ctrl+A + Backspace to clear cleanly
             self.call(
                 "Input.dispatchKeyEvent",
@@ -1100,6 +1309,7 @@ class CDPClient:
                 "Input.dispatchKeyEvent",
                 {"type": "keyUp", "modifiers": 2, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65},
             )
+            time.sleep(random.uniform(0.04, 0.08))
             self.call(
                 "Input.dispatchKeyEvent",
                 {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8},
@@ -1127,9 +1337,13 @@ class CDPClient:
             }}
             """
         )
-        time.sleep(0.05)
-        self.call("Input.insertText", {"text": value})
-        time.sleep(0.1)
+        time.sleep(random.uniform(0.08, 0.16))
+        for idx, ch in enumerate(str(value or "")):
+            self.call("Input.insertText", {"text": ch})
+            time.sleep(random.uniform(0.035, 0.095))
+            if idx > 0 and idx % 6 == 0 and random.random() < 0.30:
+                time.sleep(random.uniform(0.10, 0.18))
+        time.sleep(random.uniform(0.15, 0.28))
 
         verified = self.eval_js(
             f"""
@@ -1601,6 +1815,10 @@ def build_local_handler(app_ref):
                 result = app_ref.check_and_kill_completed_sessions(manual=True)
                 self._send_json(200 if result.get("ok") else 502, result)
                 return
+            if self.path == "/api/auto-auth-state":
+                result = app_ref.set_auto_auth_state_from_bridge(body)
+                self._send_json(200, result)
+                return
             self._send_json(404, {"ok": False, "error": "Not found"})
 
     return EpicBridgeHandler
@@ -1630,6 +1848,9 @@ class EpicManagerApp:
         self.reap_lock = threading.Lock()
         self.auto_kill_completed = True
         self.auto_kill_completed_var = tk.BooleanVar(value=True)
+        self.auto_auth_enabled = False
+        self.auto_auth_pending = None
+        self.auto_auth_var = tk.BooleanVar(value=False)
 
         # Top Input Section
         top_frame = tk.Frame(root)
@@ -1683,7 +1904,7 @@ class EpicManagerApp:
         status_row.pack(fill="x", padx=15, pady=(5, 2))
         self.count_label = tk.Label(
             status_row,
-            text="Active Buyers (0) — Scroll with mousewheel:",
+            text="Active Buyers (0):",
             font=("Arial", 9, "bold"),
             fg="#333",
         )
@@ -1696,6 +1917,14 @@ class EpicManagerApp:
             variable=self.auto_kill_completed_var,
             command=self._toggle_auto_kill_completed,
         ).pack(side="right")
+        tk.Checkbutton(
+            status_row,
+            text="Auto-Auth New Orders",
+            font=("Arial", 8, "bold"),
+            fg="#15803d",
+            variable=self.auto_auth_var,
+            command=self._toggle_auto_auth_from_ui,
+        ).pack(side="right", padx=(0, 8))
         self.reap_status_label = tk.Label(
             status_row,
             text="",
@@ -1751,6 +1980,29 @@ class EpicManagerApp:
 
     def _toggle_auto_kill_completed(self):
         self.auto_kill_completed = bool(self.auto_kill_completed_var.get())
+
+    def _toggle_auto_auth_from_ui(self):
+        enabled = bool(self.auto_auth_var.get())
+        self.auto_auth_enabled = enabled
+        self.auto_auth_pending = enabled
+        self._log_diag(f"[AUTO_AUTH] UI toggle -> {enabled}")
+
+    def set_auto_auth_state_from_bridge(self, payload):
+        enabled = bool(payload.get("enabled"))
+        ack_pending = bool(payload.get("ackPending"))
+        if ack_pending:
+            if self.auto_auth_pending == enabled:
+                self.auto_auth_pending = None
+                self.auto_auth_enabled = enabled
+        else:
+            self.auto_auth_pending = None
+            self.auto_auth_enabled = enabled
+            self.run_on_ui(lambda val=enabled: self.auto_auth_var.set(val))
+        return {
+            "ok": True,
+            "autoAuthEnabled": self.auto_auth_enabled,
+            "pendingAutoAuth": self.auto_auth_pending,
+        }
 
     def _set_reap_status_text(self, text, color="#4b5563"):
         def apply_ui():
@@ -1833,7 +2085,7 @@ class EpicManagerApp:
 
     def update_counter(self):
         self.count_label.config(
-            text=f"Active Buyers ({len(self.active_sessions)}) — Scroll with mousewheel:"
+            text=f"Active Buyers ({len(self.active_sessions)}):"
         )
 
     def get_free_port(self):
@@ -2217,6 +2469,7 @@ class EpicManagerApp:
             session["pause_btn"].config(text="Auto", bg="#0284c7", fg="white")
             self.set_session_status(buyer_name, "PAUSED", "Paused (Manual Control)")
         else:
+            session["consecutive_required_errors"] = 0
             session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
             self.ensure_worker_running(buyer_name)
             session["wake_event"].set()
@@ -2375,6 +2628,12 @@ class EpicManagerApp:
                     session["pending_2fa_code"] = code
             session["auto_paused"] = False
             session["auto_slept_state"] = None
+            session["pw_wave_attempts"] = 0
+            session["email_wave_attempts"] = 0
+            session["consecutive_required_errors"] = 0
+            if em or pw:
+                session["notified_wrong_email"] = False
+                session["notified_wrong_password"] = False
             session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
             modal.destroy()
 
@@ -2390,6 +2649,9 @@ class EpicManagerApp:
             session["force_ledger_auth"] = True
             session["auto_paused"] = False
             session["auto_slept_state"] = None
+            session["pw_wave_attempts"] = 0
+            session["email_wave_attempts"] = 0
+            session["consecutive_required_errors"] = 0
             session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
             modal.destroy()
 
@@ -2547,6 +2809,9 @@ class EpicManagerApp:
             "current_email": None,
             "auto_paused": False,
             "auto_slept_state": None,
+            "pw_wave_attempts": 0,
+            "email_wave_attempts": 0,
+            "consecutive_required_errors": 0,
             "worker_started": False,
             "notified_wrong_email": False,
             "notified_wrong_password": False,
@@ -2833,6 +3098,8 @@ class EpicManagerApp:
             "watchedChats": watched,
             "outbox": outbox_copy,
             "ledgerRpc": ledger_rpc_copy,
+            "autoAuthEnabled": bool(getattr(self, "auto_auth_enabled", False)),
+            "pendingAutoAuth": getattr(self, "auto_auth_pending", None),
         }
 
     def ack_outbox_message(self, msg_id):
@@ -2912,6 +3179,9 @@ class EpicManagerApp:
                             existing["seen_message_ids"].add(str(mid))
                     existing["auto_paused"] = False
                     existing["auto_slept_state"] = None
+                    existing["pw_wave_attempts"] = 0
+                    existing["email_wave_attempts"] = 0
+                    existing["consecutive_required_errors"] = 0
                     existing["woken_by_peek"] = False
                     existing["manual_launch"] = False
                     existing["pause_btn"].config(text="Pause", bg="#475569", fg="white")
@@ -3037,9 +3307,10 @@ class EpicManagerApp:
 
         if not handled_kind:
             ignored = {target.get("buyer_username"), target.get("buyer_key")}
+            has_email_context = bool(target.get("current_email") or target["cred_queue"].get_next_email())
             combos, emails, passwords, invalid_logins = parse_chat_message_for_credentials_ex(
                 text,
-                permissive=(state == "WRONG_PASSWORD"),
+                permissive=(state == "WRONG_PASSWORD") or (state == "WAITING_CREDENTIALS" and has_email_context),
                 ignored_tokens=ignored,
             )
             if combos or emails or passwords or invalid_logins:
@@ -3056,6 +3327,14 @@ class EpicManagerApp:
                     preferred_email=target.get("current_email"),
                     force_retry=False,
                 )
+                if combos or passwords:
+                    target["pw_wave_attempts"] = 0
+                    target["consecutive_required_errors"] = 0
+                    target["notified_wrong_password"] = False
+                if combos or emails:
+                    target["email_wave_attempts"] = 0
+                    target["consecutive_required_errors"] = 0
+                    target["notified_wrong_email"] = False
                 if not combos and not emails and has_new_invalid_login and not target["cred_queue"].get_next_email():
                     target["notified_wrong_email"] = False
                 self._log_diag(
@@ -3617,12 +3896,41 @@ class EpicManagerApp:
         session["wake_event"].wait(timeout=1.5)
         session["wake_event"].clear()
 
+    def _interruptible_cooldown(self, session, duration_sec, status_state, detail_prefix):
+        """Pause between retries in 0.25s slices so pause/sleep/kill/new-input reacts promptly."""
+        buyer_key = session["buyer_key"]
+        deadline = time.time() + max(0.0, float(duration_sec))
+        last_sec = -1
+        while time.time() < deadline and self._session_alive(buyer_key):
+            if session.get("sleeping") or session.get("auto_paused"):
+                return False
+            remaining = max(0.0, deadline - time.time())
+            whole_sec = max(1, int(round(remaining))) if remaining >= 0.5 else 1
+            if whole_sec != last_sec:
+                last_sec = whole_sec
+                self.set_session_status(buyer_key, status_state, f"{detail_prefix} ({remaining:.1f}s)")
+            session["wake_event"].wait(timeout=min(0.25, remaining))
+            session["wake_event"].clear()
+        return self._session_alive(buyer_key) and not session.get("sleeping") and not session.get("auto_paused")
+
     def _submit_password_step(self, session, st, include_email=False):
         buyer_key = session["buyer_key"]
         cdp = session["cdp"]
         q = session["cred_queue"]
         err_low = (st.get("errorText") or "").lower()
         is_required_err = bool(re.search(r"\brequired\b|обязательн", err_low))
+        if is_required_err:
+            req_count = int(session.get("consecutive_required_errors") or 0) + 1
+            session["consecutive_required_errors"] = req_count
+            if req_count >= 3:
+                session["auto_paused"] = True
+                session["auto_slept_state"] = None
+                self.run_on_ui(lambda btn=session["pause_btn"]: btn.config(text="Auto", bg="#0284c7", fg="white"))
+                self.set_session_status(buyer_key, "MANUAL", "Form rejected input (Required)")
+                return
+            time.sleep(random.uniform(1.5, 2.5))
+        else:
+            session["consecutive_required_errors"] = 0
 
         cur_em = session.get("current_email") or q.get_next_email()
         if cur_em and not is_required_err and re.search(
@@ -3684,6 +3992,24 @@ class EpicManagerApp:
             time.sleep(1.5)
             return
 
+        pw_wave = int(session.get("pw_wave_attempts") or 0)
+        if pw_wave >= MAX_AUTO_PW_ATTEMPTS_PER_WAVE:
+            self._enter_wait_and_sleep(
+                session,
+                "WRONG_PASSWORD",
+                detail="Cooling down after retries",
+                notify_flag="notified_wrong_password",
+                notify_msg=MSG_WRONG_PASSWORD,
+            )
+            return
+
+        if pw_wave >= 1:
+            base_delay = PW_RETRY_COOLDOWNS[min(pw_wave - 1, len(PW_RETRY_COOLDOWNS) - 1)]
+            delay = random.uniform(base_delay * 0.85, base_delay * 1.25)
+            if not self._interruptible_cooldown(session, delay, "TRYING_PASSWORD", "Cooldown before retry"):
+                return
+
+        time.sleep(random.uniform(0.3, 0.65))
         if include_email:
             existing_val = str(st.get("emailValue") or "").strip().lower()
             if existing_val != next_em.lower():
@@ -3700,6 +4026,7 @@ class EpicManagerApp:
         session["current_email"] = next_em
         session["notified_wrong_password"] = False
         session["auto_slept_state"] = None
+        session["pw_wave_attempts"] = pw_wave + 1
         q.mark_combo_tried(next_em, next_pw)
         total_pws = len(q.all_passwords())
         tried_count = len([1 for e, _ in q.tried_combos if e == next_em.lower()])
@@ -3709,7 +4036,7 @@ class EpicManagerApp:
             f"Attempt {tried_count}/{max(total_pws, tried_count)}",
         )
 
-        time.sleep(0.2)
+        time.sleep(random.uniform(0.45, 0.85))
         self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
 
         deadline = time.time() + 12.0
@@ -3799,6 +4126,7 @@ class EpicManagerApp:
 
             if kind == "CAPTCHA":
                 self._wait_while_captcha(session, session.get("state"))
+                time.sleep(random.uniform(1.8, 2.6))
                 continue
 
             if kind == "LOGGED_IN":
@@ -3892,7 +4220,7 @@ class EpicManagerApp:
                 self.set_session_status(buyer_key, "SUBMITTING_2FA")
                 filled = cdp.fill_2fa_code(code)
                 self._log_diag(f"[2FA] buyer={session.get('buyer_username')} otp_filled={filled}")
-                time.sleep(0.4)
+                time.sleep(random.uniform(0.6, 1.0))
                 check_st = self._detect_state_safe(session)
                 if check_st.get("kind") in ("MFA_PROMPT", "MFA_METHOD_CHOOSER", "UNKNOWN"):
                     self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
@@ -3916,6 +4244,19 @@ class EpicManagerApp:
             if kind == "EMAIL_INPUT":
                 err_low = (st.get("errorText") or "").lower()
                 is_required_err = bool(re.search(r"\brequired\b|обязательн", err_low))
+                if is_required_err:
+                    req_count = int(session.get("consecutive_required_errors") or 0) + 1
+                    session["consecutive_required_errors"] = req_count
+                    if req_count >= 3:
+                        session["auto_paused"] = True
+                        session["auto_slept_state"] = None
+                        self.run_on_ui(lambda btn=session["pause_btn"]: btn.config(text="Auto", bg="#0284c7", fg="white"))
+                        self.set_session_status(buyer_key, "MANUAL", "Form rejected input (Required)")
+                        continue
+                    time.sleep(random.uniform(1.5, 2.5))
+                else:
+                    session["consecutive_required_errors"] = 0
+
                 if session.get("current_email") and not is_required_err and re.search(
                     r"not found|invalid email|valid email|doesn't exist|не найден|некорректн|неверный адрес|не удалось найти",
                     err_low,
@@ -3937,16 +4278,35 @@ class EpicManagerApp:
                     )
                     continue
 
+                email_wave = int(session.get("email_wave_attempts") or 0)
+                if email_wave >= MAX_AUTO_EMAIL_ATTEMPTS_PER_WAVE:
+                    self._enter_wait_and_sleep(
+                        session,
+                        "WRONG_EMAIL",
+                        detail="Waiting for Buyer / Manual",
+                        notify_flag="notified_wrong_email",
+                        notify_msg=MSG_WRONG_EMAIL,
+                    )
+                    continue
+                if email_wave >= 1:
+                    delay = random.uniform(*EMAIL_RETRY_COOLDOWN_RANGE)
+                    if not self._interruptible_cooldown(
+                        session, delay, "ENTERING_EMAIL", "Cooling down before next email"
+                    ):
+                        continue
+
+                time.sleep(random.uniform(0.3, 0.6))
                 session["current_email"] = next_em
                 session["notified_wrong_email"] = False
                 session["auto_slept_state"] = None
+                session["email_wave_attempts"] = email_wave + 1
                 self.set_session_status(buyer_key, "ENTERING_EMAIL", next_em)
                 if not cdp.fill_input_by_js(EMAIL_INPUT_EXPR, next_em):
                     self._log_diag(f"[EPIC] buyer={session.get('buyer_username')} email fill failed (retrying)")
                     time.sleep(0.5)
                     continue
 
-                time.sleep(0.2)
+                time.sleep(random.uniform(0.45, 0.85))
                 self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
 
                 deadline = time.time() + 10.0
