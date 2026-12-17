@@ -52,6 +52,9 @@ LOCAL_BRIDGE_HOST = "127.0.0.1"
 LOCAL_BRIDGE_PORT = int(os.environ.get("EPIC_MANAGER_PORT", "48123"))
 LOCAL_BRIDGE_TOKEN = os.environ.get("EPIC_MANAGER_TOKEN", "pk-epic-mgr-local-9f4e2a7c1b8d3e6f")
 LEDGER_BASE_URL = os.environ.get("LEDGER_BASE_URL", "https://ledger-one-gules.vercel.app").rstrip("/")
+SESSION_META_FILENAME = ".epic_session_meta.json"
+COMPLETED_REAP_INTERVAL_SEC = 12.0
+MANUAL_REAP_GRACE_SEC = 60.0
 
 MSG_WRONG_EMAIL = (
     "Неверная почта. Пожалуйста, проверьте и отправьте правильную почту от Epic Games."
@@ -1594,6 +1597,10 @@ def build_local_handler(app_ref):
                 result = app_ref.resolve_ledger_rpc_result(body)
                 self._send_json(200, result)
                 return
+            if self.path == "/api/check-completed":
+                result = app_ref.check_and_kill_completed_sessions(manual=True)
+                self._send_json(200 if result.get("ok") else 502, result)
+                return
             self._send_json(404, {"ok": False, "error": "Not found"})
 
     return EpicBridgeHandler
@@ -1620,6 +1627,9 @@ class EpicManagerApp:
         self.prefer_extension_ledger_rpc = False
         self.webhook_secret = load_webhook_secret()
         self.bridge_server = None
+        self.reap_lock = threading.Lock()
+        self.auto_kill_completed = True
+        self.auto_kill_completed_var = tk.BooleanVar(value=True)
 
         # Top Input Section
         top_frame = tk.Frame(root)
@@ -1660,14 +1670,39 @@ class EpicManagerApp:
             fg="white",
             command=self.flush_all_ram,
         ).pack(side="left", padx=3)
+        tk.Button(
+            input_row,
+            text="Kill Completed",
+            font=("Arial", 10, "bold"),
+            bg="#f59e0b",
+            fg="black",
+            command=self.trigger_kill_completed_now,
+        ).pack(side="left", padx=3)
 
+        status_row = tk.Frame(root)
+        status_row.pack(fill="x", padx=15, pady=(5, 2))
         self.count_label = tk.Label(
-            root,
+            status_row,
             text="Active Buyers (0) — Scroll with mousewheel:",
             font=("Arial", 9, "bold"),
             fg="#333",
         )
-        self.count_label.pack(anchor="w", padx=15, pady=(5, 2))
+        self.count_label.pack(side="left")
+
+        tk.Checkbutton(
+            status_row,
+            text="Auto-Kill Completed Orders",
+            font=("Arial", 8, "bold"),
+            variable=self.auto_kill_completed_var,
+            command=self._toggle_auto_kill_completed,
+        ).pack(side="right")
+        self.reap_status_label = tk.Label(
+            status_row,
+            text="",
+            font=("Arial", 8),
+            fg="#4b5563",
+        )
+        self.reap_status_label.pack(side="right", padx=(0, 8))
 
         # Scrollable List Area (Handles unlimited buyers)
         container = tk.Frame(root, relief="sunken", bd=1, bg="#f0f0f0")
@@ -1710,8 +1745,57 @@ class EpicManagerApp:
         self.start_local_bridge()
 
         threading.Thread(target=self.auto_ram_trimmer, daemon=True).start()
+        threading.Thread(target=self.completed_order_reaper, daemon=True).start()
         if os.name == "nt":
             threading.Thread(target=self.window_interaction_watcher, daemon=True).start()
+
+    def _toggle_auto_kill_completed(self):
+        self.auto_kill_completed = bool(self.auto_kill_completed_var.get())
+
+    def _set_reap_status_text(self, text, color="#4b5563"):
+        def apply_ui():
+            lbl = getattr(self, "reap_status_label", None)
+            if lbl and lbl.winfo_exists():
+                lbl.config(text=text, fg=color)
+
+        self.run_on_ui(apply_ui)
+
+    def _save_session_meta(self, session):
+        """Persist non-sensitive order routing metadata inside the buyer profile folder."""
+        if not session:
+            return
+        profile_dir = session.get("dir")
+        if not profile_dir:
+            return
+        try:
+            os.makedirs(profile_dir, exist_ok=True)
+            meta = {
+                "buyer_username": session.get("buyer_username"),
+                "deal_id": session.get("deal_id"),
+                "chat_id": session.get("chat_id"),
+                "ledger_order_id": session.get("ledger_order_id"),
+                "state": session.get("state"),
+                "created_at_ms": session.get("created_at_ms"),
+            }
+            meta_path = os.path.join(profile_dir, SESSION_META_FILENAME)
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, separators=(",", ":"))
+        except Exception:
+            pass
+
+    def _load_session_meta(self, profile_dir):
+        """Load non-sensitive routing metadata saved alongside an existing buyer profile."""
+        if not profile_dir:
+            return {}
+        meta_path = os.path.join(profile_dir, SESSION_META_FILENAME)
+        if not os.path.exists(meta_path):
+            return {}
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            return loaded if isinstance(loaded, dict) else {}
+        except Exception:
+            return {}
 
     def run_on_ui(self, fn):
         try:
@@ -2347,6 +2431,9 @@ class EpicManagerApp:
         deal_id=None,
         buyer_username=None,
         initial_state="MANUAL",
+        ledger_order_id=None,
+        recovered=False,
+        created_at_ms=None,
     ):
         row = tk.Frame(self.list_frame, bg="#ffffff", pady=5, relief="ridge", bd=1)
         row.pack(fill="x", padx=4, pady=2)
@@ -2445,7 +2532,10 @@ class EpicManagerApp:
             "banner_status": base_label.upper(),
             "chat_id": chat_id,
             "deal_id": deal_id,
-            "ledger_order_id": None,
+            "ledger_order_id": ledger_order_id,
+            "created_at_ms": int(created_at_ms) if isinstance(created_at_ms, (int, float)) else int(time.time() * 1000),
+            "manual_launch": (initial_state == "MANUAL" and not recovered),
+            "recovered": bool(recovered),
             "cred_queue": CredentialQueue(),
             "cdp": CDPClient(port),
             "wake_event": threading.Event(),
@@ -2504,12 +2594,22 @@ class EpicManagerApp:
                                         pass
 
                             if buyer_name not in self.active_sessions:
+                                meta = self._load_session_meta(profile_dir)
+                                restored_buyer = meta.get("buyer_username") or buyer_name
+                                restored_state = "AUTHENTICATED" if meta.get("state") == "AUTHENTICATED" else "MANUAL"
                                 self.add_buyer_row(
                                     buyer_name,
                                     p.info["pid"],
                                     profile_dir,
                                     port,
                                     is_sleeping=is_sleeping,
+                                    chat_id=meta.get("chat_id"),
+                                    deal_id=meta.get("deal_id"),
+                                    buyer_username=restored_buyer,
+                                    initial_state=restored_state,
+                                    ledger_order_id=meta.get("ledger_order_id"),
+                                    recovered=True,
+                                    created_at_ms=meta.get("created_at_ms"),
                                 )
             except Exception:
                 pass
@@ -2602,7 +2702,7 @@ class EpicManagerApp:
             messagebox.showerror("Error", str(exc))
             return
 
-        self.add_buyer_row(
+        session = self.add_buyer_row(
             safe_name,
             proc.pid,
             profile_dir,
@@ -2611,8 +2711,9 @@ class EpicManagerApp:
             buyer_username=buyer_name,
             initial_state="MANUAL",
         )
+        self._save_session_meta(session)
 
-    def kill_single_session(self, buyer_name):
+    def kill_single_session(self, buyer_name, sync_kill=False):
         with self.sessions_lock:
             session = self.active_sessions.pop(buyer_name, None)
         if not session:
@@ -2625,19 +2726,40 @@ class EpicManagerApp:
         except Exception:
             pass
         self.update_counter()
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(session["pid"])],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
         if session["row"].winfo_exists():
             session["row"].destroy()
 
-        def wipe_folder(path):
-            time.sleep(1.5)
-            shutil.rmtree(path, ignore_errors=True)
+        pid = session["pid"]
+        profile_dir = session["dir"]
+        taskkill_kwargs = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            taskkill_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-        threading.Thread(target=wipe_folder, args=(session["dir"],), daemon=True).start()
+        def wipe_folder_with_retries(path):
+            for delay in (1.0, 1.5, 2.0, 2.5, 3.0):
+                if not os.path.exists(path):
+                    return
+                time.sleep(delay)
+                shutil.rmtree(path, ignore_errors=True)
+
+        def terminate_and_wipe():
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], **taskkill_kwargs)
+            except Exception:
+                pass
+            wipe_folder_with_retries(profile_dir)
+
+        if sync_kill:
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], **taskkill_kwargs)
+            except Exception:
+                pass
+            threading.Thread(target=wipe_folder_with_retries, args=(profile_dir,), daemon=True).start()
+        else:
+            threading.Thread(target=terminate_and_wipe, daemon=True).start()
 
     def cleanup_all(self):
         if not messagebox.askyesno(
@@ -2648,7 +2770,7 @@ class EpicManagerApp:
         with self.sessions_lock:
             buyers = list(self.active_sessions.keys())
         for buyer in buyers:
-            self.kill_single_session(buyer)
+            self.kill_single_session(buyer, sync_kill=True)
         time.sleep(1)
         shutil.rmtree(self.base_dir, ignore_errors=True)
         os.makedirs(self.base_dir, exist_ok=True)
@@ -2661,7 +2783,7 @@ class EpicManagerApp:
             with self.sessions_lock:
                 buyers = list(self.active_sessions.keys())
             for buyer in buyers:
-                self.kill_single_session(buyer)
+                self.kill_single_session(buyer, sync_kill=True)
             if self.bridge_server:
                 try:
                     self.bridge_server.shutdown()
@@ -2791,7 +2913,9 @@ class EpicManagerApp:
                     existing["auto_paused"] = False
                     existing["auto_slept_state"] = None
                     existing["woken_by_peek"] = False
+                    existing["manual_launch"] = False
                     existing["pause_btn"].config(text="Pause", bg="#475569", fg="white")
+                    self._save_session_meta(existing)
                     if existing.get("sleeping"):
                         self.set_session_sleeping(existing["buyer_key"], False, from_ui=True)
                     self.ensure_worker_running(existing["buyer_key"])
@@ -2838,6 +2962,7 @@ class EpicManagerApp:
                 for mid in seen_ids:
                     if mid:
                         session["seen_message_ids"].add(str(mid))
+                self._save_session_meta(session)
                 self.ensure_worker_running(safe_name)
                 summary = session["cred_queue"].snapshot_summary()
                 self._log_diag(
@@ -2950,6 +3075,138 @@ class EpicManagerApp:
             return {"ok": True, "handled": handled_kind}
 
         return {"ok": True, "ignored": True}
+
+    def check_and_kill_completed_sessions(self, manual=False):
+        """Query Ledger batch order status and kill/wipe browsers whose orders are completed."""
+        if not self.reap_lock.acquire(blocking=False):
+            return {"ok": True, "busy": True, "checked": 0, "killed": []}
+        try:
+            with self.sessions_lock:
+                snapshot = list(self.active_sessions.items())
+            if not snapshot:
+                if manual:
+                    self._set_reap_status_text("No active browsers", "#4b5563")
+                return {"ok": True, "checked": 0, "killed": []}
+
+            now_ms = int(time.time() * 1000)
+            items = []
+            sessions_by_key = {}
+            for buyer_key, session in snapshot:
+                order_id = session.get("ledger_order_id")
+                deal_id = session.get("deal_id")
+                chat_id = session.get("chat_id")
+                buyer_username = session.get("buyer_username") or buyer_key
+                created_at_ms = session.get("created_at_ms") or now_ms
+                if (
+                    not manual
+                    and session.get("manual_launch")
+                    and not deal_id
+                    and not order_id
+                    and (now_ms - created_at_ms) < MANUAL_REAP_GRACE_SEC * 1000
+                ):
+                    continue
+                sessions_by_key[buyer_key] = session
+                item = {
+                    "key": buyer_key,
+                    "buyerUsername": buyer_username,
+                }
+                if order_id:
+                    item["orderId"] = order_id
+                if deal_id:
+                    item["dealId"] = deal_id
+                if chat_id:
+                    item["chatId"] = chat_id
+                items.append(item)
+
+            if not items:
+                if manual:
+                    self._set_reap_status_text("No eligible browsers", "#4b5563")
+                return {"ok": True, "checked": 0, "killed": []}
+
+            status_code, data = self._ledger_post("/api/playerok/order-statuses", {"items": items})
+            if status_code != 200 or not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                err_msg = data.get("error") if isinstance(data, dict) else None
+                if manual:
+                    label_err = err_msg or (f"HTTP {status_code}" if status_code else "Offline")
+                    self._set_reap_status_text(f"Check failed ({str(label_err)[:24]})", "#dc2626")
+                return {
+                    "ok": False,
+                    "error": err_msg or f"HTTP {status_code}",
+                    "checked": len(items),
+                    "killed": [],
+                }
+
+            to_kill = []
+            for res in data["results"]:
+                if not isinstance(res, dict):
+                    continue
+                key = res.get("key")
+                session = sessions_by_key.get(key)
+                if not session:
+                    continue
+                if res.get("completed") is True:
+                    exact_id = bool(session.get("deal_id") or session.get("ledger_order_id"))
+                    if not manual and not exact_id and session.get("state") in ACTIVE_AUTO_STATES:
+                        continue
+                    to_kill.append(key)
+                    self._log_diag(
+                        f"[CLEANUP] Order completed (orderId={res.get('orderId')}, status={res.get('orderStatus')}) "
+                        f"— killing & wiping buyer={session.get('buyer_username') or key}"
+                    )
+                elif res.get("matched") is True:
+                    changed = False
+                    if res.get("orderId") and not session.get("ledger_order_id"):
+                        session["ledger_order_id"] = res.get("orderId")
+                        changed = True
+                    if res.get("dealId") and not session.get("deal_id"):
+                        session["deal_id"] = res.get("dealId")
+                        changed = True
+                    if res.get("chatId") and not session.get("chat_id"):
+                        session["chat_id"] = res.get("chatId")
+                        changed = True
+                    if (
+                        res.get("buyerUsername")
+                        and str(res.get("buyerUsername")).strip()
+                        and (not session.get("buyer_username") or session.get("buyer_username") == key)
+                    ):
+                        session["buyer_username"] = str(res.get("buyerUsername")).strip()
+                        changed = True
+                    if changed:
+                        self._save_session_meta(session)
+
+            for key in to_kill:
+                self.run_on_ui(lambda bk=key: self.kill_single_session(bk))
+
+            if to_kill:
+                prefix = "Killed" if manual else "Auto-killed"
+                self._set_reap_status_text(f"{prefix} {len(to_kill)} completed", "#16a34a")
+            elif manual:
+                self._set_reap_status_text("No completed orders open", "#4b5563")
+
+            return {"ok": True, "checked": len(items), "killed": to_kill}
+        finally:
+            self.reap_lock.release()
+
+    def completed_order_reaper(self):
+        while True:
+            time.sleep(COMPLETED_REAP_INTERVAL_SEC)
+            try:
+                if not getattr(self, "auto_kill_completed", True):
+                    continue
+                with self.sessions_lock:
+                    has_sessions = bool(self.active_sessions)
+                if not has_sessions:
+                    continue
+                self.check_and_kill_completed_sessions(manual=False)
+            except Exception:
+                pass
+
+    def trigger_kill_completed_now(self):
+        self._set_reap_status_text("Checking completed…", "#0284c7")
+        threading.Thread(
+            target=lambda: self.check_and_kill_completed_sessions(manual=True),
+            daemon=True,
+        ).start()
 
     # ---------- Ledger HTTP + PlayerOK Messaging Helpers ----------
 
@@ -3239,6 +3496,7 @@ class EpicManagerApp:
             return False
 
         session["ledger_order_id"] = ledger_order_id
+        self._save_session_meta(session)
         try:
             cdp.navigate(verify_url)
         except Exception as exc:
@@ -3307,6 +3565,7 @@ class EpicManagerApp:
                         session["cred_queue"].clear()
                         session["auto_slept_state"] = None
                         self.set_session_status(buyer_key, "AUTHENTICATED", detail)
+                        self._save_session_meta(session)
                         if session.get("cdp"):
                             self._sync_banner_now(session)
                             time.sleep(0.25)
