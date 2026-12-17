@@ -61,6 +61,16 @@
   });
 
   window.addEventListener('message', (event) => {
+    if (event.source !== window || event.origin !== window.location.origin) return;
+    if (event.data?.source !== 'PLAYEROK_CHAT_META_SYNC') return;
+    chrome.runtime.sendMessage({
+      type: 'SAVE_PLAYEROK_CHAT_META',
+      chatMessagesQuery: event.data.chatMessagesQuery || null,
+      sellerIdentity: event.data.sellerIdentity || null
+    }).catch?.(() => {});
+  });
+
+  window.addEventListener('message', (event) => {
     if (event.source !== window || event.data?.source !== 'PLAYEROK_SYNC_COMPLETE') return;
     const result = event.data.payload || {};
     const statusEl = document.getElementById('pk-sync-status');

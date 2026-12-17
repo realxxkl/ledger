@@ -16,10 +16,22 @@ let cookieChangeDebounceTimer = null;
 const watchedChatsById = new Map();
 const forwardedLiveMessageIds = new Set();
 const inFlightOutboxIds = new Set();
+const inFlightLedgerRpcIds = new Set();
 let activeEpicBuyersCount = 0;
+let hasPendingEpicWork = false;
 let lastEpicChatPollAt = 0;
 let epicWatchTimer = null;
 let epicWatchBusy = false;
+let cachedChatMessagesQuery = null;
+let cachedSellerIdentity = { id: null, username: null };
+
+const BG_BOT_SELF_PREFIXES = [
+  'Неверная почта. Пожалуйста',
+  'Неверный пароль. Пожалуйста',
+  'Код подтверждения (2FA) от Epic Games отправлен',
+  'Неверный или устаревший код.',
+  'Пожалуйста, подождите немного — я обрабатываю ваше пополнение'
+];
 
 function ensureKeepaliveAlarm() {
   if (!chrome.alarms) return;
@@ -42,6 +54,7 @@ function ensureKeepaliveAlarm() {
 if (chrome.runtime.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
     ensureKeepaliveAlarm();
+syncEpicWatchAndPoll(false).catch(() => {});
     collectPlayerokCookieData()
       .then(({ count, hasNonAnalyticsCookie }) => {
         if (count > 0 && hasNonAnalyticsCookie) {
@@ -59,6 +72,8 @@ if (chrome.runtime.onInstalled) {
 if (chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
     ensureKeepaliveAlarm();
+syncEpicWatchAndPoll(false).catch(() => {});
+    syncEpicWatchAndPoll(false).catch(() => {});
   });
 }
 
@@ -102,6 +117,7 @@ if (chrome.cookies?.onChanged) {
 }
 
 ensureKeepaliveAlarm();
+syncEpicWatchAndPoll(false).catch(() => {});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'LEDGER_PLAYEROK_PRESENCE_SCAN') {
@@ -203,6 +219,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'PLAYEROK_LIVE_CHAT_MESSAGE') {
     forwardLiveChatMessageToEpicManager(message.message)
       .then(sendResponse)
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+  if (message?.type === 'SAVE_PLAYEROK_CHAT_META') {
+    savePlayerokChatMeta(message.chatMessagesQuery, message.sellerIdentity)
+      .then(() => sendResponse({ ok: true }))
       .catch(() => sendResponse({ ok: false }));
     return true;
   }
@@ -787,7 +809,7 @@ async function getBestPlayerokTab(preferredTabId = null) {
 }
 
 function updateEpicWatchInterval() {
-  const shouldWatch = watchedChatsById.size > 0 || activeEpicBuyersCount > 0;
+  const shouldWatch = watchedChatsById.size > 0 || activeEpicBuyersCount > 0 || hasPendingEpicWork;
   if (shouldWatch && !epicWatchTimer) {
     epicWatchTimer = setInterval(() => {
       syncEpicWatchAndPoll(false).catch(() => {});
@@ -795,6 +817,314 @@ function updateEpicWatchInterval() {
   } else if (!shouldWatch && epicWatchTimer) {
     clearInterval(epicWatchTimer);
     epicWatchTimer = null;
+  }
+}
+
+async function loadPlayerokChatMeta() {
+  if (cachedChatMessagesQuery?.query || cachedSellerIdentity?.id || cachedSellerIdentity?.username) {
+    return { chatMessagesQuery: cachedChatMessagesQuery, sellerIdentity: cachedSellerIdentity };
+  }
+  try {
+    const stored = await chrome.storage.local.get(['pkChatMessagesQuery', 'pkSellerIdentity']);
+    if (stored?.pkChatMessagesQuery?.query) {
+      cachedChatMessagesQuery = stored.pkChatMessagesQuery;
+    }
+    if (stored?.pkSellerIdentity) {
+      cachedSellerIdentity = {
+        id: stored.pkSellerIdentity.id || null,
+        username: stored.pkSellerIdentity.username || null
+      };
+    }
+  } catch {}
+  return { chatMessagesQuery: cachedChatMessagesQuery, sellerIdentity: cachedSellerIdentity };
+}
+
+async function savePlayerokChatMeta(chatMessagesQuery, sellerIdentity) {
+  const toSet = {};
+  if (chatMessagesQuery?.query) {
+    cachedChatMessagesQuery = chatMessagesQuery;
+    toSet.pkChatMessagesQuery = chatMessagesQuery;
+  }
+  if (sellerIdentity && (sellerIdentity.id || sellerIdentity.username)) {
+    cachedSellerIdentity = {
+      id: sellerIdentity.id || cachedSellerIdentity.id || null,
+      username: sellerIdentity.username || cachedSellerIdentity.username || null
+    };
+    toSet.pkSellerIdentity = cachedSellerIdentity;
+  }
+  if (Object.keys(toSet).length > 0 && chrome.storage?.local) {
+    await chrome.storage.local.set(toSet).catch(() => {});
+  }
+}
+
+function bgReplaceUuidInVars(obj, targetUuid) {
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) return obj.map((item) => bgReplaceUuidInVars(item, targetUuid));
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if ((k === 'chatId' || k === 'id') && typeof v === 'string' && uuidRe.test(v.trim())) {
+      out[k] = targetUuid;
+    } else if (v && typeof v === 'object') {
+      out[k] = bgReplaceUuidInVars(v, targetUuid);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function bgParseTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const num = Number(raw);
+    if (Number.isFinite(num) && num > 0) return num > 1e12 ? num : num * 1000;
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
+}
+
+function extractMessagesFromGraphqlData(data, targetChatId, sellerIdentity) {
+  const cleanId = String(targetChatId || '').trim().toLowerCase();
+  const byId = new Map();
+  const seen = new WeakSet();
+  const sellerId = sellerIdentity?.id ? String(sellerIdentity.id) : null;
+  const sellerUser = sellerIdentity?.username ? String(sellerIdentity.username).trim().toLowerCase() : null;
+
+  function walk(node) {
+    if (!node || typeof node !== 'object' || seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    const rawText =
+      typeof node.text === 'string'
+        ? node.text
+        : typeof node.message === 'string'
+          ? node.message
+          : typeof node.body === 'string'
+            ? node.body
+            : typeof node.content === 'string'
+              ? node.content
+              : '';
+    const text = rawText.trim();
+    const looksLikeMsg =
+      Boolean(text) &&
+      (node.__typename === 'ChatMessage' ||
+        ((node.user || node.sender || node.author || node.userId || node.senderId || node.createdAt || node.created_at) &&
+          node.__typename !== 'Item' &&
+          node.__typename !== 'ItemDeal' &&
+          !node.price &&
+          !node.obtainingFields));
+
+    if (looksLikeMsg) {
+      const msgChatId = String(node.chatId || node.chat?.id || targetChatId || '').trim().toLowerCase();
+      if (!cleanId || !msgChatId || msgChatId === cleanId) {
+        const senderObj = node.user || node.sender || node.author || node.from || {};
+        const senderId = senderObj?.id || node.userId || node.senderId || node.authorId || null;
+        const senderUsername = senderObj?.username || senderObj?.name || node.senderUsername || null;
+        const normSenderUser = senderUsername ? String(senderUsername).trim().toLowerCase() : null;
+        const isSelf =
+          BG_BOT_SELF_PREFIXES.some((prefix) => text.startsWith(prefix)) ||
+          Boolean(sellerId && senderId && String(senderId) === sellerId) ||
+          Boolean(sellerUser && normSenderUser && normSenderUser === sellerUser) ||
+          node.isMy === true ||
+          node.isOwn === true ||
+          node.isFromMe === true;
+        const createdAtMs = bgParseTimestampMs(node.createdAt || node.created_at || node.timestamp);
+        const msgId = node.id ? String(node.id).trim() : `${cleanId}:${createdAtMs}:${text.slice(0, 64)}`;
+        byId.set(msgId, {
+          id: msgId,
+          chatId: targetChatId,
+          text,
+          senderId: senderId ? String(senderId) : null,
+          senderUsername: senderUsername ? String(senderUsername).trim() : null,
+          isFromBuyer: !isSelf,
+          createdAtMs
+        });
+      }
+    }
+
+    for (const child of Object.values(node)) {
+      if (child && typeof child === 'object') walk(child);
+    }
+  }
+
+  walk(data);
+  return Array.from(byId.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
+}
+
+async function sendPlayerokMessageDirectlyFromBg(chatId, text) {
+  const cleanChatId = String(chatId || '').trim();
+  if (!cleanChatId || !text) return { success: false };
+  const mutation = `
+    mutation createChatMessage($input: CreateChatMessageInput!) {
+      createChatMessage(input: $input) {
+        id
+        text
+        createdAt
+        __typename
+      }
+    }
+  `;
+  try {
+    const resp = await fetch('https://playerok.com/graphql', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        accept: '*/*',
+        'content-type': 'application/json',
+        'apollo-require-preflight': 'true',
+        'apollographql-client-name': 'web',
+        'x-gql-op': 'createChatMessage',
+        'x-gql-path': `/chats/${encodeURIComponent(cleanChatId)}`,
+        'x-timezone-offset': String(new Date().getTimezoneOffset())
+      },
+      body: JSON.stringify({
+        operationName: 'createChatMessage',
+        variables: { input: { chatId: cleanChatId, text } },
+        query: mutation
+      })
+    });
+    if (!resp.ok) return { success: false };
+    const result = await resp.json().catch(() => null);
+    if (result?.errors?.length || !result?.data?.createChatMessage?.id) {
+      return { success: false };
+    }
+    return { success: true, data: result.data.createChatMessage };
+  } catch {
+    return { success: false };
+  }
+}
+
+async function pollPlayerokChatMessagesDirectlyFromBg(chatId) {
+  const cleanId = String(chatId || '').trim();
+  if (!cleanId) return { ok: false, messages: [] };
+  const { chatMessagesQuery, sellerIdentity } = await loadPlayerokChatMeta();
+
+  const requestDefs = [];
+  if (chatMessagesQuery?.query) {
+    requestDefs.push({
+      operationName: chatMessagesQuery.operationName || undefined,
+      query: chatMessagesQuery.query,
+      variables: bgReplaceUuidInVars(chatMessagesQuery.variables || { chatId: cleanId }, cleanId)
+    });
+  }
+  requestDefs.push(
+    {
+      query: `query chatMessages($filter: ChatMessageFilter, $pagination: Pagination) {
+        chatMessages(filter: $filter, pagination: $pagination) {
+          edges {
+            node {
+              id
+              text
+              createdAt
+              user { id username }
+            }
+          }
+        }
+      }`,
+      variables: { filter: { chatId: cleanId }, pagination: { first: 30 } }
+    },
+    {
+      query: `query chatMessages($chatId: UUID!) {
+        chat(id: $chatId) {
+          id
+          messages(first: 30) {
+            edges {
+              node {
+                id
+                text
+                createdAt
+                user { id username }
+              }
+            }
+          }
+        }
+      }`,
+      variables: { chatId: cleanId }
+    },
+    {
+      query: `query chat($id: UUID!) {
+        chat(id: $id) {
+          id
+          messages {
+            id
+            text
+            createdAt
+            user { id username }
+          }
+        }
+      }`,
+      variables: { id: cleanId }
+    }
+  );
+
+  for (const reqDef of requestDefs) {
+    try {
+      const resp = await fetch('https://playerok.com/graphql', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          accept: '*/*',
+          'content-type': 'application/json',
+          'apollo-require-preflight': 'true',
+          'apollographql-client-name': 'web',
+          'x-timezone-offset': String(new Date().getTimezoneOffset())
+        },
+        body: JSON.stringify(reqDef)
+      });
+      if (!resp.ok) continue;
+      const payload = await resp.json().catch(() => null);
+      if (payload?.data && !payload?.errors?.length) {
+        const messages = extractMessagesFromGraphqlData(payload.data, cleanId, sellerIdentity);
+        return { ok: true, messages: messages.slice(-40) };
+      }
+    } catch {}
+  }
+
+  return { ok: false, messages: [] };
+}
+
+async function processLedgerRpcQueue(ledgerRpcs) {
+  for (const rpc of ledgerRpcs) {
+    if (!rpc?.id || !rpc?.path) continue;
+    if (inFlightLedgerRpcIds.has(rpc.id)) continue;
+    inFlightLedgerRpcIds.add(rpc.id);
+    (async () => {
+      try {
+        const baseUrl = await getLedgerBaseUrl();
+        const resp = await fetch(`${baseUrl}${rpc.path}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-webhook-secret': WEBHOOK_SECRET
+          },
+          body: JSON.stringify(rpc.payload || {})
+        });
+        const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
+        await callEpicManager('/api/ledger-rpc-result', {
+          method: 'POST',
+          body: { id: rpc.id, status: resp.status, data }
+        }).catch(() => {});
+      } catch (err) {
+        await callEpicManager('/api/ledger-rpc-result', {
+          method: 'POST',
+          body: {
+            id: rpc.id,
+            status: 0,
+            data: { error: err?.message || 'Extension Ledger fetch failed' }
+          }
+        }).catch(() => {});
+      } finally {
+        inFlightLedgerRpcIds.delete(rpc.id);
+      }
+    })();
   }
 }
 
@@ -873,6 +1203,7 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
     if (!health || !health.ok || !health.data?.ok) {
       watchedChatsById.clear();
       activeEpicBuyersCount = 0;
+      hasPendingEpicWork = false;
       updateEpicWatchInterval();
       return;
     }
@@ -884,9 +1215,16 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
         watchedChatsById.set(String(item.chatId).toLowerCase(), item);
       }
     }
-    updateEpicWatchInterval();
 
     const outbox = Array.isArray(health.data.outbox) ? health.data.outbox : [];
+    const ledgerRpcs = Array.isArray(health.data.ledgerRpc) ? health.data.ledgerRpc : [];
+    hasPendingEpicWork = ledgerRpcs.length > 0 || outbox.length > 0;
+    updateEpicWatchInterval();
+
+    if (ledgerRpcs.length > 0) {
+      processLedgerRpcQueue(ledgerRpcs);
+    }
+
     const nowMs = Date.now();
     const shouldPollChats = !skipMessagePoll && watchedChatsById.size > 0 && nowMs - lastEpicChatPollAt >= 4000;
     if (outbox.length === 0 && !shouldPollChats) {
@@ -895,15 +1233,13 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
 
     const tabs = await getCandidatePlayerokTabs();
     const primaryTab = tabs[0] || null;
-    if (!primaryTab || primaryTab.id === undefined) {
-      return;
-    }
 
     for (const outItem of outbox) {
       if (!outItem?.id || !outItem?.chatId || !outItem?.text) continue;
       if (inFlightOutboxIds.has(outItem.id)) continue;
       inFlightOutboxIds.add(outItem.id);
       try {
+        let delivered = false;
         for (const tab of tabs) {
           try {
             const sendRes = await chrome.tabs.sendMessage(tab.id, {
@@ -913,13 +1249,20 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
               text: outItem.text
             });
             if (sendRes?.success) {
-              await callEpicManager('/api/outbox-ack', {
-                method: 'POST',
-                body: { id: outItem.id }
-              }).catch(() => {});
+              delivered = true;
               break;
             }
           } catch {}
+        }
+        if (!delivered) {
+          const directRes = await sendPlayerokMessageDirectlyFromBg(outItem.chatId, outItem.text);
+          if (directRes?.success) delivered = true;
+        }
+        if (delivered) {
+          await callEpicManager('/api/outbox-ack', {
+            method: 'POST',
+            body: { id: outItem.id }
+          }).catch(() => {});
         }
       } finally {
         inFlightOutboxIds.delete(outItem.id);
@@ -931,11 +1274,17 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
       for (const watch of watchedChatsById.values()) {
         if (watch.isWaiting === false) continue;
         try {
-          const pollRes = await chrome.tabs.sendMessage(primaryTab.id, {
-            type: 'POLL_PLAYEROK_CHAT_MESSAGES',
-            requestId: crypto.randomUUID(),
-            chatId: watch.chatId
-          });
+          let pollRes = null;
+          if (primaryTab?.id !== undefined) {
+            pollRes = await chrome.tabs.sendMessage(primaryTab.id, {
+              type: 'POLL_PLAYEROK_CHAT_MESSAGES',
+              requestId: crypto.randomUUID(),
+              chatId: watch.chatId
+            }).catch(() => null);
+          }
+          if (!pollRes?.ok || !Array.isArray(pollRes.messages)) {
+            pollRes = await pollPlayerokChatMessagesDirectlyFromBg(watch.chatId);
+          }
           const messages = Array.isArray(pollRes?.messages) ? pollRes.messages : [];
           const waitSince = Number(watch.waitingSinceMs || 0);
           for (const m of messages) {

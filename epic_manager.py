@@ -802,28 +802,115 @@ class CDPClient:
         if len(digits) != 6:
             return False
 
-        count = self.eval_js(
-            f"""
-            {SHARED_VISIBILITY_JS}
-            const otpBoxes = Array.from(document.querySelectorAll('input'))
-              .filter(el => !el.disabled && !el.readOnly && isVisible(el, 16, 16) && !['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].includes((el.type || '').toLowerCase()))
-              .filter(el => Number(el.maxLength) === 1 || /code/i.test(getInputMeta(el)));
-            return otpBoxes.length;
-            """
+        otp_boxes_list_expr = (
+            f"(() => {{ {SHARED_VISIBILITY_JS}\n "
+            "return Array.from(document.querySelectorAll('input'))"
+            ".filter(el => !el.disabled && !el.readOnly && isVisible(el, 16, 16) "
+            "&& !['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].includes((el.type || '').toLowerCase()) "
+            "&& (Number(el.maxLength) === 1 || /code|otp|digit|pin/i.test(getInputMeta(el))))"
+            ".sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left); })()"
         )
+
+        count = self.eval_js(f"return ({otp_boxes_list_expr}).length;")
         if isinstance(count, int) and count >= 6:
+            clear_all_js = f"""
+            const boxes = {otp_boxes_list_expr}.slice(0, 6);
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+            for (const b of boxes) {{
+              if (b.value) {{
+                const tracker = b._valueTracker;
+                if (tracker) tracker.setValue('__clear__');
+                if (setter) setter.call(b, '');
+                else b.value = '';
+                b.dispatchEvent(new Event('input', {{ bubbles: true }}));
+              }}
+            }}
+            const first = boxes[0];
+            if (!first) return null;
+            first.scrollIntoView({{ block: 'center', inline: 'center' }});
+            first.focus();
+            const r = first.getBoundingClientRect();
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+            """
+            first_rect = self.eval_js(clear_all_js)
+            if first_rect:
+                try:
+                    x, y = float(first_rect["x"]), float(first_rect["y"])
+                    self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+                    self.call(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+                    )
+                    self.call(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+                    )
+                except Exception:
+                    pass
+
+            pasted_ok = self.eval_js(
+                f"""
+                const boxes = {otp_boxes_list_expr}.slice(0, 6);
+                const first = boxes[0];
+                if (!first) return false;
+                first.focus();
+                try {{
+                  const dt = new DataTransfer();
+                  dt.setData('text/plain', {json.dumps(digits)});
+                  const evt = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }});
+                  first.dispatchEvent(evt);
+                }} catch (_) {{
+                  return false;
+                }}
+                return true;
+                """
+            )
+            if pasted_ok:
+                time.sleep(0.15)
+                if self.eval_js(
+                    f"const boxes = {otp_boxes_list_expr}.slice(0, 6); "
+                    f"return boxes.length === 6 && boxes.map(b => b.value || '').join('') === {json.dumps(digits)};"
+                ):
+                    return True
+
+            self.eval_js(clear_all_js)
+            time.sleep(0.05)
             for idx in range(6):
-                box_expr = (
-                    f"(() => {{ {SHARED_VISIBILITY_JS}\n "
-                    "const boxes = Array.from(document.querySelectorAll('input'))"
-                    ".filter(el => !el.disabled && !el.readOnly && isVisible(el, 16, 16) "
-                    "&& !['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].includes((el.type || '').toLowerCase()) "
-                    "&& (Number(el.maxLength) === 1 || /code/i.test(getInputMeta(el)))); "
-                    f"return boxes[{idx}] || null; }})()"
+                self.eval_js(
+                    f"""
+                    const boxes = {otp_boxes_list_expr};
+                    const b = boxes[{idx}];
+                    if (b && document.activeElement !== b) b.focus();
+                    """
                 )
-                self.fill_input_by_js(box_expr, digits[idx])
-                time.sleep(0.06)
-            return True
+                try:
+                    self.call("Input.insertText", {"text": digits[idx]})
+                except Exception:
+                    pass
+                time.sleep(0.07)
+                self.eval_js(
+                    f"""
+                    const boxes = {otp_boxes_list_expr};
+                    const b = boxes[{idx}];
+                    if (!b || b.value === {json.dumps(digits[idx])}) return true;
+                    const tracker = b._valueTracker;
+                    if (tracker) tracker.setValue('');
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                    if (setter) setter.call(b, {json.dumps(digits[idx])});
+                    else b.value = {json.dumps(digits[idx])};
+                    b.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: {json.dumps(digits[idx])}, inputType: 'insertText' }}));
+                    b.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    return b.value === {json.dumps(digits[idx])};
+                    """
+                )
+
+            verified = self.eval_js(
+                f"""
+                const boxes = {otp_boxes_list_expr}.slice(0, 6);
+                return boxes.length === 6 && boxes.map(b => b.value || '').join('') === {json.dumps(digits)};
+                """
+            )
+            return bool(verified)
 
         single_expr = (
             f"(() => {{ {SHARED_VISIBILITY_JS}\n "
@@ -1116,6 +1203,10 @@ def build_local_handler(app_ref):
                 app_ref.ack_outbox_message(msg_id)
                 self._send_json(200, {"ok": True})
                 return
+            if self.path == "/api/ledger-rpc-result":
+                result = app_ref.resolve_ledger_rpc_result(body)
+                self._send_json(200, result)
+                return
             self._send_json(404, {"ok": False, "error": "Not found"})
 
     return EpicBridgeHandler
@@ -1136,6 +1227,10 @@ class EpicManagerApp:
         self.sessions_lock = threading.RLock()
         self.outbox_lock = threading.Lock()
         self.extension_outbox = []
+        self.ledger_rpc_lock = threading.Lock()
+        self.extension_ledger_rpcs = []
+        self.ledger_rpc_waiters = {}
+        self.prefer_extension_ledger_rpc = False
         self.webhook_secret = load_webhook_secret()
         self.bridge_server = None
 
@@ -1945,11 +2040,17 @@ class EpicManagerApp:
                 )
         with self.outbox_lock:
             outbox_copy = list(self.extension_outbox)
+        with self.ledger_rpc_lock:
+            ledger_rpc_copy = [
+                {"id": r["id"], "path": r["path"], "payload": r["payload"]}
+                for r in self.extension_ledger_rpcs
+            ]
         return {
             "ok": True,
             "activeBuyers": active_buyers,
             "watchedChats": watched,
             "outbox": outbox_copy,
+            "ledgerRpc": ledger_rpc_copy,
         }
 
     def ack_outbox_message(self, msg_id):
@@ -1957,6 +2058,23 @@ class EpicManagerApp:
             return
         with self.outbox_lock:
             self.extension_outbox = [m for m in self.extension_outbox if m.get("id") != msg_id]
+
+    def resolve_ledger_rpc_result(self, body):
+        rpc_id = str(body.get("id") or "").strip()
+        if not rpc_id:
+            return {"ok": False, "error": "Missing id"}
+        with self.ledger_rpc_lock:
+            self.extension_ledger_rpcs = [r for r in self.extension_ledger_rpcs if r.get("id") != rpc_id]
+            waiter = self.ledger_rpc_waiters.get(rpc_id)
+            if waiter is not None:
+                try:
+                    status = int(body.get("status") or 0)
+                except Exception:
+                    status = 0
+                data = body.get("data")
+                waiter["result"] = (status, data if data is not None else {})
+                waiter["event"].set()
+        return {"ok": True}
 
     def _log_diag(self, message):
         try:
@@ -2155,7 +2273,7 @@ class EpicManagerApp:
 
     # ---------- Ledger HTTP + PlayerOK Messaging Helpers ----------
 
-    def _ledger_post(self, path, payload):
+    def _direct_ledger_post(self, path, payload):
         url = f"{LEDGER_BASE_URL}{path}"
         headers = {
             "Content-Type": "application/json",
@@ -2182,6 +2300,37 @@ class EpicManagerApp:
             return err.code, parsed
         except Exception as exc:
             return 0, {"error": str(exc)}
+
+    def _call_ledger_via_extension(self, path, payload, timeout_sec=15.0):
+        rpc_id = uuid.uuid4().hex
+        evt = threading.Event()
+        waiter = {"event": evt, "result": None}
+        with self.ledger_rpc_lock:
+            self.ledger_rpc_waiters[rpc_id] = waiter
+            self.extension_ledger_rpcs.append({"id": rpc_id, "path": path, "payload": payload})
+        self._log_diag(f"[RPC] queued extension Ledger RPC {path} (id={rpc_id[:8]})")
+        evt.wait(timeout=timeout_sec)
+        with self.ledger_rpc_lock:
+            self.extension_ledger_rpcs = [r for r in self.extension_ledger_rpcs if r.get("id") != rpc_id]
+            self.ledger_rpc_waiters.pop(rpc_id, None)
+        if waiter["result"] is not None:
+            return waiter["result"]
+        return 0, {"error": "Chrome extension did not respond (keep Chrome open & signed into Ledger)"}
+
+    def _ledger_post(self, path, payload):
+        if self.prefer_extension_ledger_rpc:
+            ext_status, ext_data = self._call_ledger_via_extension(path, payload)
+            if ext_status != 0:
+                return ext_status, ext_data
+
+        status, data = self._direct_ledger_post(path, payload)
+        if status in (0, 401):
+            ext_status, ext_data = self._call_ledger_via_extension(path, payload)
+            if ext_status != 0:
+                if ext_status != 401:
+                    self.prefer_extension_ledger_rpc = True
+                return ext_status, ext_data
+        return status, data
 
     def _fallback_ledger_send_if_unacked(self, msg_id, recipient, text, delay_sec=4.0):
         time.sleep(delay_sec)
@@ -2369,6 +2518,9 @@ class EpicManagerApp:
 
         if status_code == 404:
             self.set_session_status(buyer_key, "NO_LEDGER_ORDER")
+            return False
+        if status_code == 401:
+            self.set_session_status(buyer_key, "AUTH_FAILED", "Sign in to Ledger in Chrome, then Retry")
             return False
         if status_code < 200 or status_code >= 300 or not isinstance(gen_data, dict):
             err_msg = gen_data.get("error") if isinstance(gen_data, dict) else f"HTTP {status_code}"
@@ -2720,9 +2872,12 @@ class EpicManagerApp:
 
                 session["auto_slept_state"] = None
                 self.set_session_status(buyer_key, "SUBMITTING_2FA")
-                cdp.fill_2fa_code(code)
-                time.sleep(0.35)
-                self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
+                filled = cdp.fill_2fa_code(code)
+                self._log_diag(f"[2FA] buyer={session.get('buyer_username')} otp_filled={filled}")
+                time.sleep(0.4)
+                check_st = self._detect_state_safe(session)
+                if check_st.get("kind") in ("MFA_PROMPT", "MFA_METHOD_CHOOSER", "UNKNOWN"):
+                    self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
 
                 deadline = time.time() + 10.0
                 while time.time() < deadline and self._session_alive(buyer_key):

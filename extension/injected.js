@@ -321,8 +321,33 @@
     return ledgerDeal;
   }
 
+  let lastEmittedChatMetaHash = '';
+  function emitChatQueryMetadataToBridge() {
+    try {
+      if (!capturedChatMessagesQuery?.query && !currentSellerIdentity.id && !currentSellerIdentity.username) {
+        return;
+      }
+      const nextPayload = {
+        chatMessagesQuery: capturedChatMessagesQuery || null,
+        sellerIdentity: {
+          id: currentSellerIdentity.id || null,
+          username: currentSellerIdentity.username || null
+        }
+      };
+      const hash = JSON.stringify(nextPayload);
+      if (hash === lastEmittedChatMetaHash) return;
+      lastEmittedChatMetaHash = hash;
+      window.postMessage({
+        source: 'PLAYEROK_CHAT_META_SYNC',
+        ...nextPayload
+      }, window.location.origin);
+    } catch {}
+  }
+
   function refreshSellerIdentity(cache = {}) {
     try {
+      const prevId = currentSellerIdentity.id;
+      const prevUser = currentSellerIdentity.username;
       const sources = [cache];
       const apollo = window.__APOLLO_CLIENT__?.cache?.extract?.();
       if (apollo && typeof apollo === 'object') sources.push(apollo);
@@ -341,6 +366,9 @@
             if (node.username) currentSellerIdentity.username = String(node.username);
           }
         }
+      }
+      if (currentSellerIdentity.id !== prevId || currentSellerIdentity.username !== prevUser) {
+        emitChatQueryMetadataToBridge();
       }
     } catch {}
   }
@@ -896,6 +924,7 @@
       try {
         sessionStorage.setItem('__pk_chat_messages_query__', JSON.stringify(capturedChatMessagesQuery));
       } catch (_) {}
+      emitChatQueryMetadataToBridge();
     }
   }
 
