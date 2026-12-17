@@ -593,6 +593,7 @@ class CDPClient:
         self.ws = None
         self.target_id = None
         self.cmd_id = 0
+        self.bg_viewport_applied = False
 
     def close(self):
         with self.lock:
@@ -603,6 +604,7 @@ class CDPClient:
                     pass
                 self.ws = None
                 self.target_id = None
+            self.bg_viewport_applied = False
 
     def _find_target(self):
         url = f"http://127.0.0.1:{self.port}/json"
@@ -615,6 +617,40 @@ class CDPClient:
             if "epicgames.com" in (t.get("url") or "").lower():
                 return t
         return pages[0]
+
+    def _call_on_open_ws(self, method, params=None, timeout=2.0):
+        """Send a best-effort CDP command while self.lock is already held and self.ws is connected."""
+        if self.ws is None:
+            return None
+        try:
+            self.cmd_id += 1
+            expected_id = self.cmd_id
+            payload = {"id": expected_id, "method": method}
+            if params is not None:
+                payload["params"] = params
+            prev_timeout = None
+            try:
+                prev_timeout = self.ws.gettimeout()
+                self.ws.settimeout(timeout)
+            except Exception:
+                pass
+            try:
+                self.ws.send(json.dumps(payload))
+                deadline = time.time() + timeout
+                while time.time() < deadline:
+                    raw = self.ws.recv()
+                    msg = json.loads(raw)
+                    if msg.get("id") == expected_id:
+                        return msg.get("result", {})
+            finally:
+                if prev_timeout is not None:
+                    try:
+                        self.ws.settimeout(prev_timeout)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return None
 
     def _ensure_connected(self):
         target = self._find_target()
@@ -630,6 +666,47 @@ class CDPClient:
             self.ws = None
         self.ws = websocket.create_connection(target["webSocketDebuggerUrl"], timeout=5)
         self.target_id = target.get("id")
+        self.bg_viewport_applied = False
+        self._call_on_open_ws("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        self._call_on_open_ws("Page.setWebLifecycleState", {"state": "active"})
+
+    def ensure_background_active(self, viewport_collapsed=False, doc_hidden=False):
+        if viewport_collapsed and not self.bg_viewport_applied:
+            try:
+                self.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": 1100, "height": 820, "deviceScaleFactor": 1, "mobile": False},
+                )
+                self.bg_viewport_applied = True
+            except Exception:
+                pass
+        if doc_hidden or viewport_collapsed:
+            try:
+                self.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+            except Exception:
+                pass
+            try:
+                self.call("Page.setWebLifecycleState", {"state": "active"})
+            except Exception:
+                pass
+
+    def clear_background_viewport(self):
+        try:
+            self.call("Emulation.clearDeviceMetricsOverride")
+        except Exception:
+            pass
+        self.bg_viewport_applied = False
+
+    def minimize_window(self):
+        try:
+            win = self.call("Browser.getWindowForTarget")
+            win_id = win.get("windowId") if isinstance(win, dict) else None
+            if win_id is not None:
+                self.call("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "minimized"}})
+                return True
+        except Exception:
+            pass
+        return False
 
     def call(self, method, params=None):
         with self.lock:
@@ -685,7 +762,12 @@ class CDPClient:
             f"""
             const el = {js_find_element_expr};
             if (!el) return null;
+            window.__epicClickState = 'armed';
+            try {{
+              el.addEventListener('click', () => {{ window.__epicClickState = 'fired'; }}, {{ once: true, capture: true }});
+            }} catch (_) {{}}
             el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            try {{ el.focus(); }} catch (_) {{}}
             const r = el.getBoundingClientRect();
             if (!r || r.width <= 0 || r.height <= 0) return null;
             return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
@@ -695,6 +777,7 @@ class CDPClient:
             return False
         x = float(rect["x"])
         y = float(rect["y"])
+        needs_js_fallback = False
         try:
             self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
             self.call(
@@ -705,7 +788,12 @@ class CDPClient:
                 "Input.dispatchMouseEvent",
                 {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
             )
+            time.sleep(0.06)
+            click_state = self.eval_js("return window.__epicClickState || 'navigated';")
+            needs_js_fallback = click_state == "armed"
         except Exception:
+            needs_js_fallback = True
+        if needs_js_fallback:
             self.eval_js(
                 f"""
                 const el = {js_find_element_expr};
@@ -926,7 +1014,8 @@ const isVisible = (el, minW = 10, minH = 10) => {
   if (el.closest('[hidden], [aria-hidden="true"], [inert], template')) return false;
   const r = el.getBoundingClientRect();
   if (!r || r.width < minW || r.height < minH) return false;
-  if (r.bottom <= 0 || r.right <= 0 || r.top >= window.innerHeight || r.left >= window.innerWidth) return false;
+  const hasViewport = window.innerWidth > 20 && window.innerHeight > 20;
+  if (hasViewport && (r.bottom <= 0 || r.right <= 0 || r.top >= window.innerHeight || r.left >= window.innerWidth)) return false;
   let cur = el;
   while (cur && cur.nodeType === 1) {
     const st = getComputedStyle(cur);
@@ -951,6 +1040,7 @@ const isVisible = (el, minW = 10, minH = 10) => {
 const isInteractableInput = (el) => {
   if (!el || el.disabled || el.readOnly || el.tabIndex === -1) return false;
   if (!isVisible(el, 60, 18)) return false;
+  if (window.innerWidth <= 20 || window.innerHeight <= 20) return true;
   const r = el.getBoundingClientRect();
   const cx = Math.min(window.innerWidth - 2, Math.max(2, r.left + r.width / 2));
   const cy = Math.min(window.innerHeight - 2, Math.max(2, r.top + r.height / 2));
@@ -1175,6 +1265,8 @@ return {
   otpCount: readyOtpBoxInputs.length,
   sampleText: bodyTextRaw.slice(0, 320),
   buttonTexts: buttonTexts.slice(0, 20),
+  viewportCollapsed: window.innerWidth < 300 || window.innerHeight < 300,
+  documentHidden: Boolean(document.hidden),
 };
 """
 
@@ -1413,15 +1505,10 @@ class EpicManagerApp:
             pass
         return pids
 
-    def focus_buyer_window(self, buyer_name):
-        with self.sessions_lock:
-            session = self.active_sessions.get(buyer_name)
-        if not session:
-            return
-        if session.get("sleeping"):
-            self.set_session_sleeping(buyer_name, False, from_ui=True)
+    def _find_session_window_hwnds(self, session):
+        if os.name != "nt":
+            return []
         target_pids = self.get_session_tree_pids(session["pid"])
-
         user32 = ctypes.windll.user32
         WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
         found_hwnds = []
@@ -1431,13 +1518,53 @@ class EpicManagerApp:
                 pid_out = wintypes.DWORD()
                 user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_out))
                 if pid_out.value in target_pids:
-                    length = user32.GetWindowTextLengthW(hwnd)
-                    if length > 0:
+                    if user32.GetWindowTextLengthW(hwnd) > 0:
                         found_hwnds.append(hwnd)
             return True
 
         try:
             user32.EnumWindows(WNDENUMPROC(callback), 0)
+        except Exception:
+            pass
+        return found_hwnds
+
+    def minimize_buyer_window(self, buyer_name):
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_name)
+        if not session or session.get("sleeping"):
+            return False
+        cdp = session.get("cdp")
+        if cdp and cdp.minimize_window():
+            return True
+        if os.name != "nt":
+            return False
+        user32 = ctypes.windll.user32
+        hwnds = self._find_session_window_hwnds(session)
+        if hwnds:
+            try:
+                user32.ShowWindow(hwnds[0], 6)  # SW_MINIMIZE
+                return True
+            except Exception:
+                pass
+        return False
+
+    def focus_buyer_window(self, buyer_name):
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_name)
+        if not session:
+            return
+        session["user_focused"] = True
+        session["minimized_once"] = True
+        if session.get("sleeping"):
+            self.set_session_sleeping(buyer_name, False, from_ui=True)
+        cdp = session.get("cdp")
+        if cdp:
+            threading.Thread(target=cdp.clear_background_viewport, daemon=True).start()
+        if os.name != "nt":
+            return
+        user32 = ctypes.windll.user32
+        found_hwnds = self._find_session_window_hwnds(session)
+        try:
             if found_hwnds:
                 hwnd = found_hwnds[0]
                 if user32.IsIconic(hwnd):
@@ -1988,7 +2115,7 @@ class EpicManagerApp:
         except Exception:
             pass
 
-    def _spawn_chrome_process(self, safe_name):
+    def _spawn_chrome_process(self, safe_name, start_minimized=False):
         chrome_path = self.get_chrome_path()
         if not chrome_path:
             raise RuntimeError("Could not find Google Chrome.")
@@ -1997,6 +2124,13 @@ class EpicManagerApp:
         self._configure_profile_preferences(profile_dir)
         port = self.get_free_port()
 
+        popen_kwargs = {}
+        if start_minimized and os.name == "nt":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+            popen_kwargs["startupinfo"] = si
+
         proc = subprocess.Popen(
             [
                 chrome_path,
@@ -2004,6 +2138,7 @@ class EpicManagerApp:
                 f"--remote-debugging-port={port}",
                 "--remote-allow-origins=*",
                 "--new-window",
+                "--window-size=1100,820",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--enable-low-end-device-mode",
@@ -2012,13 +2147,19 @@ class EpicManagerApp:
                 "--disable-dev-shm-usage",
                 "--disable-sync",
                 "--disable-background-networking",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling",
+                "--disable-ipc-flooding-protection",
+                "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,BackForwardCache",
                 "--disable-default-apps",
                 "--disable-component-update",
                 "--disable-domain-reliability",
                 "--renderer-process-limit=1",
                 "--js-flags=--max-old-space-size=128",
                 "https://www.epicgames.com/id/login",
-            ]
+            ],
+            **popen_kwargs,
         )
         return proc, profile_dir, port
 
@@ -2230,7 +2371,6 @@ class EpicManagerApp:
                         self.set_session_sleeping(existing["buyer_key"], False, from_ui=True)
                     self.ensure_worker_running(existing["buyer_key"])
                     existing["wake_event"].set()
-                    self.focus_buyer_window(existing["buyer_key"])
                     summary = existing["cred_queue"].snapshot_summary()
                     self._log_diag(
                         f"[QUEUE] reused buyer={existing.get('buyer_username')} chat={(chat_id or '')[:8]} "
@@ -2245,7 +2385,7 @@ class EpicManagerApp:
                     }
                     return
 
-                proc, profile_dir, port = self._spawn_chrome_process(safe_name)
+                proc, profile_dir, port = self._spawn_chrome_process(safe_name, start_minimized=True)
                 session = self.add_buyer_row(
                     safe_name,
                     proc.pid,
@@ -2257,6 +2397,9 @@ class EpicManagerApp:
                     buyer_username=raw_buyer or safe_name,
                     initial_state="STARTING",
                 )
+                session["start_minimized"] = True
+                session["minimized_once"] = False
+                session["user_focused"] = False
                 session["cred_queue"].add_initial_data(
                     checkout_combos=checkout_combos,
                     chat_combos=chat_combos,
@@ -2505,7 +2648,20 @@ class EpicManagerApp:
     def _detect_state_safe(self, session):
         try:
             res = session["cdp"].eval_js(DETECT_PAGE_STATE_JS)
-            return res if isinstance(res, dict) else {"kind": "UNKNOWN", "url": ""}
+            if not isinstance(res, dict):
+                return {"kind": "UNKNOWN", "url": ""}
+            collapsed = bool(res.get("viewportCollapsed"))
+            hidden = bool(res.get("documentHidden"))
+            if collapsed or hidden:
+                session["cdp"].ensure_background_active(
+                    viewport_collapsed=collapsed,
+                    doc_hidden=hidden,
+                )
+                if collapsed:
+                    res2 = session["cdp"].eval_js(DETECT_PAGE_STATE_JS)
+                    if isinstance(res2, dict):
+                        return res2
+            return res
         except Exception:
             return {"kind": "UNKNOWN", "url": ""}
 
@@ -2880,6 +3036,11 @@ class EpicManagerApp:
                 break
             except Exception:
                 time.sleep(0.3)
+
+        if session.get("start_minimized") and not session.get("minimized_once") and not session.get("user_focused"):
+            session["minimized_once"] = True
+            self.minimize_buyer_window(buyer_key)
+            cdp.ensure_background_active(viewport_collapsed=True, doc_hidden=True)
 
         while self._session_alive(buyer_key):
             if not self._wait_if_paused_or_sleeping(session):
