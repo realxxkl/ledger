@@ -58,6 +58,16 @@
     'online', 'offline', 'playerok', 'fortnite', 'vbucks', 'epic', 'epicgames',
     'authenticate', 'login', 'order', 'today', 'yesterday'
   ]);
+  const EPIC_QUEUE_NON_LOGIN_WORDS = new Set([
+    'gmail', 'mail', 'yandex', 'rambler', 'outlook', 'icloud', 'yahoo', 'hotmail',
+    'inbox', 'list', 'bk', 'check', 'sent', 'wrong', 'invalid', 'error', 'failed',
+    'worked', 'working', 'problem', 'issue', 'help', 'forgot', 'remember', 'unknown',
+    'empty', 'changed', 'updated', 'steam', 'xbox', 'psn', 'google', 'apple',
+    'nintendo', 'account', 'reset', 'change', 'here', 'none', 'null'
+  ]);
+  const EPIC_EMAIL_LABEL_WORDS_SRC = '(?:почт[аы]?|майл|мэйл|меил|мэил|мыло|е-?м[еэ]йл|и-?м[еэ]йл|e-?mail|mail|логин|лог|login)';
+  const EPIC_PASS_LABEL_WORDS_SRC = '(?:парол[ьяи]?|пасс?ворд|pass(?:word)?|pwd|пасс+|пас|parol)';
+  const EPIC_PASS_PREPOSITION_SRC = '(?:\\s+(?:от|для|for)\\s+(?:почт[аы]?|майл[а]?|акк(?:аунт)?[а]?|эпик[а]?|e-?mail|mail|epic))?';
   const EPIC_BOT_SELF_MESSAGES = [
     'Неверная почта. Пожалуйста',
     'Неверный пароль. Пожалуйста',
@@ -3300,10 +3310,14 @@
 
   function isUsableLabeledPasswordJs(cand, ignoredSet = null) {
     const c = String(cand || '').trim().replace(/^[`'"]+|[`'"]+$/g, '');
-    if (c.length < 4 || c.length > 96) return false;
+    if (c.length < 4 || c.length > 96 || /\s/.test(c)) return false;
     if (new RegExp(`^${EPIC_QUEUE_EMAIL_RE.source}$`, 'i').test(c)) return false;
+    if (/^https?:\/\//i.test(c) || isValidUuid(c)) return false;
+    if (EPIC_QUEUE_TIME_RE.test(c) || EPIC_QUEUE_DATE_RE.test(c)) return false;
+    if (/[₽$€]/.test(c) || /^\d+(?:[.,]\d+)?(?:руб\.?|rub|usd)$/i.test(c)) return false;
+    if (!EPIC_QUEUE_ASCII_RE.test(c)) return false;
     const low = c.toLowerCase().replace(/[.,!?:;]+$/, '');
-    if (EPIC_QUEUE_FILLER.has(low)) return false;
+    if (EPIC_QUEUE_FILLER.has(low) || EPIC_QUEUE_NON_LOGIN_WORDS.has(low)) return false;
     if (ignoredSet && ignoredSet.has(low)) return false;
     return true;
   }
@@ -3333,35 +3347,135 @@
     return true;
   }
 
-  function parseCredentialsFromOrderedLines(rawLines, options = {}) {
-    const combos = [];
-    const extraEmails = [];
-    const extraPasswords = [];
-    if (!Array.isArray(rawLines) || rawLines.length === 0) {
-      return { combos, extraEmails, extraPasswords };
+  function extractInvalidLoginCandidateJs(rawRest, labelWord, hasExplicitSep, ignoredSet = null) {
+    const trimmed = String(rawRest || '').trim();
+    if (!trimmed) return null;
+    const words = trimmed.split(/\s+/);
+    if (!hasExplicitSep && words.length > 2) return null;
+    const tok = words[0].replace(/^[`'"]+|[`'"]+$/g, '').replace(/[.,;:!?)]+$/, '');
+    if (words.length > 3 && !/[@\d]/.test(tok)) return null;
+    if (tok.length < 3 || tok.length > 96) return null;
+    if (isValidBuyerEmailJs(tok)) return null;
+    if (/@(?:.*\.)?(?:playerok\.com|epicgames\.com)$/i.test(tok) || /^(?:noreply|no-reply)@/i.test(tok)) return null;
+    if (!/^[A-Za-z0-9._%+\-@]+$/.test(tok) || !/[A-Za-z]/.test(tok)) return null;
+    if (/^https?:\/\//i.test(tok) || isValidUuid(tok)) return null;
+    if (EPIC_QUEUE_TIME_RE.test(tok) || EPIC_QUEUE_DATE_RE.test(tok)) return null;
+    const low = tok.toLowerCase();
+    if (EPIC_QUEUE_FILLER.has(low) || EPIC_QUEUE_NON_LOGIN_WORDS.has(low)) return null;
+    if (!hasExplicitSep && ignoredSet && ignoredSet.has(low)) return null;
+    if (!hasExplicitSep && /^(?:e-?mail|mail|login)$/i.test(labelWord || '') && !/[\d@._\-]/.test(tok)) {
+      return null;
     }
+    return tok;
+  }
 
-    const permissive = options.permissive === true;
-    const ignoredSet = buildIgnoredTokenSet(options.ignoredTokens);
-    const labelOnlyPassRe = /^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]?\s*$/i;
-    const labelOnlyEmailRe = /^(?:почт[аы]?|e-?mail|mail|логин|login)\s*[:=\-–—]?\s*$/i;
-    const passLabelRe = /^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]\s*(.+)$/i;
-    const emailLabelRe = /^(?:почт[аы]?|e-?mail|mail|логин|login)\s*[:=\-–—]\s*(.+)$/i;
-    const inlinePassAfterEmailRe = /(?:^|[\s:;|\-,/])(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—\s]\s*(\S+)/i;
-
+  function normalizeAndSplitCredentialLinesJs(rawLines) {
     const lines = [];
+    const anyLabelSrc = `(?:${EPIC_EMAIL_LABEL_WORDS_SRC}|${EPIC_PASS_LABEL_WORDS_SRC})`;
+    const splitExplicitRe = new RegExp(
+      `(\\S)([\\s;,|]+|\\/\\s*)(${anyLabelSrc}${EPIC_PASS_PREPOSITION_SRC}\\s*(?:[:=\\-–—−―→]|->))`,
+      'gi'
+    );
+    const splitSpaceRe = new RegExp(
+      `(\\S)([\\s;,|]+)(${anyLabelSrc})(?=\\s+\\S)`,
+      'gi'
+    );
+    const isLabelPreposition = (prefix) => /(?:^|\s)(?:от|для|for|from)$/i.test(prefix);
+    const isPureLabelWord = (prefix) => {
+      const m = prefix.match(/([^\s/:;=,\-]+)\s*$/);
+      if (!m) return false;
+      return new RegExp(`^${anyLabelSrc}$`, 'i').test(m[1]);
+    };
+
     for (const chunk of rawLines) {
       if (typeof chunk !== 'string' || !chunk.trim()) continue;
       const cleaned = chunk
         .replace(EPIC_QUEUE_URL_RE, ' ')
         .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ' ');
-      for (const ln of cleaned.split(/[\r\n]+/)) {
-        const trimmed = ln.trim();
-        if (trimmed) lines.push(trimmed);
+      for (const rawLn of cleaned.split(/[\r\n]+/)) {
+        let ln = rawLn.replace(/\s+\d{1,2}:\d{2}(?::\d{2})?$/, '').trim();
+        if (!ln) continue;
+        ln = ln.replace(
+          /\b([A-Za-z0-9._%+\-]+)([ \t]*)@([ \t]*)([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b/g,
+          (full, local, sp1, sp2, domain) => {
+            if ((sp1 || sp2) && /^(?:e-?mail|mail|login)$/i.test(local)) return full;
+            return `${local}@${domain}`;
+          }
+        );
+        ln = ln.replace(splitExplicitRe, (m, prev, sep, labelPart, offset, str) => {
+          const before = str.slice(0, offset + 1);
+          if (isLabelPreposition(before)) return m;
+          if (sep.startsWith('/') && isPureLabelWord(before)) return m;
+          return `${prev}\n${labelPart}`;
+        });
+        ln = ln.replace(splitSpaceRe, (m, prev, _sep, labelPart, offset, str) => {
+          const before = str.slice(0, offset + 1);
+          if (isLabelPreposition(before)) return m;
+          return `${prev}\n${labelPart}`;
+        });
+        for (const subLn of ln.split('\n')) {
+          const trimmed = subLn.trim();
+          if (trimmed) lines.push(trimmed);
+        }
       }
     }
+    return lines;
+  }
+
+  function parseCredentialsFromOrderedLines(rawLines, options = {}) {
+    const combos = [];
+    const extraEmails = [];
+    const extraPasswords = [];
+    const invalidLogins = [];
+    if (!Array.isArray(rawLines) || rawLines.length === 0) {
+      return { combos, extraEmails, extraPasswords, invalidLogins };
+    }
+
+    const permissive = options.permissive === true;
+    const ignoredSet = buildIgnoredTokenSet(options.ignoredTokens);
+    const labelOnlyPassRe = new RegExp(
+      `^(?:${EPIC_PASS_LABEL_WORDS_SRC})${EPIC_PASS_PREPOSITION_SRC}\\s*(?:[:=\\-–—−―→]|->)?\\s*$`,
+      'i'
+    );
+    const labelOnlyEmailRe = new RegExp(
+      `^(?:${EPIC_EMAIL_LABEL_WORDS_SRC})\\s*(?:[:=\\-–—−―→]|->)?\\s*$`,
+      'i'
+    );
+    const passLabelRe = new RegExp(
+      `^(${EPIC_PASS_LABEL_WORDS_SRC})(${EPIC_PASS_PREPOSITION_SRC})(?:\\s*([:=\\-–—−―→]|->)\\s*|\\s+)(.+)$`,
+      'i'
+    );
+    const emailLabelRe = new RegExp(
+      `^(${EPIC_EMAIL_LABEL_WORDS_SRC})(?:\\s*([:=\\-–—−―→]|->)\\s*|\\s+)(.+)$`,
+      'i'
+    );
+    const inlinePassAfterEmailRe = new RegExp(
+      `(?:^|[\\s:;|\\-,/])(${EPIC_PASS_LABEL_WORDS_SRC})${EPIC_PASS_PREPOSITION_SRC}(?:\\s*([:=\\-–—−―→]|->)\\s*|\\s+)(\\S+)`,
+      'i'
+    );
+
+    const isAcceptedPassCandidate = (labelWord, hasExplicitSep, rawRest, candTok) => {
+      if (!isUsableLabeledPasswordJs(candTok, ignoredSet)) return false;
+      const cleanTok = candTok.replace(/^[`'"]+|[`'"]+$/g, '');
+      const isEngLabel = /^(?:pass(?:word)?|pwd|parol)$/i.test(labelWord || '');
+      if (!hasExplicitSep) {
+        const restWords = String(rawRest || '').trim().split(/\s+/);
+        if (isEngLabel) {
+          const hasDigit = /[0-9]/.test(cleanTok);
+          const hasSymbol = /[^A-Za-z0-9]/.test(cleanTok);
+          const hasMixedCase = /[a-z]/.test(cleanTok) && /[A-Z]/.test(cleanTok);
+          if (!(hasDigit || hasSymbol || hasMixedCase)) return false;
+        } else if (/^[a-z]{4,}$/.test(cleanTok) && restWords.length > 1) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const lines = normalizeAndSplitCredentialLinesJs(rawLines);
 
     let pendingEmail = null;
+    let pendingPassword = null;
     let expectNextLine = null;
 
     const handleEmailMatch = (lineText, emailHit) => {
@@ -3369,14 +3483,22 @@
       extraEmails.push(em);
       const afterRaw = lineText.slice(emailHit.end);
       const pwInline = afterRaw.match(inlinePassAfterEmailRe);
-      if (pwInline && isUsableLabeledPasswordJs(pwInline[1], ignoredSet)) {
-        combos.push({ email: em, password: pwInline[1].trim().replace(/^[`'"]+|[`'"]+$/g, '') });
+      if (pwInline && isAcceptedPassCandidate(pwInline[1], Boolean(pwInline[2]), pwInline[3], pwInline[3])) {
+        combos.push({ email: em, password: pwInline[3].trim().replace(/^[`'"]+|[`'"]+$/g, '') });
         pendingEmail = null;
+        pendingPassword = null;
         return;
       }
       const delimM = afterRaw.match(/^[\s:;|\-,/]+(\S+)/);
       if (delimM && isCleanPasswordTokenJs(delimM[1], false, ignoredSet)) {
         combos.push({ email: em, password: delimM[1].trim().replace(/^[`'"]+|[`'"]+$/g, '') });
+        pendingEmail = null;
+        pendingPassword = null;
+        return;
+      }
+      if (pendingPassword) {
+        combos.push({ email: em, password: pendingPassword });
+        pendingPassword = null;
         pendingEmail = null;
         return;
       }
@@ -3384,6 +3506,15 @@
     };
 
     for (const line of lines) {
+      const startsNewLabel =
+        labelOnlyPassRe.test(line) ||
+        labelOnlyEmailRe.test(line) ||
+        passLabelRe.test(line) ||
+        emailLabelRe.test(line);
+      if (expectNextLine && startsNewLabel) {
+        expectNextLine = null;
+      }
+
       if (expectNextLine === 'password') {
         expectNextLine = null;
         if (isUsableLabeledPasswordJs(line, ignoredSet) && !/\s/.test(line)) {
@@ -3391,8 +3522,10 @@
           if (pendingEmail) {
             combos.push({ email: pendingEmail, password: cand });
             pendingEmail = null;
+            pendingPassword = null;
           } else {
             extraPasswords.push(cand);
+            pendingPassword = cand;
           }
           continue;
         }
@@ -3403,6 +3536,11 @@
         const emailHit = findFirstBuyerEmailInText(line);
         if (emailHit) {
           handleEmailMatch(line, emailHit);
+          continue;
+        }
+        const badLogin = extractInvalidLoginCandidateJs(line, 'логин', true, ignoredSet);
+        if (badLogin) {
+          invalidLogins.push(badLogin);
           continue;
         }
       }
@@ -3419,25 +3557,44 @@
 
       const passMatch = line.match(passLabelRe);
       if (passMatch) {
-        const cand = passMatch[1].trim().split(/\s+/)[0] || '';
-        if (isUsableLabeledPasswordJs(cand, ignoredSet)) {
-          const cleanPw = cand.replace(/^[`'"]+|[`'"]+$/g, '');
-          if (pendingEmail) {
-            combos.push({ email: pendingEmail, password: cleanPw });
-            pendingEmail = null;
-          } else {
-            extraPasswords.push(cleanPw);
+        const passLabelWord = passMatch[1];
+        const passSep = passMatch[3] || '';
+        const passRest = passMatch[4].trim();
+        const firstTok = line.split(/\s+/)[0] || '';
+        const isHyphenEmailToken = (!passSep || passSep === '-') && !/\s/.test(firstTok) && isValidBuyerEmailJs(firstTok);
+        if (!isHyphenEmailToken) {
+          const cand = passRest.split(/\s+/)[0] || '';
+          if (isAcceptedPassCandidate(passLabelWord, Boolean(passSep), passRest, cand)) {
+            const cleanPw = cand.replace(/^[`'"]+|[`'"]+$/g, '');
+            if (pendingEmail) {
+              combos.push({ email: pendingEmail, password: cleanPw });
+              pendingEmail = null;
+              pendingPassword = null;
+            } else {
+              extraPasswords.push(cleanPw);
+              pendingPassword = cleanPw;
+            }
           }
+          continue;
         }
-        continue;
       }
 
       const emailLabelMatch = line.match(emailLabelRe);
       if (emailLabelMatch) {
-        const sub = emailLabelMatch[1];
+        const emailLabelWord = emailLabelMatch[1];
+        const hasExplicitSep = Boolean(emailLabelMatch[2]);
+        const sub = emailLabelMatch[3];
         const emailHit = findFirstBuyerEmailInText(sub);
         if (emailHit) {
           handleEmailMatch(sub, emailHit);
+          continue;
+        }
+        const badLogin = extractInvalidLoginCandidateJs(sub, emailLabelWord, hasExplicitSep, ignoredSet);
+        if (badLogin) {
+          invalidLogins.push(badLogin);
+          continue;
+        }
+        if (hasExplicitSep) {
           continue;
         }
       }
@@ -3451,6 +3608,7 @@
       if (pendingEmail && isCleanPasswordTokenJs(line, false, ignoredSet)) {
         combos.push({ email: pendingEmail, password: line.trim().replace(/^[`'"]+|[`'"]+$/g, '') });
         pendingEmail = null;
+        pendingPassword = null;
         continue;
       }
 
@@ -3459,25 +3617,29 @@
       }
     }
 
-    return { combos, extraEmails, extraPasswords };
+    return { combos, extraEmails, extraPasswords, invalidLogins };
   }
 
   function parseCredentialsTextList(text, options = {}) {
     if (typeof text !== 'string' || !text.trim()) {
-      return { combos: [], extraEmails: [], extraPasswords: [] };
+      return { combos: [], extraEmails: [], extraPasswords: [], invalidLogins: [] };
     }
     return parseCredentialsFromOrderedLines([text], options);
   }
 
   function parseObtainingFieldsToCombos(obtainingFields, options = {}) {
     if (!Array.isArray(obtainingFields) || obtainingFields.length === 0) {
-      return { combos: [], emails: [], passwords: [] };
+      return { combos: [], emails: [], passwords: [], invalidLogins: [] };
     }
     const combos = [];
     const emails = [];
     const passwords = [];
+    const invalidLogins = [];
     let emailCandidate = null;
     let passwordCandidate = null;
+    const ignoredSet = buildIgnoredTokenSet(options.ignoredTokens);
+    const emailFieldRe = new RegExp(EPIC_EMAIL_LABEL_WORDS_SRC, 'i');
+    const passFieldRe = new RegExp(EPIC_PASS_LABEL_WORDS_SRC, 'i');
 
     for (const f of obtainingFields) {
       const label = String(f?.label || '').toLowerCase();
@@ -3485,15 +3647,32 @@
       if (!val) continue;
 
       const parsed = parseCredentialsTextList(val, options);
+      const emailHit = findFirstBuyerEmailInText(val);
+      const isEmailField = emailFieldRe.test(label);
+      const isPassField = passFieldRe.test(label);
+      const hasEffectiveEmail = Boolean(emailHit) || parsed.extraEmails.length > 0 || parsed.combos.length > 0;
+
       for (const c of parsed.combos) combos.push(c);
       for (const e of parsed.extraEmails) emails.push(e);
-      for (const p of parsed.extraPasswords) passwords.push(p);
+      if (!isEmailField || hasEffectiveEmail || isPassField || passFieldRe.test(val)) {
+        for (const p of parsed.extraPasswords) {
+          if (!passwords.includes(p)) passwords.push(p);
+        }
+      }
+      for (const inv of (parsed.invalidLogins || [])) invalidLogins.push(inv);
 
-      const emailHit = findFirstBuyerEmailInText(val);
-      if (/почт|email|e-mail|mail|логин|login/i.test(label) && emailHit) {
-        emailCandidate = emailHit.email;
-      } else if (/парол|pass|pwd/i.test(label) && val && !emailHit) {
+      if (isEmailField) {
+        if (emailHit) {
+          emailCandidate = emailHit.email;
+        } else if (parsed.extraEmails.length > 0) {
+          emailCandidate = parsed.extraEmails[0];
+        } else {
+          const bad = extractInvalidLoginCandidateJs(val, label, true, ignoredSet);
+          if (bad && !invalidLogins.includes(bad)) invalidLogins.push(bad);
+        }
+      } else if (isPassField && val && !emailHit) {
         passwordCandidate = val;
+        if (!passwords.includes(val)) passwords.push(val);
       } else if (!emailHit && parsed.combos.length === 0 && isCleanPasswordTokenJs(val, false, options.ignoredTokens)) {
         if (!passwordCandidate) passwordCandidate = val;
       } else if (emailHit && !emailCandidate) {
@@ -3504,7 +3683,7 @@
     if (emailCandidate && passwordCandidate) {
       combos.unshift({ email: emailCandidate, password: passwordCandidate });
     }
-    return { combos, emails, passwords };
+    return { combos, emails, passwords, invalidLogins };
   }
 
   function extractApolloDataForChat(targetChatId) {
@@ -3768,9 +3947,15 @@
     const walk = (node) => {
       if (!node) return;
       if (node.nodeType === 3) {
-        const txt = String(node.textContent || '').replace(/\s+/g, ' ');
-        if (txt.trim()) {
-          inlineBuf = inlineBuf ? `${inlineBuf} ${txt.trim()}` : txt.trim();
+        const parts = String(node.textContent || '').split(/\r?\n/);
+        for (let i = 0; i < parts.length; i++) {
+          const seg = parts[i].replace(/[ \t\u00A0]+/g, ' ').trim();
+          if (seg) {
+            inlineBuf = inlineBuf ? `${inlineBuf} ${seg}` : seg;
+          }
+          if (i < parts.length - 1) {
+            flushInline();
+          }
         }
         return;
       }
@@ -3787,9 +3972,14 @@
         tag === 'SCRIPT' ||
         tag === 'STYLE' ||
         tag === 'SVG' ||
+        tag === 'TIME' ||
         isComposerCheck(el)
       ) {
         return;
+      }
+      if (tag === 'SPAN' && (!el.children || el.children.length === 0)) {
+        const rawSpanTxt = (el.textContent || '').trim();
+        if (EPIC_QUEUE_TIME_RE.test(rawSpanTxt)) return;
       }
       if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
         try {
@@ -3814,7 +4004,7 @@
 
       const isStandaloneLabelSpan =
         tag === 'SPAN' &&
-        /^(?:получение|данные\s+для\s+получения|почт[аы]?|парол[ья]|e-?mail|mail|логин|password|pass)\s*:?$/i.test(
+        /^(?:получение|данные\s+для\s+получения|почт[аы]?|майл|мыло|парол[ья]|пасс?|e-?mail|mail|логин|лог|password|pass|pwd|login)\s*:?$/i.test(
           (el.textContent || '').trim()
         );
       const isBlock = blockTags.has(tag) || isStandaloneLabelSpan;
@@ -3939,6 +4129,16 @@
       }
     }
 
+    const isFlushRightBubble = (el) => {
+      if (paneRect.width <= 360) return false;
+      const r = el.getBoundingClientRect();
+      return (
+        r.width < paneRect.width * 0.58 &&
+        (r.left - paneRect.left) > paneRect.width * 0.42 &&
+        (paneRect.right - r.right) < paneRect.width * 0.16
+      );
+    };
+
     // 2. Smallest card container matching Почта/Email + credential value or Пароль (without colon requirement)
     const boxCandidates = [];
     for (const el of pane.querySelectorAll('a[href*="/deal/"], [class*="deal" i], [class*="order" i], div, section, article')) {
@@ -3948,8 +4148,9 @@
       const txt = el.innerText || el.textContent || '';
       if (!txt || txt.length > 1800) continue;
       if (/^(?:🔒\s*)?данные\s+товара(?=$|[\s:.,!?()\-])/i.test(txt.trim())) continue;
-      const hasMailLabel = /получение|данные\s+для\s+получения|почт[аы]?|e-?mail|логин/i.test(txt);
-      const hasCreds = Boolean(findFirstBuyerEmailInText(txt)) || /парол[ья]|password/i.test(txt);
+      if (isFlushRightBubble(el) && !/получение|данные\s+для\s+получения/i.test(txt)) continue;
+      const hasMailLabel = /получение|данные\s+для\s+получения|почт[аы]?|майл|мыло|e-?mail|логин|лог/i.test(txt);
+      const hasCreds = Boolean(findFirstBuyerEmailInText(txt)) || /парол[ьяи]?|пасс?|password/i.test(txt);
       if (hasMailLabel && hasCreds) {
         boxCandidates.push({ el, area: r.width * r.height });
       }
@@ -3962,16 +4163,6 @@
         pushCheckoutLine(ln);
       }
     }
-
-    const isFlushRightBubble = (el) => {
-      if (paneRect.width <= 360) return false;
-      const r = el.getBoundingClientRect();
-      return (
-        r.width < paneRect.width * 0.58 &&
-        (r.left - paneRect.left) > paneRect.width * 0.42 &&
-        (paneRect.right - r.right) < paneRect.width * 0.16
-      );
-    };
 
     const bubbleCandidates = Array.from(
       pane.querySelectorAll('[data-testid*="message" i], [class*="message" i], [class*="bubble" i], [class*="text" i], p, span, div')
@@ -4683,6 +4874,7 @@
     const checkoutCombos = [];
     const extraEmails = [];
     const extraPasswords = [];
+    const invalidLogins = [];
     const chatCombos = [];
 
     if (targetDeal?.obtainingFields?.length) {
@@ -4690,6 +4882,7 @@
       checkoutCombos.push(...fromCheckout.combos);
       extraEmails.push(...fromCheckout.emails);
       extraPasswords.push(...fromCheckout.passwords);
+      invalidLogins.push(...(fromCheckout.invalidLogins || []));
     }
 
     if (domData.checkoutLines.length > 0) {
@@ -4697,6 +4890,7 @@
       checkoutCombos.push(...fromDomCheckout.combos);
       extraEmails.push(...fromDomCheckout.extraEmails);
       extraPasswords.push(...fromDomCheckout.extraPasswords);
+      invalidLogins.push(...(fromDomCheckout.invalidLogins || []));
     }
 
     const msgMap = chatKey ? chatMessagesByChatId.get(chatKey) : null;
@@ -4718,6 +4912,7 @@
       chatCombos.push(...fromApiChat.combos);
       extraEmails.push(...fromApiChat.extraEmails);
       extraPasswords.push(...fromApiChat.extraPasswords);
+      invalidLogins.push(...(fromApiChat.invalidLogins || []));
     }
 
     if (domData.chatLines.length > 0) {
@@ -4725,6 +4920,7 @@
       chatCombos.push(...fromDomChat.combos);
       extraEmails.push(...fromDomChat.extraEmails);
       extraPasswords.push(...fromDomChat.extraPasswords);
+      invalidLogins.push(...(fromDomChat.invalidLogins || []));
     }
 
     if (!chatId && !buyerUsername) {
@@ -4763,6 +4959,7 @@
     const finalChatCombos = dedupCombos(chatCombos);
     const finalExtraEmails = dedupStrings(extraEmails, true);
     const finalExtraPasswords = dedupStrings(extraPasswords, false);
+    const finalInvalidLogins = dedupStrings(invalidLogins, true);
 
     console.log('[Playerok Bridge] Epic queue context:', {
       chatId,
@@ -4773,7 +4970,8 @@
       checkoutCombos: finalCheckoutCombos.length,
       chatCombos: finalChatCombos.length,
       extraEmails: finalExtraEmails.length,
-      extraPasswords: finalExtraPasswords.length
+      extraPasswords: finalExtraPasswords.length,
+      invalidLogins: finalInvalidLogins.length
     });
 
     const validResolvedBuyer =
@@ -4797,6 +4995,7 @@
       chatCombos: finalChatCombos,
       extraEmails: finalExtraEmails,
       extraPasswords: finalExtraPasswords,
+      invalidLogins: finalInvalidLogins,
       seenMessageIds,
       latestMessageAtMs
     };

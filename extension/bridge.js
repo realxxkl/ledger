@@ -866,9 +866,16 @@
           }
           const emailCount = Number(res.emails || 0);
           const passCount = Number(res.passwords || res.combos || 0);
+          const invalidLoginCount = Number(res.invalidLogins || 0);
           if (emailCount > 0 || res.combos > 0) {
             statusSpan.style.color = '#10b981';
             statusSpan.textContent = `Queued (${emailCount || 1} email, ${passCount} pass)`;
+          } else if (invalidLoginCount > 0) {
+            statusSpan.style.color = '#f59e0b';
+            statusSpan.textContent = `Queued (not an email${passCount > 0 ? `, ${passCount} pass` : ''})`;
+          } else if (passCount > 0) {
+            statusSpan.style.color = '#f59e0b';
+            statusSpan.textContent = `Queued (no email, ${passCount} pass)`;
           } else {
             statusSpan.style.color = '#f59e0b';
             statusSpan.textContent = 'Queued (no email yet)';

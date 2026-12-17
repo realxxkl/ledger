@@ -144,20 +144,54 @@ FILLER_WORDS = {
     "authenticate", "login", "order", "today", "yesterday",
 }
 
+NON_LOGIN_WORDS = {
+    "gmail", "mail", "yandex", "rambler", "outlook", "icloud", "yahoo", "hotmail",
+    "inbox", "list", "bk", "check", "sent", "wrong", "invalid", "error", "failed",
+    "worked", "working", "problem", "issue", "help", "forgot", "remember", "unknown",
+    "empty", "changed", "updated", "steam", "xbox", "psn", "google", "apple",
+    "nintendo", "account", "reset", "change", "here", "none", "null",
+}
+
+EMAIL_LABEL_WORDS_SRC = r"(?:почт[аы]?|майл|мэйл|меил|мэил|мыло|е-?м[еэ]йл|и-?м[еэ]йл|e-?mail|mail|логин|лог|login)"
+PASS_LABEL_WORDS_SRC = r"(?:парол[ьяи]?|пасс?ворд|pass(?:word)?|pwd|пасс+|пас|parol)"
+PASS_PREPOSITION_SRC = r"(?:\s+(?:от|для|for)\s+(?:почт[аы]?|майл[а]?|акк(?:аунт)?[а]?|эпик[а]?|e-?mail|mail|epic))?"
+_ANY_LABEL_SRC = rf"(?:{EMAIL_LABEL_WORDS_SRC}|{PASS_LABEL_WORDS_SRC})"
+
 PASS_LABEL_RE = re.compile(
-    r"^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]\s*(.+)$",
+    rf"^({PASS_LABEL_WORDS_SRC})({PASS_PREPOSITION_SRC})(?:\s*([:=\-–—−―→]|->)\s*|\s+)(.+)$",
     re.IGNORECASE,
 )
 EMAIL_LABEL_RE = re.compile(
-    r"^(?:почт[аы]?|e-?mail|mail|логин|login)\s*[:=\-–—]\s*(.+)$",
+    rf"^({EMAIL_LABEL_WORDS_SRC})(?:\s*([:=\-–—−―→]|->)\s*|\s+)(.+)$",
     re.IGNORECASE,
 )
-LABEL_ONLY_EMAIL_RE = re.compile(r"^(?:почт[аы]?|e-?mail|mail|логин|login)\s*[:=\-–—]?\s*$", re.IGNORECASE)
-LABEL_ONLY_PASS_RE = re.compile(r"^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]?\s*$", re.IGNORECASE)
+LABEL_ONLY_EMAIL_RE = re.compile(
+    rf"^(?:{EMAIL_LABEL_WORDS_SRC})\s*(?:[:=\-–—−―→]|->)?\s*$",
+    re.IGNORECASE,
+)
+LABEL_ONLY_PASS_RE = re.compile(
+    rf"^(?:{PASS_LABEL_WORDS_SRC}){PASS_PREPOSITION_SRC}\s*(?:[:=\-–—−―→]|->)?\s*$",
+    re.IGNORECASE,
+)
 INLINE_PASS_AFTER_EMAIL_RE = re.compile(
-    r"(?:^|[\s:;|\-,/])(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—\s]\s*(\S+)",
+    rf"(?:^|[\s:;|\-,/])({PASS_LABEL_WORDS_SRC}){PASS_PREPOSITION_SRC}(?:\s*([:=\-–—−―→]|->)\s*|\s+)(\S+)",
     re.IGNORECASE,
 )
+_SPLIT_EXPLICIT_INLINE_RE = re.compile(
+    rf"(\S)([\s;,|]+|/\s*)({_ANY_LABEL_SRC}{PASS_PREPOSITION_SRC}\s*(?:[:=\-–—−―→]|->))",
+    re.IGNORECASE,
+)
+_SPLIT_SPACE_INLINE_RE = re.compile(
+    rf"(\S)([\s;,|]+)({_ANY_LABEL_SRC})(?=\s+\S)",
+    re.IGNORECASE,
+)
+_SPACED_AT_EMAIL_RE = re.compile(
+    r"\b([A-Za-z0-9._%+\-]+)([ \t]*)@([ \t]*)([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b"
+)
+_PREPOSITION_BEFORE_SPLIT_RE = re.compile(r"(?:^|\s)(?:от|для|for|from)$", re.IGNORECASE)
+_PURE_LABEL_TAIL_RE = re.compile(rf"([^\s/:;=,\-]+)\s*$")
+_TRAILING_BUBBLE_TIME_RE = re.compile(r"\s+\d{1,2}:\d{2}(?::\d{2})?$")
+_INVALID_LOGIN_CHARS_RE = re.compile(r"^[A-Za-z0-9._%+\-@]+$")
 
 
 def _clean_email_token(raw_email):
@@ -269,12 +303,20 @@ def extract_2fa_code(text):
 
 def _is_usable_labeled_password(cand, ignored_tokens=None):
     c = str(cand or "").strip().strip("`'\"")
-    if len(c) < 4 or len(c) > 96:
+    if len(c) < 4 or len(c) > 96 or any(ch.isspace() for ch in c):
         return False
     if EMAIL_REGEX.fullmatch(c):
         return False
+    if URL_REGEX.match(c) or UUID_REGEX.match(c):
+        return False
+    if TIME_TOKEN_RE.fullmatch(c) or DATE_TOKEN_RE.fullmatch(c):
+        return False
+    if re.search(r"[₽$€]", c) or re.fullmatch(r"\d+(?:[.,]\d+)?(?:руб\.?|rub|usd)", c, re.IGNORECASE):
+        return False
+    if not ASCII_PRINTABLE_RE.fullmatch(c):
+        return False
     low = c.lower().rstrip(".,!?:;")
-    if low in FILLER_WORDS:
+    if low in FILLER_WORDS or low in NON_LOGIN_WORDS:
         return False
     if ignored_tokens:
         ignored_low = {str(x).strip().lower() for x in ignored_tokens if x and str(x).strip()}
@@ -283,21 +325,156 @@ def _is_usable_labeled_password(cand, ignored_tokens=None):
     return True
 
 
-def parse_chat_message_for_credentials(text, permissive=False, ignored_tokens=None):
+def _extract_invalid_login_candidate(raw_rest, label_word, has_explicit_sep, ignored_tokens=None):
+    trimmed = str(raw_rest or "").strip()
+    if not trimmed:
+        return None
+    words = trimmed.split()
+    if not has_explicit_sep and len(words) > 2:
+        return None
+    tok = words[0].strip("`'\"").rstrip(".,;:!?)")
+    if len(words) > 3 and not re.search(r"[@\d]", tok):
+        return None
+    if len(tok) < 3 or len(tok) > 96:
+        return None
+    if _is_valid_buyer_email(tok):
+        return None
+    if re.search(r"@(?:.*\.)?(?:playerok\.com|epicgames\.com)$", tok, re.IGNORECASE) or re.match(
+        r"^(?:noreply|no-reply)@", tok, re.IGNORECASE
+    ):
+        return None
+    if not _INVALID_LOGIN_CHARS_RE.fullmatch(tok) or not re.search(r"[A-Za-z]", tok):
+        return None
+    if URL_REGEX.match(tok) or UUID_REGEX.match(tok):
+        return None
+    if TIME_TOKEN_RE.fullmatch(tok) or DATE_TOKEN_RE.fullmatch(tok):
+        return None
+    low = tok.lower()
+    if low in FILLER_WORDS or low in NON_LOGIN_WORDS:
+        return None
+    if not has_explicit_sep and ignored_tokens:
+        ignored_low = {str(x).strip().lower() for x in ignored_tokens if x and str(x).strip()}
+        if low in ignored_low:
+            return None
+    if not has_explicit_sep and re.fullmatch(r"e-?mail|mail|login", str(label_word or ""), re.IGNORECASE):
+        if not re.search(r"[\d@._\-]", tok):
+            return None
+    return tok
+
+
+def _normalize_and_split_credential_lines(text):
+    cleaned = URL_REGEX.sub(" ", text)
+    cleaned = UUID_REGEX.sub(" ", cleaned)
+    lines = []
+
+    def _sub_explicit(match):
+        before = match.string[: match.start() + 1]
+        if _PREPOSITION_BEFORE_SPLIT_RE.search(before):
+            return match.group(0)
+        if match.group(2).startswith("/"):
+            tail_m = _PURE_LABEL_TAIL_RE.search(before)
+            if tail_m and re.fullmatch(_ANY_LABEL_SRC, tail_m.group(1), re.IGNORECASE):
+                return match.group(0)
+        return f"{match.group(1)}\n{match.group(3)}"
+
+    def _sub_space(match):
+        before = match.string[: match.start() + 1]
+        if _PREPOSITION_BEFORE_SPLIT_RE.search(before):
+            return match.group(0)
+        return f"{match.group(1)}\n{match.group(3)}"
+
+    def _sub_spaced_at(match):
+        local, sp1, sp2, domain = match.groups()
+        if (sp1 or sp2) and re.fullmatch(r"e-?mail|mail|login", local, re.IGNORECASE):
+            return match.group(0)
+        return f"{local}@{domain}"
+
+    for raw_ln in re.split(r"[\r\n]+", cleaned):
+        ln = _TRAILING_BUBBLE_TIME_RE.sub("", raw_ln).strip()
+        if not ln:
+            continue
+        ln = _SPACED_AT_EMAIL_RE.sub(_sub_spaced_at, ln)
+        ln = _SPLIT_EXPLICIT_INLINE_RE.sub(_sub_explicit, ln)
+        ln = _SPLIT_SPACE_INLINE_RE.sub(_sub_space, ln)
+        for sub_ln in ln.split("\n"):
+            trimmed = sub_ln.strip()
+            if trimmed:
+                lines.append(trimmed)
+    return lines
+
+
+def _is_accepted_pass_candidate(label_word, has_explicit_sep, raw_rest, cand_tok, ignored_tokens=None):
+    if not _is_usable_labeled_password(cand_tok, ignored_tokens=ignored_tokens):
+        return False
+    clean_tok = cand_tok.strip("`'\"")
+    is_eng = bool(re.fullmatch(r"pass(?:word)?|pwd|parol", str(label_word or ""), re.IGNORECASE))
+    if not has_explicit_sep:
+        rest_words = str(raw_rest or "").strip().split()
+        if is_eng:
+            has_digit = bool(re.search(r"[0-9]", clean_tok))
+            has_symbol = bool(re.search(r"[^A-Za-z0-9]", clean_tok))
+            has_mixed = any(c.islower() for c in clean_tok) and any(c.isupper() for c in clean_tok)
+            if not (has_digit or has_symbol or has_mixed):
+                return False
+        elif re.fullmatch(r"[a-z]{4,}", clean_tok) and len(rest_words) > 1:
+            return False
+    return True
+
+
+def parse_chat_message_for_credentials_ex(text, permissive=False, ignored_tokens=None):
     combos = []
     extra_emails = []
     extra_passwords = []
+    invalid_logins = []
     if not isinstance(text, str) or not text.strip():
-        return combos, extra_emails, extra_passwords
+        return combos, extra_emails, extra_passwords, invalid_logins
 
-    cleaned = URL_REGEX.sub(" ", text)
-    cleaned = UUID_REGEX.sub(" ", cleaned)
-    lines = [ln.strip() for ln in re.split(r"[\r\n]+", cleaned) if ln.strip()]
+    lines = _normalize_and_split_credential_lines(text)
 
     pending_email = None
+    pending_password = None
     expect_next_line = None
 
+    def _handle_email_match(line_text, m_email):
+        nonlocal pending_email, pending_password
+        em = _clean_email_token(m_email.group(0))
+        extra_emails.append(em)
+        after_raw = line_text[m_email.end():]
+        pw_inline = INLINE_PASS_AFTER_EMAIL_RE.search(after_raw)
+        if pw_inline and _is_accepted_pass_candidate(
+            pw_inline.group(1),
+            bool(pw_inline.group(2)),
+            pw_inline.group(3),
+            pw_inline.group(3),
+            ignored_tokens=ignored_tokens,
+        ):
+            combos.append((em, pw_inline.group(3).strip().strip("`'\"")))
+            pending_email = None
+            pending_password = None
+            return
+        delim_m = re.match(r"^[\s:;|\-,/]+(\S+)", after_raw)
+        if delim_m and is_clean_password_token(delim_m.group(1), strict_standalone=False, ignored_tokens=ignored_tokens):
+            combos.append((em, delim_m.group(1).strip().strip("`'\"")))
+            pending_email = None
+            pending_password = None
+            return
+        if pending_password:
+            combos.append((em, pending_password))
+            pending_password = None
+            pending_email = None
+            return
+        pending_email = em
+
     for line in lines:
+        starts_new_label = bool(
+            LABEL_ONLY_PASS_RE.match(line)
+            or LABEL_ONLY_EMAIL_RE.match(line)
+            or PASS_LABEL_RE.match(line)
+            or EMAIL_LABEL_RE.match(line)
+        )
+        if expect_next_line and starts_new_label:
+            expect_next_line = None
+
         if expect_next_line == "password":
             expect_next_line = None
             if _is_usable_labeled_password(line, ignored_tokens=ignored_tokens) and not any(ch.isspace() for ch in line.strip()):
@@ -305,28 +482,21 @@ def parse_chat_message_for_credentials(text, permissive=False, ignored_tokens=No
                 if pending_email:
                     combos.append((pending_email, cand))
                     pending_email = None
+                    pending_password = None
                 else:
                     extra_passwords.append(cand)
+                    pending_password = cand
                 continue
 
         if expect_next_line == "email":
             expect_next_line = None
             m_exp = next((m for m in EMAIL_REGEX.finditer(line) if _is_valid_buyer_email(m.group(0))), None)
             if m_exp:
-                em = _clean_email_token(m_exp.group(0))
-                extra_emails.append(em)
-                after_raw = line[m_exp.end():]
-                pw_inline = INLINE_PASS_AFTER_EMAIL_RE.search(after_raw)
-                if pw_inline and _is_usable_labeled_password(pw_inline.group(1), ignored_tokens=ignored_tokens):
-                    combos.append((em, pw_inline.group(1).strip().strip("`'\"")))
-                    pending_email = None
-                else:
-                    delim_m = re.match(r"^[\s:;|\-,/]+(\S+)", after_raw)
-                    if delim_m and is_clean_password_token(delim_m.group(1), strict_standalone=False, ignored_tokens=ignored_tokens):
-                        combos.append((em, delim_m.group(1).strip().strip("`'\"")))
-                        pending_email = None
-                    else:
-                        pending_email = em
+                _handle_email_match(line, m_exp)
+                continue
+            bad_login = _extract_invalid_login_candidate(line, "логин", True, ignored_tokens=ignored_tokens)
+            if bad_login:
+                invalid_logins.append(bad_login)
                 continue
 
         if LABEL_ONLY_PASS_RE.match(line):
@@ -339,58 +509,60 @@ def parse_chat_message_for_credentials(text, permissive=False, ignored_tokens=No
 
         pass_match = PASS_LABEL_RE.match(line)
         if pass_match:
-            cand = pass_match.group(1).strip().split()[0] if pass_match.group(1).strip() else ""
-            if _is_usable_labeled_password(cand, ignored_tokens=ignored_tokens):
-                clean_pw = cand.strip("`'\"")
-                if pending_email:
-                    combos.append((pending_email, clean_pw))
-                    pending_email = None
-                else:
-                    extra_passwords.append(clean_pw)
-            continue
+            pass_label_word = pass_match.group(1)
+            pass_sep = pass_match.group(3) or ""
+            pass_rest = pass_match.group(4).strip()
+            first_tok = line.split()[0] if line.split() else ""
+            is_hyphen_email_token = (not pass_sep or pass_sep == "-") and _is_valid_buyer_email(first_tok)
+            if not is_hyphen_email_token:
+                cand = pass_rest.split()[0] if pass_rest else ""
+                if _is_accepted_pass_candidate(
+                    pass_label_word,
+                    bool(pass_sep),
+                    pass_rest,
+                    cand,
+                    ignored_tokens=ignored_tokens,
+                ):
+                    clean_pw = cand.strip("`'\"")
+                    if pending_email:
+                        combos.append((pending_email, clean_pw))
+                        pending_email = None
+                        pending_password = None
+                    else:
+                        extra_passwords.append(clean_pw)
+                        pending_password = clean_pw
+                continue
 
         email_label_match = EMAIL_LABEL_RE.match(line)
         if email_label_match:
-            sub = email_label_match.group(1)
+            email_label_word = email_label_match.group(1)
+            has_explicit_sep = bool(email_label_match.group(2))
+            sub = email_label_match.group(3)
             email_found = next((m for m in EMAIL_REGEX.finditer(sub) if _is_valid_buyer_email(m.group(0))), None)
             if email_found:
-                em = _clean_email_token(email_found.group(0))
-                extra_emails.append(em)
-                after_raw = sub[email_found.end():]
-                pw_inline = INLINE_PASS_AFTER_EMAIL_RE.search(after_raw)
-                if pw_inline and _is_usable_labeled_password(pw_inline.group(1), ignored_tokens=ignored_tokens):
-                    combos.append((em, pw_inline.group(1).strip().strip("`'\"")))
-                    pending_email = None
-                    continue
-                delim_m = re.match(r"^[\s:;|\-,/]+(\S+)", after_raw)
-                if delim_m and is_clean_password_token(delim_m.group(1), strict_standalone=False, ignored_tokens=ignored_tokens):
-                    combos.append((em, delim_m.group(1).strip().strip("`'\"")))
-                    pending_email = None
-                    continue
-                pending_email = em
+                _handle_email_match(sub, email_found)
+                continue
+            bad_login = _extract_invalid_login_candidate(
+                sub,
+                email_label_word,
+                has_explicit_sep,
+                ignored_tokens=ignored_tokens,
+            )
+            if bad_login:
+                invalid_logins.append(bad_login)
+                continue
+            if has_explicit_sep:
                 continue
 
         email_found = next((m for m in EMAIL_REGEX.finditer(line) if _is_valid_buyer_email(m.group(0))), None)
         if email_found:
-            em = _clean_email_token(email_found.group(0))
-            extra_emails.append(em)
-            after_raw = line[email_found.end():]
-            pw_inline = INLINE_PASS_AFTER_EMAIL_RE.search(after_raw)
-            if pw_inline and _is_usable_labeled_password(pw_inline.group(1), ignored_tokens=ignored_tokens):
-                combos.append((em, pw_inline.group(1).strip().strip("`'\"")))
-                pending_email = None
-                continue
-            delim_m = re.match(r"^[\s:;|\-,/]+(\S+)", after_raw)
-            if delim_m and is_clean_password_token(delim_m.group(1), strict_standalone=False, ignored_tokens=ignored_tokens):
-                combos.append((em, delim_m.group(1).strip().strip("`'\"")))
-                pending_email = None
-                continue
-            pending_email = em
+            _handle_email_match(line, email_found)
             continue
 
         if pending_email and is_clean_password_token(line, strict_standalone=False, ignored_tokens=ignored_tokens):
             combos.append((pending_email, line.strip().strip("`'\"")))
             pending_email = None
+            pending_password = None
             continue
 
         if is_clean_password_token(line, strict_standalone=(not permissive), ignored_tokens=ignored_tokens):
@@ -420,7 +592,24 @@ def parse_chat_message_for_credentials(text, permissive=False, ignored_tokens=No
             seen_p.add(pw)
             uniq_passwords.append(pw)
 
-    return uniq_combos, uniq_emails, uniq_passwords
+    seen_inv = set()
+    uniq_invalid = []
+    for inv in invalid_logins:
+        low = inv.lower()
+        if low not in seen_inv:
+            seen_inv.add(low)
+            uniq_invalid.append(inv)
+
+    return uniq_combos, uniq_emails, uniq_passwords, uniq_invalid
+
+
+def parse_chat_message_for_credentials(text, permissive=False, ignored_tokens=None):
+    combos, emails, passwords, _ = parse_chat_message_for_credentials_ex(
+        text,
+        permissive=permissive,
+        ignored_tokens=ignored_tokens,
+    )
+    return combos, emails, passwords
 
 
 class CredentialQueue:
@@ -431,6 +620,7 @@ class CredentialQueue:
         self.combos = []
         self.extra_emails = []
         self.extra_passwords = []
+        self.invalid_logins = []
         self.tried_emails_invalid = set()
         self.tried_combos = set()
 
@@ -439,6 +629,7 @@ class CredentialQueue:
             self.combos.clear()
             self.extra_emails.clear()
             self.extra_passwords.clear()
+            self.invalid_logins.clear()
             self.tried_emails_invalid.clear()
             self.tried_combos.clear()
 
@@ -478,7 +669,25 @@ class CredentialQueue:
             else:
                 self.extra_passwords.append(pw)
 
-    def add_initial_data(self, checkout_combos=None, chat_combos=None, extra_emails=None, extra_passwords=None):
+    def _add_invalid_login(self, login, prepend=False):
+        tok = str(login or "").strip()
+        if not tok or EMAIL_REGEX.fullmatch(tok):
+            return
+        low = tok.lower()
+        if low not in [x.lower() for x in self.invalid_logins]:
+            if prepend:
+                self.invalid_logins.insert(0, tok)
+            else:
+                self.invalid_logins.append(tok)
+
+    def add_initial_data(
+        self,
+        checkout_combos=None,
+        chat_combos=None,
+        extra_emails=None,
+        extra_passwords=None,
+        invalid_logins=None,
+    ):
         with self.lock:
             for item in checkout_combos or []:
                 if isinstance(item, dict):
@@ -498,7 +707,18 @@ class CredentialQueue:
             for pw in extra_passwords or []:
                 self._add_password(pw, prepend=False)
 
-    def add_correction(self, combos=None, emails=None, passwords=None, preferred_email=None, force_retry=False):
+            for inv in invalid_logins or []:
+                self._add_invalid_login(inv, prepend=False)
+
+    def add_correction(
+        self,
+        combos=None,
+        emails=None,
+        passwords=None,
+        invalid_logins=None,
+        preferred_email=None,
+        force_retry=False,
+    ):
         with self.lock:
             added = False
             for em, pw in combos or []:
@@ -514,6 +734,12 @@ class CredentialQueue:
                 if EMAIL_REGEX.fullmatch(em_clean):
                     self.tried_emails_invalid.discard(em_clean.lower())
                     self._add_email(em_clean, prepend=True)
+                    added = True
+
+            for inv in invalid_logins or []:
+                inv_clean = str(inv or "").strip()
+                if inv_clean and not EMAIL_REGEX.fullmatch(inv_clean):
+                    self._add_invalid_login(inv_clean, prepend=True)
                     added = True
 
             target_em = preferred_email or self.get_next_email()
@@ -601,12 +827,20 @@ class CredentialQueue:
             if email and password:
                 self.tried_combos.add((email.lower(), password))
 
+    def latest_invalid_login(self):
+        with self.lock:
+            for tok in self.invalid_logins:
+                if tok.lower() not in self.tried_emails_invalid:
+                    return tok
+            return None
+
     def snapshot_summary(self):
         with self.lock:
             return {
                 "combos": len(self.combos),
                 "emails": len(self.known_emails()),
                 "passwords": len(self.all_passwords()),
+                "invalidLogins": len(self.invalid_logins),
             }
 
 
@@ -2521,6 +2755,7 @@ class EpicManagerApp:
         chat_combos = payload.get("chatCombos") or []
         extra_emails = payload.get("extraEmails") or []
         extra_passwords = payload.get("extraPasswords") or []
+        invalid_logins = payload.get("invalidLogins") or []
         seen_ids = payload.get("seenMessageIds") or []
 
         done_evt = threading.Event()
@@ -2548,6 +2783,7 @@ class EpicManagerApp:
                         chat_combos=chat_combos,
                         extra_emails=extra_emails,
                         extra_passwords=extra_passwords,
+                        invalid_logins=invalid_logins,
                     )
                     for mid in seen_ids:
                         if mid:
@@ -2563,7 +2799,8 @@ class EpicManagerApp:
                     summary = existing["cred_queue"].snapshot_summary()
                     self._log_diag(
                         f"[QUEUE] reused buyer={existing.get('buyer_username')} chat={(chat_id or '')[:8]} "
-                        f"emails={summary['emails']} combos={summary['combos']} passwords={summary['passwords']}"
+                        f"emails={summary['emails']} combos={summary['combos']} passwords={summary['passwords']} "
+                        f"invalid={summary['invalidLogins']}"
                     )
                     result_box["data"] = {
                         "ok": True,
@@ -2596,6 +2833,7 @@ class EpicManagerApp:
                     chat_combos=chat_combos,
                     extra_emails=extra_emails,
                     extra_passwords=extra_passwords,
+                    invalid_logins=invalid_logins,
                 )
                 for mid in seen_ids:
                     if mid:
@@ -2604,7 +2842,8 @@ class EpicManagerApp:
                 summary = session["cred_queue"].snapshot_summary()
                 self._log_diag(
                     f"[QUEUE] opened buyer={session['buyer_username']} chat={(chat_id or '')[:8]} "
-                    f"emails={summary['emails']} combos={summary['combos']} passwords={summary['passwords']}"
+                    f"emails={summary['emails']} combos={summary['combos']} passwords={summary['passwords']} "
+                    f"invalid={summary['invalidLogins']}"
                 )
                 result_box["data"] = {
                     "ok": True,
@@ -2673,22 +2912,31 @@ class EpicManagerApp:
 
         if not handled_kind:
             ignored = {target.get("buyer_username"), target.get("buyer_key")}
-            combos, emails, passwords = parse_chat_message_for_credentials(
+            combos, emails, passwords, invalid_logins = parse_chat_message_for_credentials_ex(
                 text,
                 permissive=(state == "WRONG_PASSWORD"),
                 ignored_tokens=ignored,
             )
-            if combos or emails or passwords:
+            if combos or emails or passwords or invalid_logins:
+                with target["cred_queue"].lock:
+                    has_new_invalid_login = any(
+                        inv.lower() not in target["cred_queue"].tried_emails_invalid
+                        for inv in invalid_logins
+                    )
                 target["cred_queue"].add_correction(
                     combos=combos,
                     emails=emails,
                     passwords=passwords,
+                    invalid_logins=invalid_logins,
                     preferred_email=target.get("current_email"),
                     force_retry=False,
                 )
+                if not combos and not emails and has_new_invalid_login and not target["cred_queue"].get_next_email():
+                    target["notified_wrong_email"] = False
                 self._log_diag(
                     f"[CHAT] buyer={target.get('buyer_username')} state={state} "
-                    f"added combos={len(combos)} emails={len(emails)} passwords={len(passwords)}"
+                    f"added combos={len(combos)} emails={len(emails)} passwords={len(passwords)} "
+                    f"invalid={len(invalid_logins)}"
                 )
                 handled_kind = "credentials"
 
@@ -3074,6 +3322,21 @@ class EpicManagerApp:
         self.set_session_status(buyer_key, "AUTH_FAILED", "Timed out confirming")
         return False
 
+    def _resolve_missing_email_wait_state(self, q):
+        """Return (state, detail, notify_flag, notify_msg) when no valid buyer email is queued."""
+        has_invalid = bool(q.tried_emails_invalid or q.invalid_logins)
+        if not has_invalid:
+            return "WAITING_CREDENTIALS", "No email found — waiting chat / Input", None, None
+        bad_login = q.latest_invalid_login()
+        if bad_login:
+            q.mark_email_invalid(bad_login)
+            detail = f"Not an email: {bad_login}"
+        elif q.invalid_logins and not any(EMAIL_REGEX.fullmatch(x) for x in q.tried_emails_invalid):
+            detail = f"Not an email: {q.invalid_logins[0]}"
+        else:
+            detail = None
+        return "WRONG_EMAIL", detail, "notified_wrong_email", MSG_WRONG_EMAIL
+
     def _enter_wait_and_sleep(self, session, wait_state, detail=None, notify_flag=None, notify_msg=None):
         buyer_key = session["buyer_key"]
         self.set_session_status(buyer_key, wait_state, detail)
@@ -3120,14 +3383,13 @@ class EpicManagerApp:
 
         next_em, next_pw = q.get_next_combo(preferred_email=cur_em)
         if include_email and not next_em and not cur_em:
-            wait_state = "WRONG_EMAIL" if q.tried_emails_invalid else "WAITING_CREDENTIALS"
-            detail = None if wait_state == "WRONG_EMAIL" else "No email found — waiting chat / Input"
+            wait_state, detail, notify_flag, notify_msg = self._resolve_missing_email_wait_state(q)
             self._enter_wait_and_sleep(
                 session,
                 wait_state,
                 detail=detail,
-                notify_flag="notified_wrong_email" if wait_state == "WRONG_EMAIL" else None,
-                notify_msg=MSG_WRONG_EMAIL if wait_state == "WRONG_EMAIL" else None,
+                notify_flag=notify_flag,
+                notify_msg=notify_msg,
             )
             return
 
@@ -3406,14 +3668,13 @@ class EpicManagerApp:
                 if not next_em:
                     next_em = q.get_next_email()
                 if not next_em:
-                    wait_state = "WRONG_EMAIL" if q.tried_emails_invalid else "WAITING_CREDENTIALS"
-                    detail = None if wait_state == "WRONG_EMAIL" else "No email found — waiting chat / Input"
+                    wait_state, detail, notify_flag, notify_msg = self._resolve_missing_email_wait_state(q)
                     self._enter_wait_and_sleep(
                         session,
                         wait_state,
                         detail=detail,
-                        notify_flag="notified_wrong_email" if wait_state == "WRONG_EMAIL" else None,
-                        notify_msg=MSG_WRONG_EMAIL if wait_state == "WRONG_EMAIL" else None,
+                        notify_flag=notify_flag,
+                        notify_msg=notify_msg,
                     )
                     continue
 
