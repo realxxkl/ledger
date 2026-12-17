@@ -51,7 +51,16 @@ ACTIVE_AUTO_STATES = {
     "LINKING_LEDGER",
 }
 
+WAIT_POLL_STATES = {
+    "WAITING_CREDENTIALS",
+    "WRONG_EMAIL",
+    "WRONG_PASSWORD",
+    "WAITING_2FA_EMAIL",
+    "WAITING_2FA_APP",
+}
+
 WATCHABLE_STATES = {
+    "STARTING",
     "WAITING_CREDENTIALS",
     "ENTERING_EMAIL",
     "WRONG_EMAIL",
@@ -1280,7 +1289,7 @@ class EpicManagerApp:
         if not session:
             return
         if session.get("sleeping"):
-            self.toggle_sleep(buyer_name)
+            self.set_session_sleeping(buyer_name, False, from_ui=True)
         target_pids = self.get_session_tree_pids(session["pid"])
 
         user32 = ctypes.windll.user32
@@ -1336,18 +1345,59 @@ class EpicManagerApp:
         for _, data in items:
             self.trim_process_tree_ram(data["pid"])
 
-    def toggle_sleep(self, buyer_name):
-        """Wakes or sleeps a SINGLE buyer safely."""
+    def _push_banner_once(self, session):
+        try:
+            display_buyer = str(session.get("buyer_username") or session.get("buyer_key") or "").upper()
+            status_text = session.get("banner_status") or f"BUYER: {display_buyer}"
+            banner_text = (
+                f"BUYER: {display_buyer}"
+                if status_text == "MANUAL BROWSER"
+                else f"BUYER: {display_buyer} | {status_text}"
+            )
+            session["cdp"].eval_js(
+                f"""
+                if (document.body) {{
+                  let bar = document.getElementById('epic-buyer-bar');
+                  if (!bar) {{
+                    bar = document.createElement('div');
+                    bar.id = 'epic-buyer-bar';
+                    bar.style.cssText = "position:fixed; top:0; left:0; width:100%; background:#ffcc00; color:#000; text-align:center; font-family:Arial,sans-serif; font-size:14px; font-weight:900; padding:5px 0; z-index:2147483647; box-shadow:0 2px 8px rgba(0,0,0,0.6); pointer-events:none;";
+                    document.body.appendChild(bar);
+                  }}
+                  const nextTxt = {json.dumps(banner_text)};
+                  if (bar.textContent !== nextTxt) bar.textContent = nextTxt;
+                }}
+                """
+            )
+        except Exception:
+            pass
+
+    def set_session_sleeping(self, buyer_name, should_sleep, from_ui=False):
+        """Thread-safe, idempotent sleep/wake helper for one buyer Chrome instance."""
         with self.sessions_lock:
             session = self.active_sessions.get(buyer_name)
         if not session:
-            return
+            return False
 
-        try:
-            parent = psutil.Process(session["pid"])
-            children = parent.children(recursive=True)
+        sleep_lock = session.setdefault("sleep_lock", threading.Lock())
+        with sleep_lock:
+            currently_sleeping = bool(session.get("sleeping"))
+            target_sleep = bool(should_sleep)
+            if currently_sleeping == target_sleep:
+                return True
 
-            if not session["sleeping"]:
+            try:
+                parent = psutil.Process(session["pid"])
+                children = parent.children(recursive=True)
+            except Exception:
+                return False
+
+            if target_sleep:
+                self._push_banner_once(session)
+                try:
+                    session["cdp"].close()
+                except Exception:
+                    pass
                 for p in children:
                     try:
                         p.suspend()
@@ -1355,19 +1405,43 @@ class EpicManagerApp:
                         pass
                 self.trim_process_tree_ram(session["pid"])
                 session["sleeping"] = True
-                session["sleep_btn"].config(text="Wake", bg="#ffc107", fg="black")
-            else:
-                for p in [parent] + children:
-                    for _ in range(6):
-                        try:
-                            p.resume()
-                        except Exception:
-                            pass
-                session["sleeping"] = False
-                session["sleep_btn"].config(text="Sleep", bg="#6c757d", fg="white")
-                session["wake_event"].set()
-        except Exception:
-            pass
+
+                def mark_ui_sleeping():
+                    btn = session.get("sleep_btn")
+                    if btn and btn.winfo_exists():
+                        btn.config(text="Wake", bg="#ffc107", fg="black")
+
+                self.run_on_ui(mark_ui_sleeping)
+                self._log_diag(f"[RAM] Paused/slept browser for buyer={session.get('buyer_username') or buyer_name}")
+                return True
+
+            for p in [parent] + children:
+                for _ in range(6):
+                    try:
+                        p.resume()
+                    except Exception:
+                        pass
+            session["sleeping"] = False
+
+            def mark_ui_awake():
+                btn = session.get("sleep_btn")
+                if btn and btn.winfo_exists():
+                    btn.config(text="Sleep", bg="#6c757d", fg="white")
+
+            self.run_on_ui(mark_ui_awake)
+            if not from_ui:
+                time.sleep(0.35)
+            session["wake_event"].set()
+            self._log_diag(f"[RAM] Resumed browser for buyer={session.get('buyer_username') or buyer_name}")
+            return True
+
+    def toggle_sleep(self, buyer_name):
+        """Wakes or sleeps a SINGLE buyer safely."""
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_name)
+        if not session:
+            return
+        self.set_session_sleeping(buyer_name, not session.get("sleeping"), from_ui=True)
 
     def toggle_pause_auto(self, buyer_name):
         with self.sessions_lock:
@@ -1481,6 +1555,9 @@ class EpicManagerApp:
         code_var = tk.Entry(modal, font=("Arial", 10))
         code_var.pack(fill="x", padx=12, pady=(0, 10))
 
+        def _resume_and_wake_async(target_fn):
+            threading.Thread(target=target_fn, daemon=True).start()
+
         def submit_manual():
             em = email_var.get().strip()
             pw = pass_var.get().strip()
@@ -1496,22 +1573,32 @@ class EpicManagerApp:
                 with session["input_lock"]:
                     session["pending_2fa_code"] = code
             session["auto_paused"] = False
+            session["auto_slept_state"] = None
             session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
-            if session.get("sleeping"):
-                self.toggle_sleep(buyer_name)
-            self.ensure_worker_running(buyer_name)
-            session["wake_event"].set()
             modal.destroy()
+
+            def finish_wake():
+                if session.get("sleeping"):
+                    self.set_session_sleeping(buyer_name, False)
+                self.ensure_worker_running(buyer_name)
+                session["wake_event"].set()
+
+            _resume_and_wake_async(finish_wake)
 
         def trigger_ledger_auth_now():
             session["force_ledger_auth"] = True
             session["auto_paused"] = False
+            session["auto_slept_state"] = None
             session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
-            if session.get("sleeping"):
-                self.toggle_sleep(buyer_name)
-            self.ensure_worker_running(buyer_name)
-            session["wake_event"].set()
             modal.destroy()
+
+            def finish_wake():
+                if session.get("sleeping"):
+                    self.set_session_sleeping(buyer_name, False)
+                self.ensure_worker_running(buyer_name)
+                session["wake_event"].set()
+
+            _resume_and_wake_async(finish_wake)
 
         btn_row = tk.Frame(modal)
         btn_row.pack(fill="x", padx=12, pady=6)
@@ -1646,11 +1733,13 @@ class EpicManagerApp:
             "cdp": CDPClient(port),
             "wake_event": threading.Event(),
             "input_lock": threading.Lock(),
+            "sleep_lock": threading.Lock(),
             "seen_message_ids": set(),
             "wait_started_at_ms": int(time.time() * 1000),
             "pending_2fa_code": None,
             "current_email": None,
             "auto_paused": False,
+            "auto_slept_state": None,
             "worker_started": False,
             "notified_wrong_email": False,
             "notified_wrong_password": False,
@@ -1833,22 +1922,24 @@ class EpicManagerApp:
         watched = []
         active_buyers = []
         for s in sessions:
+            state = s.get("state")
             active_buyers.append(
                 {
                     "buyer": s.get("buyer_key"),
                     "buyerUsername": s.get("buyer_username"),
-                    "state": s.get("state"),
+                    "state": state,
                     "chatId": s.get("chat_id"),
                     "dealId": s.get("deal_id"),
                 }
             )
-            if s.get("chat_id") and s.get("state") in WATCHABLE_STATES:
+            if s.get("chat_id") and state in WATCHABLE_STATES:
                 watched.append(
                     {
                         "chatId": s.get("chat_id"),
                         "buyer": s.get("buyer_username") or s.get("buyer_key"),
                         "dealId": s.get("deal_id"),
-                        "state": s.get("state"),
+                        "state": state,
+                        "isWaiting": state in WAIT_POLL_STATES,
                         "waitingSinceMs": s.get("wait_started_at_ms") or 0,
                     }
                 )
@@ -1917,10 +2008,11 @@ class EpicManagerApp:
                     for mid in seen_ids:
                         if mid:
                             existing["seen_message_ids"].add(str(mid))
-                    if existing.get("sleeping"):
-                        self.toggle_sleep(existing["buyer_key"])
                     existing["auto_paused"] = False
+                    existing["auto_slept_state"] = None
                     existing["pause_btn"].config(text="Pause", bg="#475569", fg="white")
+                    if existing.get("sleeping"):
+                        self.set_session_sleeping(existing["buyer_key"], False, from_ui=True)
                     self.ensure_worker_running(existing["buyer_key"])
                     existing["wake_event"].set()
                     self.focus_buyer_window(existing["buyer_key"])
@@ -2052,8 +2144,9 @@ class EpicManagerApp:
                 handled_kind = "credentials"
 
         if handled_kind:
+            target["auto_slept_state"] = None
             if target.get("sleeping"):
-                self.run_on_ui(lambda b=target["buyer_key"]: self.toggle_sleep(b))
+                self.set_session_sleeping(target["buyer_key"], False)
             self.ensure_worker_running(target["buyer_key"])
             target["wake_event"].set()
             return {"ok": True, "handled": handled_kind}
@@ -2090,6 +2183,27 @@ class EpicManagerApp:
         except Exception as exc:
             return 0, {"error": str(exc)}
 
+    def _fallback_ledger_send_if_unacked(self, msg_id, recipient, text, delay_sec=4.0):
+        time.sleep(delay_sec)
+        if msg_id:
+            with self.outbox_lock:
+                still_pending = any(m.get("id") == msg_id for m in self.extension_outbox)
+            if not still_pending:
+                return
+
+        status_code, data = self._ledger_post(
+            "/api/playerok/messages",
+            {"recipients": [recipient], "messageText": text},
+        )
+        if status_code == 200 and isinstance(data, dict):
+            results = data.get("results") or []
+            if results and results[0].get("status") == "sent":
+                if msg_id:
+                    self.ack_outbox_message(msg_id)
+                self._log_diag(
+                    f"[MSG] fallback ledger sent buyer={recipient.get('buyerUsername')}"
+                )
+
     def send_playerok_message_for_session(self, session, text):
         buyer_username = session.get("buyer_username") or session.get("buyer_key")
         chat_id = session.get("chat_id")
@@ -2103,28 +2217,31 @@ class EpicManagerApp:
         if deal_id:
             recipient["orderId"] = deal_id
 
-        status_code, data = self._ledger_post(
-            "/api/playerok/messages",
-            {"recipients": [recipient], "messageText": text},
-        )
-        if status_code == 200 and isinstance(data, dict):
-            results = data.get("results") or []
-            if results and results[0].get("status") == "sent":
-                return True
-
-        # Fallback: enqueue for the Chrome extension to send directly through open PlayerOK tab.
         if chat_id:
+            msg_id = uuid.uuid4().hex
             with self.outbox_lock:
                 self.extension_outbox.append(
                     {
-                        "id": uuid.uuid4().hex,
+                        "id": msg_id,
                         "chatId": chat_id,
                         "buyerUsername": buyer_username,
                         "text": text,
                     }
                 )
+            self._log_diag(f"[MSG] queued outbox buyer={buyer_username} chat={str(chat_id)[:8]}")
+            threading.Thread(
+                target=self._fallback_ledger_send_if_unacked,
+                args=(msg_id, recipient, text, 4.0),
+                daemon=True,
+            ).start()
             return True
-        return False
+
+        threading.Thread(
+            target=self._fallback_ledger_send_if_unacked,
+            args=(None, recipient, text, 0.0),
+            daemon=True,
+        ).start()
+        return True
 
     # ---------- Epic Login + 2FA + Ledger Auth Automation Worker ----------
 
@@ -2204,7 +2321,7 @@ class EpicManagerApp:
                 st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
             if st.get("kind") == "MFA_METHOD_CHOOSER" or st.get("mfaChannel") == "email":
                 break
-            time.sleep(0.5)
+            time.sleep(0.25)
 
         clicked_email = cdp.click_by_js(
             f"""
@@ -2223,7 +2340,7 @@ class EpicManagerApp:
         if not clicked_email:
             return False
 
-        time.sleep(0.9)
+        time.sleep(0.35)
         self._click_primary_continue_button(cdp)
 
         deadline = time.time() + 8.0
@@ -2233,7 +2350,7 @@ class EpicManagerApp:
                 st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
             if st.get("kind") == "MFA_PROMPT" and st.get("mfaChannel") == "email":
                 return True
-            time.sleep(0.5)
+            time.sleep(0.25)
         return False
 
     def _run_ledger_auth(self, session):
@@ -2333,7 +2450,9 @@ class EpicManagerApp:
                         vb = st_data.get("vbucksBefore")
                         detail = f"{disp}" + (f" · {vb} VB" if vb is not None else "")
                         session["cred_queue"].clear()
+                        session["auto_slept_state"] = None
                         self.set_session_status(buyer_key, "AUTHENTICATED", detail)
+                        self.set_session_sleeping(buyer_key, True)
                         return True
                     if epic_status in ("expired", "error"):
                         err_txt = st_data.get("error") or epic_status
@@ -2344,6 +2463,24 @@ class EpicManagerApp:
 
         self.set_session_status(buyer_key, "AUTH_FAILED", "Timed out confirming")
         return False
+
+    def _enter_wait_and_sleep(self, session, wait_state, detail=None, notify_flag=None, notify_msg=None):
+        buyer_key = session["buyer_key"]
+        self.set_session_status(buyer_key, wait_state, detail)
+        if notify_flag and notify_msg and not session.get(notify_flag):
+            session[notify_flag] = True
+            session["wait_started_at_ms"] = int(time.time() * 1000)
+            self.send_playerok_message_for_session(session, notify_msg)
+
+        if session.get("auto_slept_state") != wait_state:
+            session["auto_slept_state"] = wait_state
+            self.set_session_sleeping(buyer_key, True)
+
+        if session.get("sleeping"):
+            return
+
+        session["wake_event"].wait(timeout=1.5)
+        session["wake_event"].clear()
 
     def _submit_password_step(self, session, st, include_email=False):
         buyer_key = session["buyer_key"]
@@ -2372,13 +2509,13 @@ class EpicManagerApp:
         if include_email and not next_em and not cur_em:
             wait_state = "WRONG_EMAIL" if q.tried_emails_invalid else "WAITING_CREDENTIALS"
             detail = None if wait_state == "WRONG_EMAIL" else "No email found — waiting chat / Input"
-            self.set_session_status(buyer_key, wait_state, detail)
-            if wait_state == "WRONG_EMAIL" and not session.get("notified_wrong_email"):
-                session["notified_wrong_email"] = True
-                session["wait_started_at_ms"] = int(time.time() * 1000)
-                self.send_playerok_message_for_session(session, MSG_WRONG_EMAIL)
-            session["wake_event"].wait(timeout=1.5)
-            session["wake_event"].clear()
+            self._enter_wait_and_sleep(
+                session,
+                wait_state,
+                detail=detail,
+                notify_flag="notified_wrong_email" if wait_state == "WRONG_EMAIL" else None,
+                notify_msg=MSG_WRONG_EMAIL if wait_state == "WRONG_EMAIL" else None,
+            )
             return
 
         if not next_pw:
@@ -2394,15 +2531,14 @@ class EpicManagerApp:
                 )
             )
             if tried_for_cur == 0 and not has_pw_error:
-                self.set_session_status(buyer_key, "WAITING_CREDENTIALS", "Waiting for Password")
+                self._enter_wait_and_sleep(session, "WAITING_CREDENTIALS", detail="Waiting for Password")
             else:
-                self.set_session_status(buyer_key, "WRONG_PASSWORD")
-                if not session.get("notified_wrong_password"):
-                    session["notified_wrong_password"] = True
-                    session["wait_started_at_ms"] = int(time.time() * 1000)
-                    self.send_playerok_message_for_session(session, MSG_WRONG_PASSWORD)
-            session["wake_event"].wait(timeout=1.5)
-            session["wake_event"].clear()
+                self._enter_wait_and_sleep(
+                    session,
+                    "WRONG_PASSWORD",
+                    notify_flag="notified_wrong_password",
+                    notify_msg=MSG_WRONG_PASSWORD,
+                )
             return
 
         if not include_email and cur_em and next_em and next_em.lower() != cur_em.lower():
@@ -2419,16 +2555,17 @@ class EpicManagerApp:
             if existing_val != next_em.lower():
                 if not cdp.fill_input_by_js(EMAIL_INPUT_EXPR, next_em):
                     self._log_diag(f"[EPIC] buyer={session.get('buyer_username')} combined email fill failed")
-                    time.sleep(0.8)
+                    time.sleep(0.5)
                     return
 
         if not cdp.fill_input_by_js(PASSWORD_INPUT_EXPR, next_pw):
             self._log_diag(f"[EPIC] buyer={session.get('buyer_username')} password fill failed (element not ready)")
-            time.sleep(0.8)
+            time.sleep(0.5)
             return
 
         session["current_email"] = next_em
         session["notified_wrong_password"] = False
+        session["auto_slept_state"] = None
         q.mark_combo_tried(next_em, next_pw)
         total_pws = len(q.all_passwords())
         tried_count = len([1 for e, _ in q.tried_combos if e == next_em.lower()])
@@ -2438,7 +2575,7 @@ class EpicManagerApp:
             f"Attempt {tried_count}/{max(total_pws, tried_count)}",
         )
 
-        time.sleep(0.25)
+        time.sleep(0.2)
         self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
 
         deadline = time.time() + 12.0
@@ -2449,15 +2586,15 @@ class EpicManagerApp:
             if nxt_kind not in ("PASSWORD_INPUT", "COMBINED_LOGIN"):
                 break
             if re.search(r"\brequired\b|обязательн", nxt_err):
-                time.sleep(0.5)
+                time.sleep(0.25)
                 break
             if re.search(
                 r"incorrect|invalid credentials|sorry, the credentials|wrong password|неверн|данные для входа|ошибк",
                 nxt_err,
             ):
-                time.sleep(1.0)
+                time.sleep(0.35)
                 break
-            time.sleep(0.5)
+            time.sleep(0.25)
 
     def run_buyer_automation(self, buyer_key):
         with self.sessions_lock:
@@ -2477,7 +2614,7 @@ class EpicManagerApp:
                 cdp.eval_js("return Boolean(document.body);")
                 break
             except Exception:
-                time.sleep(0.4)
+                time.sleep(0.3)
 
         while self._session_alive(buyer_key):
             if not self._wait_if_paused_or_sleeping(session):
@@ -2485,6 +2622,7 @@ class EpicManagerApp:
 
             if session.get("force_ledger_auth"):
                 session["force_ledger_auth"] = False
+                session["auto_slept_state"] = None
                 self._run_ledger_auth(session)
                 return
 
@@ -2504,6 +2642,7 @@ class EpicManagerApp:
                 continue
 
             if kind == "LOGGED_IN":
+                session["auto_slept_state"] = None
                 if self._run_ledger_auth(session):
                     return
                 # Wait for user Retry Auth or kill
@@ -2524,7 +2663,7 @@ class EpicManagerApp:
                     }})()
                     """
                 )
-                time.sleep(1.2)
+                time.sleep(0.8)
                 continue
 
             if kind == "WRONG_EMAIL_REGISTER":
@@ -2535,16 +2674,15 @@ class EpicManagerApp:
                     cdp.navigate("https://www.epicgames.com/id/login")
                 except Exception:
                     pass
-                time.sleep(1.5)
+                time.sleep(1.0)
                 next_em = q.get_next_email()
                 if not next_em:
-                    self.set_session_status(buyer_key, "WRONG_EMAIL")
-                    if not session.get("notified_wrong_email"):
-                        session["notified_wrong_email"] = True
-                        session["wait_started_at_ms"] = int(time.time() * 1000)
-                        self.send_playerok_message_for_session(session, MSG_WRONG_EMAIL)
-                    session["wake_event"].wait(timeout=2.0)
-                    session["wake_event"].clear()
+                    self._enter_wait_and_sleep(
+                        session,
+                        "WRONG_EMAIL",
+                        notify_flag="notified_wrong_email",
+                        notify_msg=MSG_WRONG_EMAIL,
+                    )
                 continue
 
             if kind in ("MFA_METHOD_CHOOSER", "MFA_PROMPT"):
@@ -2572,19 +2710,19 @@ class EpicManagerApp:
                         if (channel == "app" and session.get("mfa_email_unavailable"))
                         else "WAITING_2FA_EMAIL"
                     )
-                    self.set_session_status(buyer_key, target_state)
-                    if not session.get("notified_2fa"):
-                        session["notified_2fa"] = True
-                        session["wait_started_at_ms"] = int(time.time() * 1000)
-                        self.send_playerok_message_for_session(session, MSG_NEED_2FA_EMAIL)
-                    session["wake_event"].wait(timeout=1.5)
-                    session["wake_event"].clear()
+                    self._enter_wait_and_sleep(
+                        session,
+                        target_state,
+                        notify_flag="notified_2fa",
+                        notify_msg=MSG_NEED_2FA_EMAIL,
+                    )
                     continue
 
+                session["auto_slept_state"] = None
                 self.set_session_status(buyer_key, "SUBMITTING_2FA")
                 cdp.fill_2fa_code(code)
-                time.sleep(0.6)
-                self._click_primary_continue_button(cdp)
+                time.sleep(0.35)
+                self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
 
                 deadline = time.time() + 10.0
                 while time.time() < deadline and self._session_alive(buyer_key):
@@ -2595,10 +2733,11 @@ class EpicManagerApp:
                         break
                     err_low = (after_st.get("errorText") or "").lower()
                     if re.search(r"invalid|expired|incorrect|неверн|истек|ошибк", err_low):
+                        session["auto_slept_state"] = None
                         session["wait_started_at_ms"] = int(time.time() * 1000)
                         self.send_playerok_message_for_session(session, MSG_INVALID_2FA)
                         break
-                    time.sleep(0.7)
+                    time.sleep(0.35)
                 continue
 
             if kind == "EMAIL_INPUT":
@@ -2617,24 +2756,25 @@ class EpicManagerApp:
                 if not next_em:
                     wait_state = "WRONG_EMAIL" if q.tried_emails_invalid else "WAITING_CREDENTIALS"
                     detail = None if wait_state == "WRONG_EMAIL" else "No email found — waiting chat / Input"
-                    self.set_session_status(buyer_key, wait_state, detail)
-                    if wait_state == "WRONG_EMAIL" and not session.get("notified_wrong_email"):
-                        session["notified_wrong_email"] = True
-                        session["wait_started_at_ms"] = int(time.time() * 1000)
-                        self.send_playerok_message_for_session(session, MSG_WRONG_EMAIL)
-                    session["wake_event"].wait(timeout=1.5)
-                    session["wake_event"].clear()
+                    self._enter_wait_and_sleep(
+                        session,
+                        wait_state,
+                        detail=detail,
+                        notify_flag="notified_wrong_email" if wait_state == "WRONG_EMAIL" else None,
+                        notify_msg=MSG_WRONG_EMAIL if wait_state == "WRONG_EMAIL" else None,
+                    )
                     continue
 
                 session["current_email"] = next_em
                 session["notified_wrong_email"] = False
+                session["auto_slept_state"] = None
                 self.set_session_status(buyer_key, "ENTERING_EMAIL", next_em)
                 if not cdp.fill_input_by_js(EMAIL_INPUT_EXPR, next_em):
                     self._log_diag(f"[EPIC] buyer={session.get('buyer_username')} email fill failed (retrying)")
-                    time.sleep(0.8)
+                    time.sleep(0.5)
                     continue
 
-                time.sleep(0.25)
+                time.sleep(0.2)
                 self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
 
                 deadline = time.time() + 10.0
@@ -2643,7 +2783,7 @@ class EpicManagerApp:
                     nxt_err = (nxt.get("errorText") or "").lower()
                     if nxt.get("kind") != "EMAIL_INPUT" or (nxt_err and not re.search(r"\brequired\b|обязательн", nxt_err)):
                         break
-                    time.sleep(0.5)
+                    time.sleep(0.25)
                 continue
 
             if kind == "COMBINED_LOGIN":
@@ -2654,7 +2794,7 @@ class EpicManagerApp:
                 self._submit_password_step(session, st, include_email=False)
                 continue
 
-            time.sleep(0.9)
+            time.sleep(0.3)
 
 
 if __name__ == "__main__":

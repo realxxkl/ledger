@@ -15,6 +15,9 @@ let inFlightCookieSync = null;
 let cookieChangeDebounceTimer = null;
 const watchedChatsById = new Map();
 const forwardedLiveMessageIds = new Set();
+const inFlightOutboxIds = new Set();
+let activeEpicBuyersCount = 0;
+let lastEpicChatPollAt = 0;
 let epicWatchTimer = null;
 let epicWatchBusy = false;
 
@@ -756,29 +759,40 @@ async function callEpicManager(path, options = {}) {
   }
 }
 
-async function getBestPlayerokTab(preferredTabId = null) {
+async function getCandidatePlayerokTabs(preferredTabId = null) {
   const tabs = await chrome.tabs.query({
     url: ['*://playerok.com/*', '*://*.playerok.com/*']
   });
+  const ordered = [];
+  const seen = new Set();
+  const pushTab = (tab) => {
+    if (tab && tab.id !== undefined && !seen.has(tab.id)) {
+      seen.add(tab.id);
+      ordered.push(tab);
+    }
+  };
   if (typeof preferredTabId === 'number') {
-    const exact = tabs.find((t) => t.id === preferredTabId);
-    if (exact?.id !== undefined) return exact;
+    pushTab(tabs.find((t) => t.id === preferredTabId));
   }
-  return (
-    tabs.find((t) => t.active && /\/chats/i.test(t.url || '')) ||
-    tabs.find((t) => /\/chats/i.test(t.url || '')) ||
-    tabs.find((t) => t.active) ||
-    tabs[0] ||
-    null
-  );
+  tabs.filter((t) => t.active && /\/chats/i.test(t.url || '')).forEach(pushTab);
+  tabs.filter((t) => /\/chats/i.test(t.url || '')).forEach(pushTab);
+  tabs.filter((t) => t.active).forEach(pushTab);
+  tabs.forEach(pushTab);
+  return ordered;
+}
+
+async function getBestPlayerokTab(preferredTabId = null) {
+  const tabs = await getCandidatePlayerokTabs(preferredTabId);
+  return tabs[0] || null;
 }
 
 function updateEpicWatchInterval() {
-  if (watchedChatsById.size > 0 && !epicWatchTimer) {
+  const shouldWatch = watchedChatsById.size > 0 || activeEpicBuyersCount > 0;
+  if (shouldWatch && !epicWatchTimer) {
     epicWatchTimer = setInterval(() => {
       syncEpicWatchAndPoll(false).catch(() => {});
-    }, 5000);
-  } else if (watchedChatsById.size === 0 && epicWatchTimer) {
+    }, 1000);
+  } else if (!shouldWatch && epicWatchTimer) {
     clearInterval(epicWatchTimer);
     epicWatchTimer = null;
   }
@@ -802,6 +816,8 @@ async function queueBuyerInEpicManager(context, tabId) {
     if (!res.ok || !res.data?.ok) {
       return { ok: false, error: res.data?.error || `Epic Manager error (HTTP ${res.status})` };
     }
+    activeEpicBuyersCount = Math.max(1, activeEpicBuyersCount);
+    updateEpicWatchInterval();
     syncEpicWatchAndPoll(true).catch(() => {});
     return res.data;
   } catch {
@@ -821,6 +837,7 @@ async function forwardLiveChatMessageToEpicManager(msg) {
       for (const item of health.data.watchedChats) {
         if (item?.chatId) watchedChatsById.set(String(item.chatId).toLowerCase(), item);
       }
+      activeEpicBuyersCount = Array.isArray(health.data?.activeBuyers) ? health.data.activeBuyers.length : activeEpicBuyersCount;
       updateEpicWatchInterval();
     }
   }
@@ -855,10 +872,12 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
     const health = await callEpicManager('/api/health').catch(() => null);
     if (!health || !health.ok || !health.data?.ok) {
       watchedChatsById.clear();
+      activeEpicBuyersCount = 0;
       updateEpicWatchInterval();
       return;
     }
 
+    activeEpicBuyersCount = Array.isArray(health.data.activeBuyers) ? health.data.activeBuyers.length : 0;
     watchedChatsById.clear();
     for (const item of health.data.watchedChats || []) {
       if (item?.chatId) {
@@ -868,59 +887,76 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
     updateEpicWatchInterval();
 
     const outbox = Array.isArray(health.data.outbox) ? health.data.outbox : [];
-    const tab = outbox.length > 0 || (!skipMessagePoll && watchedChatsById.size > 0)
-      ? await getBestPlayerokTab()
-      : null;
+    const nowMs = Date.now();
+    const shouldPollChats = !skipMessagePoll && watchedChatsById.size > 0 && nowMs - lastEpicChatPollAt >= 4000;
+    if (outbox.length === 0 && !shouldPollChats) {
+      return;
+    }
 
-    if (tab?.id !== undefined) {
-      for (const outItem of outbox) {
-        if (!outItem?.id || !outItem?.chatId || !outItem?.text) continue;
-        try {
-          const sendRes = await chrome.tabs.sendMessage(tab.id, {
-            type: 'SEND_SINGLE_PLAYEROK_MESSAGE',
-            requestId: crypto.randomUUID(),
-            chatId: outItem.chatId,
-            text: outItem.text
-          });
-          if (sendRes?.success) {
-            await callEpicManager('/api/outbox-ack', {
-              method: 'POST',
-              body: { id: outItem.id }
-            }).catch(() => {});
-          }
-        } catch {}
-      }
+    const tabs = await getCandidatePlayerokTabs();
+    const primaryTab = tabs[0] || null;
+    if (!primaryTab || primaryTab.id === undefined) {
+      return;
+    }
 
-      if (!skipMessagePoll) {
-        for (const watch of watchedChatsById.values()) {
+    for (const outItem of outbox) {
+      if (!outItem?.id || !outItem?.chatId || !outItem?.text) continue;
+      if (inFlightOutboxIds.has(outItem.id)) continue;
+      inFlightOutboxIds.add(outItem.id);
+      try {
+        for (const tab of tabs) {
           try {
-            const pollRes = await chrome.tabs.sendMessage(tab.id, {
-              type: 'POLL_PLAYEROK_CHAT_MESSAGES',
+            const sendRes = await chrome.tabs.sendMessage(tab.id, {
+              type: 'SEND_SINGLE_PLAYEROK_MESSAGE',
               requestId: crypto.randomUUID(),
-              chatId: watch.chatId
+              chatId: outItem.chatId,
+              text: outItem.text
             });
-            const messages = Array.isArray(pollRes?.messages) ? pollRes.messages : [];
-            const waitSince = Number(watch.waitingSinceMs || 0);
-            for (const m of messages) {
-              if (!m?.isFromBuyer || !m?.text) continue;
-              if (waitSince > 0 && Number(m.createdAtMs || 0) < waitSince - 5000) continue;
-              const dedupKey = `${String(watch.chatId).toLowerCase()}:${m.id || m.text}`;
-              if (forwardedLiveMessageIds.has(dedupKey)) continue;
-              forwardedLiveMessageIds.add(dedupKey);
-              await callEpicManager('/api/chat-message', {
+            if (sendRes?.success) {
+              await callEpicManager('/api/outbox-ack', {
                 method: 'POST',
-                body: {
-                  chatId: watch.chatId,
-                  buyer: m.senderUsername || watch.buyer,
-                  messageId: m.id,
-                  text: m.text,
-                  createdAtMs: m.createdAtMs,
-                  isFromBuyer: true
-                }
+                body: { id: outItem.id }
               }).catch(() => {});
+              break;
             }
           } catch {}
         }
+      } finally {
+        inFlightOutboxIds.delete(outItem.id);
+      }
+    }
+
+    if (shouldPollChats) {
+      lastEpicChatPollAt = nowMs;
+      for (const watch of watchedChatsById.values()) {
+        if (watch.isWaiting === false) continue;
+        try {
+          const pollRes = await chrome.tabs.sendMessage(primaryTab.id, {
+            type: 'POLL_PLAYEROK_CHAT_MESSAGES',
+            requestId: crypto.randomUUID(),
+            chatId: watch.chatId
+          });
+          const messages = Array.isArray(pollRes?.messages) ? pollRes.messages : [];
+          const waitSince = Number(watch.waitingSinceMs || 0);
+          for (const m of messages) {
+            if (!m?.isFromBuyer || !m?.text) continue;
+            if (waitSince > 0 && Number(m.createdAtMs || 0) < waitSince - 5000) continue;
+            const dedupKey = `${String(watch.chatId).toLowerCase()}:${m.id || m.text}`;
+            if (forwardedLiveMessageIds.has(dedupKey)) continue;
+            forwardedLiveMessageIds.add(dedupKey);
+            await callEpicManager('/api/chat-message', {
+              method: 'POST',
+              body: {
+                chatId: watch.chatId,
+                buyer: m.senderUsername || watch.buyer,
+                messageId: m.id,
+                text: m.text,
+                createdAtMs: m.createdAtMs,
+                isFromBuyer: true
+              }
+            }).catch(() => {});
+          }
+        } catch {}
       }
     }
   } finally {
