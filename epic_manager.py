@@ -24,6 +24,30 @@ CloseHandle = ctypes.windll.kernel32.CloseHandle
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_QUERY_INFORMATION = 0x0400
 
+
+class WIN_POINT(ctypes.Structure):
+    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+class WIN_RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", wintypes.LONG),
+        ("top", wintypes.LONG),
+        ("right", wintypes.LONG),
+        ("bottom", wintypes.LONG),
+    ]
+
+
+class WIN_WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", WIN_POINT),
+        ("ptMaxPosition", WIN_POINT),
+        ("rcNormalPosition", WIN_RECT),
+    ]
+
 LOCAL_BRIDGE_HOST = "127.0.0.1"
 LOCAL_BRIDGE_PORT = int(os.environ.get("EPIC_MANAGER_PORT", "48123"))
 LOCAL_BRIDGE_TOKEN = os.environ.get("EPIC_MANAGER_TOKEN", "pk-epic-mgr-local-9f4e2a7c1b8d3e6f")
@@ -58,6 +82,8 @@ WAIT_POLL_STATES = {
     "WAITING_2FA_EMAIL",
     "WAITING_2FA_APP",
 }
+
+SLEEPABLE_WAIT_STATES = WAIT_POLL_STATES | {"AUTHENTICATED"}
 
 WATCHABLE_STATES = {
     "STARTING",
@@ -1450,6 +1476,8 @@ class EpicManagerApp:
         self.start_local_bridge()
 
         threading.Thread(target=self.auto_ram_trimmer, daemon=True).start()
+        if os.name == "nt":
+            threading.Thread(target=self.window_interaction_watcher, daemon=True).start()
 
     def run_on_ui(self, fn):
         try:
@@ -1528,6 +1556,112 @@ class EpicManagerApp:
             pass
         return found_hwnds
 
+    def _get_virtual_screen_bounds(self):
+        if os.name != "nt":
+            return (0, 0, 1920, 1080)
+        try:
+            user32 = ctypes.windll.user32
+            vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+            vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+            vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+            vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+            if vw > 0 and vh > 0:
+                return (vx, vy, vw, vh)
+        except Exception:
+            pass
+        return (0, 0, 1920, 1080)
+
+    def _get_offscreen_parking_pos(self):
+        vx, vy, vw, _vh = self._get_virtual_screen_bounds()
+        return (vx + vw + 400, max(vy, 0) + 100)
+
+    def _get_session_hwnd(self, session):
+        if os.name != "nt" or not session:
+            return None
+        hwnd = session.get("hwnd")
+        try:
+            if hwnd and ctypes.windll.user32.IsWindow(hwnd):
+                return hwnd
+        except Exception:
+            pass
+        hwnds = self._find_session_window_hwnds(session)
+        if hwnds:
+            session["hwnd"] = hwnds[0]
+            return hwnds[0]
+        return None
+
+    def _is_hwnd_offscreen(self, hwnd):
+        if os.name != "nt" or not hwnd:
+            return False
+        try:
+            rect = WIN_RECT()
+            if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return False
+            vx, vy, vw, vh = self._get_virtual_screen_bounds()
+            return (
+                rect.left >= vx + vw - 40
+                or rect.right <= vx + 40
+                or rect.top >= vy + vh - 40
+                or rect.bottom <= vy + 40
+            )
+        except Exception:
+            return False
+
+    def _is_session_window_minimized(self, session):
+        if os.name != "nt" or not session:
+            return False
+        hwnd = self._get_session_hwnd(session)
+        if not hwnd:
+            return False
+        try:
+            return bool(ctypes.windll.user32.IsIconic(hwnd))
+        except Exception:
+            return False
+
+    def park_buyer_window_offscreen(self, buyer_name):
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_name)
+        if not session or session.get("sleeping") or os.name != "nt":
+            return False
+        hwnd = self._get_session_hwnd(session)
+        if not hwnd:
+            return False
+        off_x, off_y = self._get_offscreen_parking_pos()
+        user32 = ctypes.windll.user32
+        try:
+            wp = WIN_WINDOWPLACEMENT()
+            wp.length = ctypes.sizeof(WIN_WINDOWPLACEMENT)
+            wp.flags = 0
+            wp.showCmd = 4  # SW_SHOWNOACTIVATE
+            wp.ptMinPosition = WIN_POINT(-32000, -32000)
+            wp.ptMaxPosition = WIN_POINT(-1, -1)
+            wp.rcNormalPosition = WIN_RECT(off_x, off_y, off_x + 1100, off_y + 820)
+            user32.SetWindowPlacement(hwnd, ctypes.byref(wp))
+            # HWND_BOTTOM = 1, SWP_NOACTIVATE (0x0010) | SWP_SHOWWINDOW (0x0040)
+            user32.SetWindowPos(hwnd, 1, off_x, off_y, 1100, 820, 0x0010 | 0x0040)
+            session["parked_offscreen"] = True
+            return True
+        except Exception:
+            return False
+
+    def _bring_hwnd_onscreen(self, hwnd, activate=False):
+        if os.name != "nt" or not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        try:
+            was_iconic = bool(user32.IsIconic(hwnd))
+            was_offscreen = self._is_hwnd_offscreen(hwnd)
+            if was_iconic:
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            if was_offscreen or self._is_hwnd_offscreen(hwnd):
+                flags = 0x0040 if activate else (0x0010 | 0x0040)
+                user32.SetWindowPos(hwnd, 0, 120, 70, 1100, 820, flags)
+            if activate:
+                user32.ShowWindow(hwnd, 5)  # SW_SHOW
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
     def minimize_buyer_window(self, buyer_name):
         with self.sessions_lock:
             session = self.active_sessions.get(buyer_name)
@@ -1539,10 +1673,10 @@ class EpicManagerApp:
         if os.name != "nt":
             return False
         user32 = ctypes.windll.user32
-        hwnds = self._find_session_window_hwnds(session)
-        if hwnds:
+        hwnd = self._get_session_hwnd(session)
+        if hwnd:
             try:
-                user32.ShowWindow(hwnds[0], 6)  # SW_MINIMIZE
+                user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
                 return True
             except Exception:
                 pass
@@ -1555,6 +1689,8 @@ class EpicManagerApp:
             return
         session["user_focused"] = True
         session["minimized_once"] = True
+        session["parked_offscreen"] = False
+        session["woken_by_peek"] = False
         if session.get("sleeping"):
             self.set_session_sleeping(buyer_name, False, from_ui=True)
         cdp = session.get("cdp")
@@ -1562,18 +1698,70 @@ class EpicManagerApp:
             threading.Thread(target=cdp.clear_background_viewport, daemon=True).start()
         if os.name != "nt":
             return
+        hwnd = self._get_session_hwnd(session)
+        if hwnd:
+            self._bring_hwnd_onscreen(hwnd, activate=True)
+
+    def _poll_window_interactions_once(self, prev_fg_hwnd=None):
+        if os.name != "nt":
+            return None
         user32 = ctypes.windll.user32
-        found_hwnds = self._find_session_window_hwnds(session)
         try:
-            if found_hwnds:
-                hwnd = found_hwnds[0]
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                else:
-                    user32.ShowWindow(hwnd, 5)  # SW_SHOW
-                user32.SetForegroundWindow(hwnd)
+            fg_hwnd = user32.GetForegroundWindow()
         except Exception:
-            pass
+            return prev_fg_hwnd
+
+        with self.sessions_lock:
+            items = list(self.active_sessions.items())
+
+        for buyer_key, session in items:
+            hwnd = self._get_session_hwnd(session)
+            if not hwnd:
+                continue
+            try:
+                is_iconic = bool(user32.IsIconic(hwnd))
+            except Exception:
+                continue
+            was_iconic = bool(session.get("_last_iconic", False))
+            session["_last_iconic"] = is_iconic
+
+            if not is_iconic and fg_hwnd == hwnd:
+                is_offscreen = bool(session.get("parked_offscreen") or self._is_hwnd_offscreen(hwnd))
+                just_focused_or_restored = (prev_fg_hwnd != hwnd) or was_iconic or is_offscreen
+                if is_offscreen:
+                    self._bring_hwnd_onscreen(hwnd, activate=False)
+                    session["parked_offscreen"] = False
+                    session["user_focused"] = True
+                if session.get("sleeping") and just_focused_or_restored:
+                    session["woken_by_peek"] = True
+                    self.set_session_sleeping(buyer_key, False, from_ui=True)
+                if is_offscreen:
+                    cdp = session.get("cdp")
+                    if cdp:
+                        threading.Thread(target=cdp.clear_background_viewport, daemon=True).start()
+            elif is_iconic and not session.get("sleeping"):
+                state = session.get("state")
+                if (
+                    session.get("woken_by_peek")
+                    and state in SLEEPABLE_WAIT_STATES
+                    and session.get("auto_slept_state") == state
+                    and not session.get("pending_2fa_code")
+                ):
+                    session["woken_by_peek"] = False
+                    self.set_session_sleeping(buyer_key, True)
+                elif state in ACTIVE_AUTO_STATES and not session.get("auto_paused"):
+                    self.park_buyer_window_offscreen(buyer_key)
+
+        return fg_hwnd
+
+    def window_interaction_watcher(self):
+        prev_fg_hwnd = None
+        while True:
+            try:
+                prev_fg_hwnd = self._poll_window_interactions_once(prev_fg_hwnd)
+            except Exception:
+                pass
+            time.sleep(0.15)
 
     def trim_process_tree_ram(self, pid):
         try:
@@ -1698,6 +1886,7 @@ class EpicManagerApp:
             session = self.active_sessions.get(buyer_name)
         if not session:
             return
+        session["woken_by_peek"] = False
         self.set_session_sleeping(buyer_name, not session.get("sleeping"), from_ui=True)
 
     def toggle_pause_auto(self, buyer_name):
@@ -2143,7 +2332,6 @@ class EpicManagerApp:
                 "--no-default-browser-check",
                 "--enable-low-end-device-mode",
                 "--disable-gpu",
-                "--disable-software-rasterizer",
                 "--disable-dev-shm-usage",
                 "--disable-sync",
                 "--disable-background-networking",
@@ -2366,6 +2554,7 @@ class EpicManagerApp:
                             existing["seen_message_ids"].add(str(mid))
                     existing["auto_paused"] = False
                     existing["auto_slept_state"] = None
+                    existing["woken_by_peek"] = False
                     existing["pause_btn"].config(text="Pause", bg="#475569", fg="white")
                     if existing.get("sleeping"):
                         self.set_session_sleeping(existing["buyer_key"], False, from_ui=True)
@@ -2400,6 +2589,8 @@ class EpicManagerApp:
                 session["start_minimized"] = True
                 session["minimized_once"] = False
                 session["user_focused"] = False
+                session["parked_offscreen"] = False
+                session["woken_by_peek"] = False
                 session["cred_queue"].add_initial_data(
                     checkout_combos=checkout_combos,
                     chat_combos=chat_combos,
@@ -2503,6 +2694,7 @@ class EpicManagerApp:
 
         if handled_kind:
             target["auto_slept_state"] = None
+            target["woken_by_peek"] = False
             if target.get("sleeping"):
                 self.set_session_sleeping(target["buyer_key"], False)
             self.ensure_worker_running(target["buyer_key"])
@@ -3039,12 +3231,27 @@ class EpicManagerApp:
 
         if session.get("start_minimized") and not session.get("minimized_once") and not session.get("user_focused"):
             session["minimized_once"] = True
-            self.minimize_buyer_window(buyer_key)
-            cdp.ensure_background_active(viewport_collapsed=True, doc_hidden=True)
+            parked = False
+            for _ in range(8):
+                if session.get("user_focused") or not self._session_alive(buyer_key):
+                    break
+                if self.park_buyer_window_offscreen(buyer_key):
+                    parked = True
+                    break
+                time.sleep(0.2)
+            if not parked and not session.get("user_focused"):
+                self.minimize_buyer_window(buyer_key)
+                cdp.ensure_background_active(viewport_collapsed=True, doc_hidden=True)
+            else:
+                cdp.ensure_background_active(viewport_collapsed=False, doc_hidden=True)
 
         while self._session_alive(buyer_key):
             if not self._wait_if_paused_or_sleeping(session):
                 return
+
+            if session.get("state") in ACTIVE_AUTO_STATES or session.get("pending_2fa_code"):
+                if self._is_session_window_minimized(session):
+                    self.park_buyer_window_offscreen(buyer_key)
 
             if session.get("force_ledger_auth"):
                 session["force_ledger_auth"] = False
