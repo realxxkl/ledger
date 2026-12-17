@@ -1660,19 +1660,32 @@ const hasSignInWithEpic = !emailInput && !passwordInput && buttons.some(b => {
   return b.id === 'login-with-epic' || /sign in with epic|войти через epic|войти с помощью epic/i.test(txt);
 });
 
-const hasTryAnotherWay = buttons.some(b =>
-  /try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ/i.test(b.innerText || '')
-);
+const tryAnotherWayRe = /try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ/i;
+const isInteractiveDisabled = (el) => {
+  if (!el) return true;
+  if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
+  const parentBtn = typeof el.closest === 'function' ? el.closest('button, a, [role="button"]') : null;
+  if (parentBtn && (parentBtn.disabled || (typeof parentBtn.getAttribute === 'function' && parentBtn.getAttribute('aria-disabled') === 'true'))) return true;
+  return false;
+};
+const tryAnotherWayCandidates = Array.from(
+  document.querySelectorAll('button, a, [role="button"], [tabindex], span')
+).filter(el => isVisible(el, 8, 8) && !isInteractiveDisabled(el));
+const hasTryAnotherWay = tryAnotherWayCandidates.some(b => {
+  const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+  return txt.length > 0 && txt.length < 80 && tryAnotherWayRe.test(txt);
+});
 
 const hasEmailChoice = /email|e-?mail|почт|эл\.\s*почт/i.test(bodyLower) &&
-  /authenticator|sms|аутентификатор|приложен|телефон|sms-сообщен|другой способ|choose.*method|select.*method/i.test(bodyLower) &&
+  /authenticator|epic games app|sms|аутентификатор|приложен|телефон|sms-сообщен|другой способ|choose.*method|select.*method|choose another|try another way/i.test(bodyLower) &&
+  !/check your inbox|проверьте\s+входящ|enter the 6-digit|введите 6-значн|code we sent|код.*отправлен/i.test(bodyLower) &&
   !emailInput && !anyVisiblePasswordInput && readyOtpBoxInputs.length < 4 && !namedCodeInput;
 
 const hasMaskedOrPlainEmail = /[a-z0-9*._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/i.test(bodyLower);
 const hasInboxCue = /check your inbox|\binbox\b|проверьте\s+входящ|входящ/i.test(bodyLower);
 const hasEmailTextCue = /sent.*email|check your email|security code.*sent to|code sent to|emailed|email address|отправлен.*почт|код.*на.*почт|на вашу почту|по электронной почте|\bemail\b|\be-mail\b|почт/i.test(bodyLower);
 const hasEmailMfaCue = hasInboxCue || hasMaskedOrPlainEmail || hasEmailTextCue;
-const hasAppMfaCue = /authenticator app|authenticator|аутентификатор|приложение.*аутентификац/i.test(bodyLower);
+const hasAppMfaCue = /authenticator app|authenticator|check the epic games app|epic games app|open the app and select|select the matching number|matching number to confirm|аутентификатор|приложение.*аутентификац|проверьте приложение epic games|приложение epic games|откройте приложение|совпадающ.*(?:числ|номер)/i.test(bodyLower);
 const hasSmsMfaCue = /\bsms\b|text message|phone number|телефон|на номер|sms-сообщен|\+\d[\d*\s\-]{4,}/i.test(bodyLower);
 
 let mfaChannel = 'unknown';
@@ -1701,7 +1714,17 @@ const isRegisterOrCreate = /\/id\/register\b/i.test(lowerHref) ||
     /create your epic games account|sign up for epic|зарегистрируйтесь|создание учетной записи/i.test(bodyLower) ||
     /create account|создать учетную запись/i.test(headingText)
   ));
-const isMfaPrompt = !anyVisiblePasswordInput && hasReadyOtpInput;
+const hasAppPushMfa = Boolean(
+  !anyVisiblePasswordInput &&
+  !emailInput &&
+  !hasEmailChoice &&
+  /\/id\/login\/mfa\b/i.test(lowerHref) &&
+  (
+    /check the epic games app|open the app and select|select the matching number|matching number to confirm|проверьте приложение epic games|приложение epic games|откройте приложение|совпадающ.*(?:числ|номер)/i.test(bodyLower) ||
+    (hasAppMfaCue && hasTryAnotherWay && !hasEmailMfaCue)
+  )
+);
+const isMfaPrompt = !anyVisiblePasswordInput && (hasReadyOtpInput || hasAppPushMfa);
 const isLoadingTransition = Boolean(
   !hasCaptcha &&
   !isActivatePage &&
@@ -1710,7 +1733,7 @@ const isLoadingTransition = Boolean(
   !isMfaPrompt &&
   (
     (anyVisiblePasswordInput && !passwordInput) ||
-    (/\/id\/login\/mfa\b/i.test(lowerHref) && !hasReadyOtpInput)
+    (/\/id\/login\/mfa\b/i.test(lowerHref) && !hasReadyOtpInput && !hasAppPushMfa)
   )
 );
 const isLoggedOutOfId = /epicgames\.com/i.test(lowerHref) &&
@@ -1735,6 +1758,8 @@ return {
   errorText,
   mfaChannel,
   hasTryAnotherWay,
+  hasAppPushMfa,
+  hasReadyOtpInput,
   hasCaptcha,
   hasPasswordInput: Boolean(passwordInput),
   hasEmailInput: Boolean(emailInput),
@@ -3680,48 +3705,114 @@ class EpicManagerApp:
         self.set_session_status(buyer_key, "SWITCHING_2FA_EMAIL")
 
         if initial_kind != "MFA_METHOD_CHOOSER":
-            clicked_another = cdp.click_by_js(
-                f"""
-                (() => {{
-                  {SHARED_VISIBILITY_JS}
-                  const els = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => isVisible(el, 12, 12));
-                  return els.find(el => /try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ/i.test(el.innerText || '')) || null;
-                }})()
-                """
-            )
-            if not clicked_another:
-                return False
-
-            # Wait up to 8s for method chooser screen (or direct switch to email prompt)
-            deadline = time.time() + 8.0
             landed_kind = None
-            while time.time() < deadline and self._session_alive(buyer_key):
-                st = self._detect_state_safe(session)
-                if st.get("kind") == "CAPTCHA":
-                    st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
-                landed_kind = st.get("kind")
-                if landed_kind == "MFA_PROMPT" and st.get("mfaChannel") == "email":
-                    return True
+            for attempt in range(2):
+                clicked_another = cdp.click_by_js(
+                    rf"""
+                    (() => {{
+                      {SHARED_VISIBILITY_JS}
+                      const re = /try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ/i;
+                      const exactRe = /^(?:try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ)$/i;
+                      const norm = (el) => (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+                      const isDisabled = (el) => {{
+                        if (!el) return true;
+                        if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
+                        const p = typeof el.closest === 'function' ? el.closest('button, a, [role="button"]') : null;
+                        return Boolean(p && (p.disabled || (typeof p.getAttribute === 'function' && p.getAttribute('aria-disabled') === 'true')));
+                      }};
+                      const matches = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex], span'))
+                        .filter(el => isVisible(el, 8, 8) && !isDisabled(el))
+                        .filter(el => {{
+                          const t = norm(el);
+                          return t.length > 0 && t.length < 80 && re.test(t);
+                        }});
+                      if (!matches.length) return null;
+                      matches.sort((a, b) => {{
+                        const aExact = exactRe.test(norm(a)) ? 0 : 1;
+                        const bExact = exactRe.test(norm(b)) ? 0 : 1;
+                        if (aExact !== bExact) return aExact - bExact;
+                        const aHasChild = matches.some(o => o !== a && typeof a.contains === 'function' && a.contains(o)) ? 1 : 0;
+                        const bHasChild = matches.some(o => o !== b && typeof b.contains === 'function' && b.contains(o)) ? 1 : 0;
+                        if (aHasChild !== bHasChild) return aHasChild - bHasChild;
+                        return norm(a).length - norm(b).length;
+                      }});
+                      const best = matches[0];
+                      if (best && best.tagName === 'SPAN' && typeof best.closest === 'function') {{
+                        const interactive = best.closest('button, a, [role="button"]');
+                        if (interactive && isVisible(interactive, 8, 8) && !isDisabled(interactive)) {{
+                          const pTxt = norm(interactive);
+                          if (pTxt.length > 0 && pTxt.length < 80 && exactRe.test(pTxt)) return interactive;
+                        }}
+                      }}
+                      return best;
+                    }})()
+                    """
+                )
+                self._log_diag(
+                    f"[2FA_SWITCH] buyer={session.get('buyer_username')} try_another_way attempt={attempt + 1} clicked={clicked_another}"
+                )
+                if not clicked_another:
+                    if attempt == 0:
+                        time.sleep(0.4)
+                        continue
+                    return False
+
+                # Wait up to 4.5s per attempt for chooser screen or direct email prompt
+                deadline = time.time() + 4.5
+                while time.time() < deadline and self._session_alive(buyer_key):
+                    st = self._detect_state_safe(session)
+                    if st.get("kind") == "CAPTCHA":
+                        st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
+                    landed_kind = st.get("kind")
+                    if landed_kind == "MFA_PROMPT" and st.get("mfaChannel") == "email":
+                        self._log_diag(
+                            f"[2FA_SWITCH] buyer={session.get('buyer_username')} landed=MFA_PROMPT(email)"
+                        )
+                        return True
+                    if landed_kind == "MFA_METHOD_CHOOSER":
+                        self._log_diag(
+                            f"[2FA_SWITCH] buyer={session.get('buyer_username')} landed=MFA_METHOD_CHOOSER"
+                        )
+                        break
+                    time.sleep(0.25)
+
                 if landed_kind == "MFA_METHOD_CHOOSER":
                     break
-                time.sleep(0.25)
+                if attempt == 0:
+                    time.sleep(0.4)
 
             if landed_kind != "MFA_METHOD_CHOOSER":
+                self._log_diag(
+                    f"[2FA_SWITCH] buyer={session.get('buyer_username')} did not reach chooser (landed={landed_kind})"
+                )
                 return False
 
         clicked_email = cdp.click_by_js(
-            f"""
+            rf"""
             (() => {{
               {SHARED_VISIBILITY_JS}
-              const candidates = Array.from(document.querySelectorAll('button, [role="radio"], [role="button"], label, li, a')).filter(el => !el.disabled && isVisible(el, 12, 12));
-              return candidates.find(el => {{
-                const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
-                const hasEmail = /email|e-?mail|почт|эл\\.\\s*почт|inbox|входящ|@/i.test(txt);
-                const isOther = /authenticator|auth app|приложен|sms|phone|телефон/i.test(txt);
-                return hasEmail && !isOther && txt.length < 180;
-              }}) || null;
+              const isEmailOpt = (txt) => {{
+                const hasEmail = /email|e-?mail|почт|эл\.\s*почт|inbox|входящ|@/i.test(txt);
+                const isOther = /authenticator|auth app|epic games app|приложен|sms|phone|телефон/i.test(txt);
+                return hasEmail && !isOther && txt.length > 0 && txt.length < 180;
+              }};
+              const candidates = Array.from(document.querySelectorAll('button, [role="radio"], [role="button"], label, li, a, [tabindex]'))
+                .filter(el => !el.disabled && !(typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true') && isVisible(el, 12, 12))
+                .map(el => ({{ el, txt: (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim() }}))
+                .filter(item => isEmailOpt(item.txt));
+              if (!candidates.length) return null;
+              candidates.sort((a, b) => {{
+                const aLeaf = candidates.some(o => o.el !== a.el && typeof a.el.contains === 'function' && a.el.contains(o.el)) ? 1 : 0;
+                const bLeaf = candidates.some(o => o.el !== b.el && typeof b.el.contains === 'function' && b.el.contains(o.el)) ? 1 : 0;
+                if (aLeaf !== bLeaf) return aLeaf - bLeaf;
+                return a.txt.length - b.txt.length;
+              }});
+              return candidates[0].el;
             }})()
             """
+        )
+        self._log_diag(
+            f"[2FA_SWITCH] buyer={session.get('buyer_username')} choose_email clicked={clicked_email}"
         )
         if not clicked_email:
             return False
@@ -3731,14 +3822,23 @@ class EpicManagerApp:
         if cur_st.get("kind") == "MFA_METHOD_CHOOSER":
             self._click_primary_continue_button(cdp)
 
+        last_st = cur_st
         deadline = time.time() + 8.0
         while time.time() < deadline and self._session_alive(buyer_key):
             st = self._detect_state_safe(session)
+            last_st = st
             if st.get("kind") == "CAPTCHA":
                 st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
+                last_st = st
             if st.get("kind") == "MFA_PROMPT" and st.get("mfaChannel") == "email":
+                self._log_diag(
+                    f"[2FA_SWITCH] buyer={session.get('buyer_username')} switched=True mfa=email"
+                )
                 return True
             time.sleep(0.25)
+        self._log_diag(
+            f"[2FA_SWITCH] buyer={session.get('buyer_username')} switched=False final_kind={last_st.get('kind')} mfa={last_st.get('mfaChannel')}"
+        )
         return False
 
     def _run_ledger_auth(self, session):
@@ -4192,6 +4292,12 @@ class EpicManagerApp:
                 if kind == "MFA_METHOD_CHOOSER":
                     # Email option unavailable on chooser: keep browser awake so user can choose manually
                     self.set_session_status(buyer_key, "WAITING_2FA_APP", "Choose 2FA method")
+                    session["wake_event"].wait(timeout=1.5)
+                    session["wake_event"].clear()
+                    continue
+
+                if st.get("hasAppPushMfa") and not st.get("hasReadyOtpInput"):
+                    self.set_session_status(buyer_key, "WAITING_2FA_APP", "Approve in Epic app / Choose 2FA")
                     session["wake_event"].wait(timeout=1.5)
                     session["wake_event"].clear()
                     continue
