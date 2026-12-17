@@ -389,12 +389,17 @@ async function processDealsPayload(deals, tabId, forceSync) {
     const hasValidChat =
       typeof deal.chatId === 'string' &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(deal.chatId.trim());
-    const cacheState = `${deal.status}:${isCompleteDeal ? 'complete' : 'partial'}:${hasValidChat ? 'chat' : 'nochat'}`;
+    const hasValidBuyer = Boolean(
+      typeof deal.buyerUsername === 'string' &&
+      deal.buyerUsername.trim() &&
+      deal.buyerUsername.trim().toLowerCase() !== 'buyer'
+    );
+    const cacheState = `${deal.status}:${isCompleteDeal ? 'complete' : 'partial'}:${hasValidChat ? 'chat' : 'nochat'}:${hasValidBuyer ? 'buyer' : 'nobuyer'}`;
     const lastLoggedState = loggedDeals[deal.id];
-    const alreadyComplete = lastLoggedState === `${deal.status}:complete:chat`;
+    const alreadyComplete = lastLoggedState === `${deal.status}:complete:chat:buyer`;
     const samePartial =
       lastLoggedState === cacheState ||
-      (!isCompleteDeal && !hasValidChat && (lastLoggedState === `${deal.status}:partial` || lastLoggedState === deal.status));
+      (!isCompleteDeal && !hasValidChat && !hasValidBuyer && (lastLoggedState === `${deal.status}:partial` || lastLoggedState === deal.status));
 
     if ((!forceSync && (alreadyComplete || samePartial)) || batchIds.has(deal.id) || inFlightDealIds.has(deal.id)) {
       result.skipped += 1;
@@ -1133,8 +1138,27 @@ async function queueBuyerInEpicManager(context, tabId) {
     return { ok: false, error: 'Missing buyer username or chat ID.' };
   }
 
+  const validBuyer =
+    typeof context.buyerUsername === 'string' &&
+    context.buyerUsername.trim() &&
+    context.buyerUsername.trim().toLowerCase() !== 'buyer'
+      ? context.buyerUsername.trim()
+      : null;
+
   if (context.dealForWebhook) {
-    processDealsPayload([context.dealForWebhook], tabId, false).catch(() => {});
+    const enrichedDeal = {
+      ...context.dealForWebhook,
+      buyerUsername: context.dealForWebhook.buyerUsername || validBuyer,
+      chatId: context.dealForWebhook.chatId || context.chatId || null
+    };
+    processDealsPayload([enrichedDeal], tabId, Boolean(validBuyer || context.chatId)).catch(() => {});
+  }
+  if (context.chatId && (context.dealId || validBuyer)) {
+    syncChatsToLedger([{
+      ...(context.dealId ? { dealId: context.dealId } : {}),
+      chatId: context.chatId,
+      ...(validBuyer ? { buyerUsername: validBuyer } : {})
+    }]).catch(() => {});
   }
 
   try {

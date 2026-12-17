@@ -115,6 +115,35 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    const rawIncomingBuyer =
+      typeof body.buyerUsername === "string" ? body.buyerUsername.trim() : ""
+    const incomingBuyer =
+      rawIncomingBuyer && rawIncomingBuyer.toLowerCase() !== "buyer" ? rawIncomingBuyer : ""
+    const incomingChatId = sanitizeUuid(typeof body.chatId === "string" ? body.chatId : null)
+    if (incomingBuyer || incomingChatId) {
+      try {
+        const [current] = await db
+          .select({ buyerUsername: entries.buyerUsername, chatId: entries.chatId })
+          .from(entries)
+          .where(eq(entries.id, resolvedOrderId))
+          .limit(1)
+        if (current) {
+          const patch: { buyerUsername?: string; chatId?: string } = {}
+          if (incomingBuyer && !current.buyerUsername?.trim()) {
+            patch.buyerUsername = incomingBuyer
+          }
+          if (incomingChatId && !sanitizeUuid(current.chatId)) {
+            patch.chatId = incomingChatId
+          }
+          if (Object.keys(patch).length > 0) {
+            await db.update(entries).set(patch).where(eq(entries.id, resolvedOrderId))
+          }
+        }
+      } catch {
+        // Non-critical metadata backfill must never block Epic auth link generation.
+      }
+    }
+
     const deviceData = await createEpicAuthLink(resolvedOrderId)
     return NextResponse.json({ ...deviceData, orderId: resolvedOrderId })
   } catch (error) {

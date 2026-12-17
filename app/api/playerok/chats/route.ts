@@ -42,13 +42,22 @@ export async function POST(request: NextRequest) {
       const chatId = sanitizeUuid(typeof m?.chatId === "string" ? m.chatId : null)
       if (!chatId) continue
 
-      const buyerUsername = typeof m.buyerUsername === "string" ? m.buyerUsername.trim() : ""
+      const rawBuyer = typeof m.buyerUsername === "string" ? m.buyerUsername.trim() : ""
+      const buyerUsername =
+        rawBuyer && rawBuyer.toLowerCase() !== "buyer" ? rawBuyer : ""
       const dealId = typeof m.dealId === "string" ? m.dealId.trim() : ""
 
       if (dealId) {
         await db
           .update(entries)
-          .set({ chatId })
+          .set({
+            chatId,
+            ...(buyerUsername
+              ? {
+                  buyerUsername: sql`COALESCE(NULLIF(TRIM(${entries.buyerUsername}), ''), ${buyerUsername})`,
+                }
+              : {}),
+          })
           .where(sql`LOWER(${entries.externalOrderId}) = LOWER(${dealId})`)
         updatedCount += 1
       } else if (buyerUsername) {
@@ -56,6 +65,12 @@ export async function POST(request: NextRequest) {
           .update(entries)
           .set({ chatId })
           .where(sql`LOWER(${entries.buyerUsername}) = LOWER(${buyerUsername})`)
+        await db
+          .update(entries)
+          .set({ buyerUsername })
+          .where(
+            sql`LOWER(${entries.chatId}) = LOWER(${chatId}) AND (${entries.buyerUsername} IS NULL OR TRIM(${entries.buyerUsername}) = '')`,
+          )
         updatedCount += 1
       }
     }

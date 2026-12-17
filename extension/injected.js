@@ -29,6 +29,7 @@
 
   // Live GraphQL-sourced maps: normalizedBuyerUsername -> Set of chatIds, dealId -> chat and buyer.
   const buyerChatMap = new Map();
+  const buyerDisplayNameMap = new Map();
   const dealChatMap = new Map();
   const chatDealsByChatId = new Map();
   const richDealsById = new Map();
@@ -98,23 +99,25 @@
     if (!chatId) return;
     const cleanChatId = String(chatId).trim();
     if (!isValidUuid(cleanChatId)) return;
-    if (dealId && username) {
+    const cleanUser = username ? String(username).trim() : '';
+    const normUser = cleanUser ? normalizeUsername(cleanUser) : '';
+    const validUser = cleanUser && normUser && normUser !== 'buyer' ? cleanUser : '';
+
+    if (dealId && validUser) {
       const entry = {
         chatId: cleanChatId,
-        buyerUsername: String(username || '').trim()
+        buyerUsername: validUser
       };
       const rawId = String(dealId).trim();
       dealChatMap.set(rawId, entry);
       dealChatMap.set(rawId.toLowerCase(), entry);
     }
-    if (username) {
-      const norm = normalizeUsername(username);
-      if (norm) {
-        if (!buyerChatMap.has(norm)) {
-          buyerChatMap.set(norm, new Set());
-        }
-        buyerChatMap.get(norm).add(cleanChatId);
+    if (validUser) {
+      buyerDisplayNameMap.set(normUser, validUser);
+      if (!buyerChatMap.has(normUser)) {
+        buyerChatMap.set(normUser, new Set());
       }
+      buyerChatMap.get(normUser).add(cleanChatId);
     }
   }
 
@@ -365,13 +368,50 @@
     const transaction = resolveNode(deal.transaction, cache);
     const chat = resolveNode(deal.chat, cache);
 
-    const buyerUsername = user?.username || null;
+    let buyerUsername = user?.username ? String(user.username).trim() : null;
+    if (buyerUsername && buyerUsername.toLowerCase() === 'buyer') {
+      buyerUsername = null;
+    }
     const cleanDealId = String(deal.id || '').trim().toLowerCase();
     const normUser = buyerUsername ? normalizeUsername(buyerUsername) : null;
     const mappedFromDeal = dealChatMap.get(cleanDealId)?.chatId;
     const mappedFromBuyer = normUser ? Array.from(buyerChatMap.get(normUser) || [])[0] : null;
     const rawChatId = chat?.id || deal.chatId || mappedFromDeal || mappedFromBuyer || null;
     const chatId = rawChatId && isValidUuid(String(rawChatId)) ? String(rawChatId).trim() : null;
+
+    if (!buyerUsername) {
+      const dealMappedUser = dealChatMap.get(cleanDealId)?.buyerUsername;
+      if (dealMappedUser && dealMappedUser.toLowerCase() !== 'buyer') {
+        buyerUsername = dealMappedUser;
+      }
+    }
+    if (!buyerUsername && chatId) {
+      const chatKey = chatId.toLowerCase();
+      for (const d of (chatDealsByChatId.get(chatKey) || [])) {
+        const cand = d?.buyerUsername ? String(d.buyerUsername).trim() : '';
+        if (cand && cand.toLowerCase() !== 'buyer') {
+          buyerUsername = cand;
+          break;
+        }
+      }
+      if (!buyerUsername) {
+        for (const m of (chatMessagesByChatId.get(chatKey)?.values() || [])) {
+          const cand = m?.isFromBuyer && m.senderUsername ? String(m.senderUsername).trim() : '';
+          if (cand && cand.toLowerCase() !== 'buyer') {
+            buyerUsername = cand;
+            break;
+          }
+        }
+      }
+      if (!buyerUsername) {
+        for (const [normKey, chatSet] of buyerChatMap.entries()) {
+          if (chatSet && chatSet.has(chatId)) {
+            buyerUsername = buyerDisplayNameMap.get(normKey) || normKey;
+            break;
+          }
+        }
+      }
+    }
 
     if (chatId) {
       recordChatMapping(buyerUsername, chatId, deal.id);
@@ -3182,8 +3222,9 @@
     scrapeChatsFromDom();
     const mappings = [];
     for (const [normUser, chatSet] of buyerChatMap.entries()) {
+      const displayBuyer = buyerDisplayNameMap.get(normUser) || normUser;
       for (const chatId of chatSet) {
-        mappings.push({ buyerUsername: normUser, chatId });
+        mappings.push({ buyerUsername: displayBuyer, chatId });
       }
     }
     for (const [dealId, info] of dealChatMap.entries()) {
@@ -4735,11 +4776,23 @@
       extraPasswords: finalExtraPasswords.length
     });
 
+    const validResolvedBuyer =
+      resolvedBuyer && String(resolvedBuyer).trim().toLowerCase() !== 'buyer'
+        ? String(resolvedBuyer).trim()
+        : null;
+    const enrichedDealForWebhook = targetDeal?.dealForWebhook
+      ? {
+          ...targetDeal.dealForWebhook,
+          buyerUsername: targetDeal.dealForWebhook.buyerUsername || validResolvedBuyer,
+          chatId: targetDeal.dealForWebhook.chatId || chatId || null
+        }
+      : null;
+
     return {
       buyerUsername: resolvedBuyer,
       chatId,
       dealId: targetDeal?.id || dealId || null,
-      dealForWebhook: targetDeal?.dealForWebhook || null,
+      dealForWebhook: enrichedDealForWebhook,
       checkoutCombos: finalCheckoutCombos,
       chatCombos: finalChatCombos,
       extraEmails: finalExtraEmails,
