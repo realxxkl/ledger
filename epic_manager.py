@@ -1038,16 +1038,33 @@ const textInputs = allVisibleInputs.filter(isInteractableInput);
 const passwordInput = textInputs.find(
   el => (el.type || '').toLowerCase() === 'password' || /\bpassword\b|парол/i.test(getInputMeta(el))
 ) || null;
+const anyVisiblePasswordInput = allVisibleInputs.find(
+  el => (el.type || '').toLowerCase() === 'password' || /\bpassword\b|парол/i.test(getInputMeta(el))
+) || null;
 let emailInput = textInputs.find(
   el => el !== passwordInput && ((el.type || '').toLowerCase() === 'email' || /email|e-?mail|почт|username/i.test(getInputMeta(el)))
 ) || null;
 
 const singleCharInputs = allVisibleInputs.filter(el => Number(el.maxLength) === 1);
+const readyOtpBoxInputs = allVisibleInputs.filter(
+  el =>
+    !el.disabled &&
+    !el.readOnly &&
+    el.tabIndex !== -1 &&
+    el !== anyVisiblePasswordInput &&
+    el !== emailInput &&
+    isVisible(el, 16, 16) &&
+    (Number(el.maxLength) === 1 || /code|otp|digit|pin|totp|mfa|token|one-time-code|код/i.test(getInputMeta(el)))
+);
 const namedCodeInput = textInputs.find(
-  el => el !== passwordInput && el !== emailInput && /code|otp|totp|mfa|pin|token/i.test(getInputMeta(el))
+  el => el !== anyVisiblePasswordInput && el !== passwordInput && el !== emailInput && (
+    /code|otp|totp|mfa|pin|token|one-time-code|код/i.test(getInputMeta(el)) ||
+    ((el.getAttribute('inputmode') || '').toLowerCase() === 'numeric' && /\/id\/login\/mfa\b/i.test(lowerHref))
+  )
 ) || null;
+const hasReadyOtpInput = readyOtpBoxInputs.length >= 4 || Boolean(namedCodeInput);
 
-if (!emailInput && !passwordInput && /\/id\/login\b/i.test(lowerHref) && textInputs.length === 1 && textInputs[0] !== namedCodeInput && Number(textInputs[0].maxLength) !== 1) {
+if (!emailInput && !anyVisiblePasswordInput && /\/id\/login\b/i.test(lowerHref) && textInputs.length === 1 && textInputs[0] !== namedCodeInput && Number(textInputs[0].maxLength) !== 1) {
   emailInput = textInputs[0];
 }
 
@@ -1082,7 +1099,7 @@ const hasTryAnotherWay = buttons.some(b =>
 
 const hasEmailChoice = /email|e-?mail|почт|эл\.\s*почт/i.test(bodyLower) &&
   /authenticator|sms|аутентификатор|приложен|телефон|sms-сообщен|другой способ|choose.*method|select.*method/i.test(bodyLower) &&
-  !emailInput && !passwordInput && singleCharInputs.length < 4 && !namedCodeInput;
+  !emailInput && !anyVisiblePasswordInput && readyOtpBoxInputs.length < 4 && !namedCodeInput;
 
 const hasMaskedOrPlainEmail = /[a-z0-9*._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/i.test(bodyLower);
 const hasInboxCue = /check your inbox|\binbox\b|проверьте\s+входящ|входящ/i.test(bodyLower);
@@ -1113,15 +1130,21 @@ const headingText = Array.from(document.querySelectorAll('h1, h2, h3'))
   .join(' ')
   .toLowerCase();
 const isRegisterOrCreate = /\/id\/register\b/i.test(lowerHref) ||
-  (!emailInput && !passwordInput && singleCharInputs.length < 4 && (
+  (!emailInput && !anyVisiblePasswordInput && readyOtpBoxInputs.length < 4 && (
     /create your epic games account|sign up for epic|зарегистрируйтесь|создание учетной записи/i.test(bodyLower) ||
     /create account|создать учетную запись/i.test(headingText)
   ));
-const isMfaPrompt = !passwordInput && (
-  singleCharInputs.length >= 4 ||
-  Boolean(namedCodeInput) ||
-  /\/id\/login\/mfa\b/i.test(lowerHref) ||
-  (!emailInput && /two-?factor|verification code|enter the .*code|security code|двухфактор|код подтверждения|введите код/i.test(bodyLower))
+const isMfaPrompt = !anyVisiblePasswordInput && hasReadyOtpInput;
+const isLoadingTransition = Boolean(
+  !hasCaptcha &&
+  !isActivatePage &&
+  !isRegisterOrCreate &&
+  !hasEmailChoice &&
+  !isMfaPrompt &&
+  (
+    (anyVisiblePasswordInput && !passwordInput) ||
+    (/\/id\/login\/mfa\b/i.test(lowerHref) && !hasReadyOtpInput)
+  )
 );
 const isLoggedOutOfId = /epicgames\.com/i.test(lowerHref) &&
   !/\/id\/login\b|\/id\/register\b|\/id\/reset-password\b|\/id\/logout\b|\/activate\b/i.test(lowerHref);
@@ -1132,6 +1155,7 @@ else if (isActivatePage) kind = 'ACTIVATE_PAGE';
 else if (isRegisterOrCreate) kind = 'WRONG_EMAIL_REGISTER';
 else if (hasEmailChoice) kind = 'MFA_METHOD_CHOOSER';
 else if (isMfaPrompt) kind = 'MFA_PROMPT';
+else if (isLoadingTransition) kind = 'LOADING';
 else if (emailInput && passwordInput) kind = 'COMBINED_LOGIN';
 else if (emailInput) kind = 'EMAIL_INPUT';
 else if (passwordInput) kind = 'PASSWORD_INPUT';
@@ -1148,7 +1172,7 @@ return {
   hasPasswordInput: Boolean(passwordInput),
   hasEmailInput: Boolean(emailInput),
   emailValue: emailInput ? (emailInput.value || '') : '',
-  otpCount: singleCharInputs.length,
+  otpCount: readyOtpBoxInputs.length,
   sampleText: bodyTextRaw.slice(0, 320),
   buttonTexts: buttonTexts.slice(0, 20),
 };
@@ -1633,6 +1657,43 @@ class EpicManagerApp:
                 except Exception:
                     pass
             time.sleep(1.5)
+
+    def _sync_banner_now(self, session):
+        if not session or session.get("sleeping"):
+            return
+        cdp = session.get("cdp")
+        if not cdp:
+            return
+        buyer_name = session.get("buyer_key") or ""
+        display_buyer = str(session.get("buyer_username") or buyer_name).upper()
+        status_text = session.get("banner_status") or f"BUYER: {display_buyer}"
+        banner_text = (
+            f"BUYER: {display_buyer}"
+            if status_text == "MANUAL BROWSER"
+            else f"BUYER: {display_buyer} | {status_text}"
+        )
+        try:
+            cdp.eval_js(
+                f"""
+                const tag = {json.dumps(f"[{display_buyer}] ")};
+                if (!document.title.startsWith(tag)) {{
+                  document.title = tag + document.title;
+                }}
+                if (document.body) {{
+                  let bar = document.getElementById('epic-buyer-bar');
+                  if (!bar) {{
+                    bar = document.createElement('div');
+                    bar.id = 'epic-buyer-bar';
+                    bar.style.cssText = "position:fixed; top:0; left:0; width:100%; background:#ffcc00; color:#000; text-align:center; font-family:Arial,sans-serif; font-size:14px; font-weight:900; padding:5px 0; z-index:2147483647; box-shadow:0 2px 8px rgba(0,0,0,0.6); pointer-events:none;";
+                    document.body.appendChild(bar);
+                  }}
+                  bar.textContent = {json.dumps(banner_text)};
+                }}
+                return true;
+                """
+            )
+        except Exception:
+            pass
 
     def open_manual_input_modal(self, buyer_name):
         with self.sessions_lock:
@@ -2650,6 +2711,9 @@ class EpicManagerApp:
                         session["cred_queue"].clear()
                         session["auto_slept_state"] = None
                         self.set_session_status(buyer_key, "AUTHENTICATED", detail)
+                        if session.get("cdp"):
+                            self._sync_banner_now(session)
+                            time.sleep(0.25)
                         self.set_session_sleeping(buyer_key, True)
                         return True
                     if epic_status in ("expired", "error"):
@@ -2672,6 +2736,9 @@ class EpicManagerApp:
 
         if session.get("auto_slept_state") != wait_state:
             session["auto_slept_state"] = wait_state
+            if session.get("cdp"):
+                self._sync_banner_now(session)
+                time.sleep(0.35)
             self.set_session_sleeping(buyer_key, True)
 
         if session.get("sleeping"):
@@ -2781,7 +2848,7 @@ class EpicManagerApp:
             nxt = self._detect_state_safe(session)
             nxt_kind = nxt.get("kind")
             nxt_err = (nxt.get("errorText") or "").lower()
-            if nxt_kind not in ("PASSWORD_INPUT", "COMBINED_LOGIN"):
+            if nxt_kind not in ("PASSWORD_INPUT", "COMBINED_LOGIN", "LOADING"):
                 break
             if re.search(r"\brequired\b|обязательн", nxt_err):
                 time.sleep(0.25)
