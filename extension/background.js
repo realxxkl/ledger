@@ -5,11 +5,18 @@ const COOKIE_KEEPALIVE_ALARM = 'playerok-cookie-keepalive';
 const COOKIE_KEEPALIVE_MINUTES = 3;
 const COOKIE_REFRESH_SKIP_MS = 10 * 60 * 1000;
 const ANALYTICS_COOKIE_PATTERN = /^(_ga|_gid|_ym_|_fbp|_tt_|utm|amplitude|intercom|crisp)/i;
+const EPIC_MANAGER_URL = 'http://127.0.0.1:48123';
+const EPIC_MANAGER_TOKEN = 'pk-epic-mgr-local-9f4e2a7c1b8d3e6f';
+const EPIC_WATCH_ALARM = 'epic-manager-watch';
 const inFlightDealIds = new Set();
 let storageWriteQueue = Promise.resolve();
 let activeMessageBatch = false;
 let inFlightCookieSync = null;
 let cookieChangeDebounceTimer = null;
+const watchedChatsById = new Map();
+const forwardedLiveMessageIds = new Set();
+let epicWatchTimer = null;
+let epicWatchBusy = false;
 
 function ensureKeepaliveAlarm() {
   if (!chrome.alarms) return;
@@ -17,6 +24,13 @@ function ensureKeepaliveAlarm() {
     if (!existing || existing.periodInMinutes !== COOKIE_KEEPALIVE_MINUTES) {
       chrome.alarms.create(COOKIE_KEEPALIVE_ALARM, {
         periodInMinutes: COOKIE_KEEPALIVE_MINUTES
+      });
+    }
+  });
+  chrome.alarms.get(EPIC_WATCH_ALARM, (existing) => {
+    if (!existing || existing.periodInMinutes !== 1) {
+      chrome.alarms.create(EPIC_WATCH_ALARM, {
+        periodInMinutes: 1
       });
     }
   });
@@ -47,6 +61,10 @@ if (chrome.runtime.onStartup) {
 
 if (chrome.alarms) {
   chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm?.name === EPIC_WATCH_ALARM) {
+      syncEpicWatchAndPoll(false).catch(() => {});
+      return;
+    }
     if (alarm?.name !== COOKIE_KEEPALIVE_ALARM) return;
     collectPlayerokCookieData()
       .then(({ count, hasNonAnalyticsCookie }) => {
@@ -169,6 +187,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         console.error('[Playerok Bridge] Could not process offer request:', error);
         sendResponse({ error: 'Could not process the Playerok offer request.' });
       });
+    return true;
+  }
+  if (message?.type === 'QUEUE_BUYER_IN_EPIC_MANAGER') {
+    queueBuyerInEpicManager(message.context, sender.tab?.id)
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({ ok: false, error: err?.message || 'Could not reach epic_manager.py on 127.0.0.1:48123.' });
+      });
+    return true;
+  }
+  if (message?.type === 'PLAYEROK_LIVE_CHAT_MESSAGE') {
+    forwardLiveChatMessageToEpicManager(message.message)
+      .then(sendResponse)
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
   if (message?.type !== 'NEW_PLAYEROK_PAYLOAD') return false;
@@ -702,5 +734,197 @@ async function syncChatsToLedger(mappings) {
     throw new Error(`Ledger error (HTTP ${response.status}): ${errorText.slice(0, 200)}`);
   }
   return await response.json();
+}
+
+async function callEpicManager(path, options = {}) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs || 4000);
+  try {
+    const resp = await fetch(`${EPIC_MANAGER_URL}${path}`, {
+      method: options.method || 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Epic-Manager-Token': EPIC_MANAGER_TOKEN
+      },
+      ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+      signal: controller.signal
+    });
+    const data = await resp.json().catch(() => ({}));
+    return { ok: resp.ok, status: resp.status, data };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getBestPlayerokTab(preferredTabId = null) {
+  const tabs = await chrome.tabs.query({
+    url: ['*://playerok.com/*', '*://*.playerok.com/*']
+  });
+  if (typeof preferredTabId === 'number') {
+    const exact = tabs.find((t) => t.id === preferredTabId);
+    if (exact?.id !== undefined) return exact;
+  }
+  return (
+    tabs.find((t) => t.active && /\/chats/i.test(t.url || '')) ||
+    tabs.find((t) => /\/chats/i.test(t.url || '')) ||
+    tabs.find((t) => t.active) ||
+    tabs[0] ||
+    null
+  );
+}
+
+function updateEpicWatchInterval() {
+  if (watchedChatsById.size > 0 && !epicWatchTimer) {
+    epicWatchTimer = setInterval(() => {
+      syncEpicWatchAndPoll(false).catch(() => {});
+    }, 5000);
+  } else if (watchedChatsById.size === 0 && epicWatchTimer) {
+    clearInterval(epicWatchTimer);
+    epicWatchTimer = null;
+  }
+}
+
+async function queueBuyerInEpicManager(context, tabId) {
+  if (!context || (!context.buyerUsername && !context.chatId)) {
+    return { ok: false, error: 'Missing buyer username or chat ID.' };
+  }
+
+  if (context.dealForWebhook) {
+    processDealsPayload([context.dealForWebhook], tabId, false).catch(() => {});
+  }
+
+  try {
+    const res = await callEpicManager('/api/queue-buyer', {
+      method: 'POST',
+      timeoutMs: 6000,
+      body: context
+    });
+    if (!res.ok || !res.data?.ok) {
+      return { ok: false, error: res.data?.error || `Epic Manager error (HTTP ${res.status})` };
+    }
+    syncEpicWatchAndPoll(true).catch(() => {});
+    return res.data;
+  } catch {
+    return {
+      ok: false,
+      error: 'Start epic_manager.py first (cannot reach 127.0.0.1:48123).'
+    };
+  }
+}
+
+async function forwardLiveChatMessageToEpicManager(msg) {
+  if (!msg?.chatId || !msg?.isFromBuyer || !msg?.text) return { ok: false, ignored: true };
+  if (!watchedChatsById.has(String(msg.chatId).toLowerCase())) {
+    const health = await callEpicManager('/api/health').catch(() => null);
+    if (health?.ok && Array.isArray(health.data?.watchedChats)) {
+      watchedChatsById.clear();
+      for (const item of health.data.watchedChats) {
+        if (item?.chatId) watchedChatsById.set(String(item.chatId).toLowerCase(), item);
+      }
+      updateEpicWatchInterval();
+    }
+  }
+
+  const chatKey = String(msg.chatId).toLowerCase();
+  const watch = watchedChatsById.get(chatKey);
+  if (!watch) return { ok: false, ignored: true };
+
+  const dedupKey = `${chatKey}:${msg.id || msg.text}`;
+  if (forwardedLiveMessageIds.has(dedupKey)) return { ok: true, duplicate: true };
+  forwardedLiveMessageIds.add(dedupKey);
+
+  const res = await callEpicManager('/api/chat-message', {
+    method: 'POST',
+    body: {
+      chatId: msg.chatId,
+      buyer: msg.senderUsername || watch.buyer,
+      messageId: msg.id,
+      text: msg.text,
+      createdAtMs: msg.createdAtMs,
+      isFromBuyer: true
+    }
+  }).catch(() => null);
+
+  return res?.data || { ok: false };
+}
+
+async function syncEpicWatchAndPoll(skipMessagePoll = false) {
+  if (epicWatchBusy) return;
+  epicWatchBusy = true;
+  try {
+    const health = await callEpicManager('/api/health').catch(() => null);
+    if (!health || !health.ok || !health.data?.ok) {
+      watchedChatsById.clear();
+      updateEpicWatchInterval();
+      return;
+    }
+
+    watchedChatsById.clear();
+    for (const item of health.data.watchedChats || []) {
+      if (item?.chatId) {
+        watchedChatsById.set(String(item.chatId).toLowerCase(), item);
+      }
+    }
+    updateEpicWatchInterval();
+
+    const outbox = Array.isArray(health.data.outbox) ? health.data.outbox : [];
+    const tab = outbox.length > 0 || (!skipMessagePoll && watchedChatsById.size > 0)
+      ? await getBestPlayerokTab()
+      : null;
+
+    if (tab?.id !== undefined) {
+      for (const outItem of outbox) {
+        if (!outItem?.id || !outItem?.chatId || !outItem?.text) continue;
+        try {
+          const sendRes = await chrome.tabs.sendMessage(tab.id, {
+            type: 'SEND_SINGLE_PLAYEROK_MESSAGE',
+            requestId: crypto.randomUUID(),
+            chatId: outItem.chatId,
+            text: outItem.text
+          });
+          if (sendRes?.success) {
+            await callEpicManager('/api/outbox-ack', {
+              method: 'POST',
+              body: { id: outItem.id }
+            }).catch(() => {});
+          }
+        } catch {}
+      }
+
+      if (!skipMessagePoll) {
+        for (const watch of watchedChatsById.values()) {
+          try {
+            const pollRes = await chrome.tabs.sendMessage(tab.id, {
+              type: 'POLL_PLAYEROK_CHAT_MESSAGES',
+              requestId: crypto.randomUUID(),
+              chatId: watch.chatId
+            });
+            const messages = Array.isArray(pollRes?.messages) ? pollRes.messages : [];
+            const waitSince = Number(watch.waitingSinceMs || 0);
+            for (const m of messages) {
+              if (!m?.isFromBuyer || !m?.text) continue;
+              if (waitSince > 0 && Number(m.createdAtMs || 0) < waitSince - 5000) continue;
+              const dedupKey = `${String(watch.chatId).toLowerCase()}:${m.id || m.text}`;
+              if (forwardedLiveMessageIds.has(dedupKey)) continue;
+              forwardedLiveMessageIds.add(dedupKey);
+              await callEpicManager('/api/chat-message', {
+                method: 'POST',
+                body: {
+                  chatId: watch.chatId,
+                  buyer: m.senderUsername || watch.buyer,
+                  messageId: m.id,
+                  text: m.text,
+                  createdAtMs: m.createdAtMs,
+                  isFromBuyer: true
+                }
+              }).catch(() => {});
+            }
+          } catch {}
+        }
+      }
+    }
+  } finally {
+    epicWatchBusy = false;
+  }
 }
 

@@ -11,10 +11,27 @@ const PUBLIC_PATHS = [
   "/api/media",
 ]
 
+const WEBHOOK_SECRET_PATHS = [
+  "/api/epic/generate",
+  "/api/epic/status",
+  "/api/playerok",
+]
+
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl
   if (PUBLIC_PATHS.some((path) => pathname === path || pathname.startsWith(`${path}/`))) {
     return NextResponse.next()
+  }
+
+  if (WEBHOOK_SECRET_PATHS.some((path) => pathname === path || pathname.startsWith(`${path}/`))) {
+    const webhookSecret = request.headers.get("x-webhook-secret")
+    if (
+      webhookSecret &&
+      process.env.WEBHOOK_SECRET &&
+      webhookSecret === process.env.WEBHOOK_SECRET
+    ) {
+      return NextResponse.next()
+    }
   }
 
   const session = await auth.api.getSession({ headers: request.headers })

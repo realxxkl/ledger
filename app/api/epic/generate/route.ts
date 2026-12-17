@@ -1,16 +1,122 @@
 import { NextRequest, NextResponse } from "next/server"
-import { auth } from "@/lib/auth"
 import { headers } from "next/headers"
+import { and, desc, eq, or, sql } from "drizzle-orm"
+import { auth } from "@/lib/auth"
+import { db } from "@/lib/db"
+import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
+import { entries } from "@/lib/db/schema"
 import { createEpicAuthLink, EpicAuthLinkError } from "@/lib/epic-auth-link"
+import { sanitizeUuid } from "@/lib/playerok-order-utils"
+
+export const runtime = "nodejs"
+export const dynamic = "force-dynamic"
+
+const NON_TERMINAL_PRIORITY = sql`CASE WHEN LOWER(COALESCE(${entries.orderStatus}, '')) NOT IN ('completed', 'delivered', 'fulfilled', 'refunded', 'cancelled') THEN 1 ELSE 0 END`
+
+async function resolveLedgerOrderId(body: Record<string, unknown>): Promise<number | null> {
+  const numericOrderId = Number(body.orderId)
+  if (Number.isInteger(numericOrderId) && numericOrderId > 0) {
+    return numericOrderId
+  }
+
+  await ensureOrderTrackingSchema()
+
+  const externalOrderId =
+    typeof body.externalOrderId === "string" && body.externalOrderId.trim()
+      ? body.externalOrderId.trim()
+      : typeof body.dealId === "string" && body.dealId.trim()
+        ? body.dealId.trim()
+        : null
+
+  if (externalOrderId) {
+    const byDealRows = await db
+      .select({ id: entries.id })
+      .from(entries)
+      .where(
+        sql`LOWER(${entries.externalOrderId}) = LOWER(${externalOrderId}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${externalOrderId})`,
+      )
+      .orderBy(
+        desc(
+          sql`CASE WHEN LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${externalOrderId}) THEN 1 ELSE 0 END`,
+        ),
+        desc(entries.createdAt),
+      )
+      .limit(1)
+
+    if (byDealRows[0]?.id) {
+      return byDealRows[0].id
+    }
+  }
+
+  const cleanChatId = sanitizeUuid(typeof body.chatId === "string" ? body.chatId : null)
+  if (cleanChatId) {
+    const byChatRows = await db
+      .select({ id: entries.id })
+      .from(entries)
+      .where(sql`LOWER(${entries.chatId}) = LOWER(${cleanChatId})`)
+      .orderBy(desc(NON_TERMINAL_PRIORITY), desc(entries.createdAt))
+      .limit(1)
+
+    if (byChatRows[0]?.id) {
+      return byChatRows[0].id
+    }
+  }
+
+  const buyerUsername =
+    typeof body.buyerUsername === "string" && body.buyerUsername.trim()
+      ? body.buyerUsername.trim()
+      : null
+  if (buyerUsername) {
+    const byBuyerRows = await db
+      .select({ id: entries.id })
+      .from(entries)
+      .where(
+        and(
+          or(eq(entries.source, "playerok"), eq(entries.platform, "PO")),
+          sql`LOWER(${entries.buyerUsername}) = LOWER(${buyerUsername})`,
+        ),
+      )
+      .orderBy(desc(NON_TERMINAL_PRIORITY), desc(entries.createdAt))
+      .limit(1)
+
+    if (byBuyerRows[0]?.id) {
+      return byBuyerRows[0].id
+    }
+  }
+
+  return null
+}
 
 export async function POST(request: NextRequest) {
   try {
-    const session = await auth.api.getSession({ headers: await headers() })
-    if (!session?.user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
-    const { orderId } = await request.json()
-    if (!Number.isInteger(Number(orderId))) return NextResponse.json({ error: "Missing order ID" }, { status: 400 })
-    const deviceData = await createEpicAuthLink(Number(orderId))
-    return NextResponse.json(deviceData)
+    const reqHeaders = await headers()
+    const session = await auth.api.getSession({ headers: reqHeaders })
+    const webhookSecret = reqHeaders.get("x-webhook-secret")
+    const isWebhookAuthorized = Boolean(
+      webhookSecret &&
+        process.env.WEBHOOK_SECRET &&
+        webhookSecret === process.env.WEBHOOK_SECRET,
+    )
+    if (!session?.user && !isWebhookAuthorized) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+    }
+
+    const rawBody: unknown = await request.json().catch(() => null)
+    const body =
+      rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {}
+
+    const resolvedOrderId = await resolveLedgerOrderId(body)
+    if (!resolvedOrderId) {
+      return NextResponse.json(
+        { error: "No matching Ledger order found for this buyer/deal. Sync orders first." },
+        { status: 404 },
+      )
+    }
+
+    const deviceData = await createEpicAuthLink(resolvedOrderId)
+    return NextResponse.json({ ...deviceData, orderId: resolvedOrderId })
   } catch (error) {
     console.error("[v0] Epic generate auth link failed:", error)
     if (error instanceof EpicAuthLinkError) {

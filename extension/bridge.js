@@ -51,6 +51,16 @@
   });
 
   window.addEventListener('message', (event) => {
+    if (event.source !== window || event.data?.source !== 'PLAYEROK_LIVE_CHAT_MESSAGE') return;
+    if (event.data?.message) {
+      chrome.runtime.sendMessage({
+        type: 'PLAYEROK_LIVE_CHAT_MESSAGE',
+        message: event.data.message
+      }).catch?.(() => {});
+    }
+  });
+
+  window.addEventListener('message', (event) => {
     if (event.source !== window || event.data?.source !== 'PLAYEROK_SYNC_COMPLETE') return;
     const result = event.data.payload || {};
     const statusEl = document.getElementById('pk-sync-status');
@@ -87,6 +97,25 @@
           console.error('[Playerok Bridge] Auth refresh failed:', error);
           sendResponse({ ok: false, error: 'Could not refresh the Playerok session.' });
         });
+      return true;
+    }
+    if (msg.type === 'POLL_PLAYEROK_CHAT_MESSAGES') {
+      relayWindowRpc('PLAYEROK_POLL_CHAT_MESSAGES', 'PLAYEROK_POLL_CHAT_MESSAGES_RESULT', {
+        requestId: msg.requestId,
+        chatId: msg.chatId
+      }, 10000)
+        .then(sendResponse)
+        .catch(() => sendResponse({ ok: false, error: 'Could not poll chat messages.' }));
+      return true;
+    }
+    if (msg.type === 'SEND_SINGLE_PLAYEROK_MESSAGE') {
+      relayWindowRpc('PLAYEROK_SEND_SINGLE_MESSAGE', 'PLAYEROK_SEND_SINGLE_MESSAGE_RESULT', {
+        requestId: msg.requestId,
+        chatId: msg.chatId,
+        text: msg.text
+      }, 15000)
+        .then(sendResponse)
+        .catch(() => sendResponse({ success: false, error: 'Could not send Playerok message.' }));
       return true;
     }
     if (msg.type === 'SCAN_PLAYEROK_PRESENCE') {
@@ -140,6 +169,37 @@
         requestId,
         action: message.action,
         itemId: message.itemId
+      }, window.location.origin);
+    });
+  }
+
+  function relayWindowRpc(requestSource, responseSource, payloadData, timeoutMs = 8000) {
+    const requestId = payloadData?.requestId || Math.random().toString(36).slice(2);
+    return new Promise((resolve) => {
+      const timeout = setTimeout(() => {
+        window.removeEventListener('message', listener);
+        resolve({ error: 'Timed out waiting for Playerok page response.' });
+      }, timeoutMs);
+
+      function listener(event) {
+        if (
+          event.source !== window ||
+          event.origin !== window.location.origin ||
+          event.data?.source !== responseSource ||
+          event.data.requestId !== requestId
+        ) {
+          return;
+        }
+        clearTimeout(timeout);
+        window.removeEventListener('message', listener);
+        resolve(event.data.payload || { error: 'Empty response from Playerok page.' });
+      }
+
+      window.addEventListener('message', listener);
+      window.postMessage({
+        source: requestSource,
+        ...payloadData,
+        requestId
       }, window.location.origin);
     });
   }
@@ -373,6 +433,12 @@
           Sync Cookies
         </button>
       </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid rgba(255,255,255,0.12);padding-top:6px;">
+        <span id="pk-epic-status" style="color:#93c5fd;font-weight:500;">Queue: Ready</span>
+        <button id="pk-open-epic-btn" style="background:#0ea5e9;color:#fff;border:none;padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;">
+          Open in Epic Queue
+        </button>
+      </div>
     `;
     document.body.appendChild(bar);
 
@@ -489,6 +555,49 @@
       window.addEventListener('message', onResponse);
       window.postMessage({ source: 'PLAYEROK_REQUEST_SESSION_DATA' }, '*');
       setTimeout(proceed, 500);
+    };
+
+    document.getElementById('pk-open-epic-btn').onclick = async (event) => {
+      const statusEl = document.getElementById('pk-epic-status');
+      const btn = event.currentTarget;
+      btn.disabled = true;
+      statusEl.innerText = 'Queue: Reading chat…';
+      statusEl.style.color = '#38bdf8';
+
+      try {
+        const context = await relayWindowRpc(
+          'PLAYEROK_EXTRACT_EPIC_QUEUE_CONTEXT',
+          'PLAYEROK_EPIC_QUEUE_CONTEXT_RESULT',
+          {},
+          5000
+        );
+        if (context?.error) {
+          statusEl.innerText = `Queue: ${context.error}`;
+          statusEl.style.color = '#f87171';
+          btn.disabled = false;
+          return;
+        }
+
+        chrome.runtime.sendMessage({
+          type: 'QUEUE_BUYER_IN_EPIC_MANAGER',
+          context
+        }, (res) => {
+          btn.disabled = false;
+          const err = chrome.runtime.lastError;
+          if (err || res?.error || !res?.ok) {
+            statusEl.innerText = `Queue: ${res?.error || err?.message || 'Failed to reach epic_manager.py'}`;
+            statusEl.style.color = '#f87171';
+            return;
+          }
+          const comboTxt = res.combos ? `${res.combos} combo(s)` : (res.emails ? `${res.emails} email` : 'no creds yet');
+          statusEl.innerText = `Queue: Opened ${res.buyer || context.buyerUsername} (${comboTxt})`;
+          statusEl.style.color = '#10b981';
+        });
+      } catch (err) {
+        btn.disabled = false;
+        statusEl.innerText = `Queue: ${err?.message || 'Failed'}`;
+        statusEl.style.color = '#f87171';
+      }
     };
   }
 

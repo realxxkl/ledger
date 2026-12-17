@@ -29,8 +29,17 @@ export const dynamic = "force-dynamic"
 
 export async function POST(request: NextRequest) {
   try {
-    const session = await auth.api.getSession({ headers: await headers() })
-    if (!session?.user) return NextResponse.json({ status: "error", error: "Unauthorized" }, { status: 401 })
+    const reqHeaders = await headers()
+    const session = await auth.api.getSession({ headers: reqHeaders })
+    const webhookSecret = reqHeaders.get("x-webhook-secret")
+    const isWebhookAuthorized = Boolean(
+      webhookSecret &&
+        process.env.WEBHOOK_SECRET &&
+        webhookSecret === process.env.WEBHOOK_SECRET,
+    )
+    if (!session?.user && !isWebhookAuthorized) {
+      return NextResponse.json({ status: "error", error: "Unauthorized" }, { status: 401 })
+    }
 
     const body = await request.json().catch(() => null)
     const numericOrderId = Number(body?.orderId)

@@ -1,0 +1,2376 @@
+import ctypes
+from ctypes import wintypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox
+import urllib.error
+import urllib.request
+import uuid
+
+import psutil
+import websocket
+
+EmptyWorkingSet = ctypes.windll.psapi.EmptyWorkingSet
+OpenProcess = ctypes.windll.kernel32.OpenProcess
+CloseHandle = ctypes.windll.kernel32.CloseHandle
+PROCESS_SET_QUOTA = 0x0100
+PROCESS_QUERY_INFORMATION = 0x0400
+
+LOCAL_BRIDGE_HOST = "127.0.0.1"
+LOCAL_BRIDGE_PORT = int(os.environ.get("EPIC_MANAGER_PORT", "48123"))
+LOCAL_BRIDGE_TOKEN = os.environ.get("EPIC_MANAGER_TOKEN", "pk-epic-mgr-local-9f4e2a7c1b8d3e6f")
+LEDGER_BASE_URL = os.environ.get("LEDGER_BASE_URL", "https://ledger-one-gules.vercel.app").rstrip("/")
+
+MSG_WRONG_EMAIL = (
+    "Неверная почта. Пожалуйста, проверьте и отправьте правильную почту от Epic Games."
+)
+MSG_WRONG_PASSWORD = (
+    "Неверный пароль. Пожалуйста, проверьте и отправьте правильный пароль от Epic Games."
+)
+MSG_NEED_2FA_EMAIL = (
+    "Код подтверждения (2FA) от Epic Games отправлен на вашу почту — отправьте 6-значный код в чат, пожалуйста."
+)
+MSG_INVALID_2FA = (
+    "Неверный или устаревший код. Пожалуйста, отправьте новый 6-значный код с почты."
+)
+
+ACTIVE_AUTO_STATES = {
+    "STARTING",
+    "ENTERING_EMAIL",
+    "TRYING_PASSWORD",
+    "SWITCHING_2FA_EMAIL",
+    "SUBMITTING_2FA",
+    "LINKING_LEDGER",
+}
+
+WATCHABLE_STATES = {
+    "WAITING_CREDENTIALS",
+    "ENTERING_EMAIL",
+    "WRONG_EMAIL",
+    "TRYING_PASSWORD",
+    "WRONG_PASSWORD",
+    "NEEDS_CAPTCHA",
+    "SWITCHING_2FA_EMAIL",
+    "WAITING_2FA_EMAIL",
+    "WAITING_2FA_APP",
+    "SUBMITTING_2FA",
+}
+
+STATE_LABELS = {
+    "MANUAL": ("Manual Browser", "#4b5563"),
+    "STARTING": ("Starting Chrome…", "#2563eb"),
+    "WAITING_CREDENTIALS": ("Waiting Credentials", "#7c3aed"),
+    "ENTERING_EMAIL": ("Entering Email…", "#2563eb"),
+    "WRONG_EMAIL": ("Wrong Email (Asked Buyer)", "#dc2626"),
+    "TRYING_PASSWORD": ("Trying Password…", "#2563eb"),
+    "WRONG_PASSWORD": ("Wrong Password (Asked Buyer)", "#dc2626"),
+    "NEEDS_CAPTCHA": ("NEEDS CAPTCHA — Solve Manually", "#d97706"),
+    "SWITCHING_2FA_EMAIL": ("Switching 2FA to Email…", "#2563eb"),
+    "WAITING_2FA_EMAIL": ("Waiting Email 2FA Code", "#7c3aed"),
+    "WAITING_2FA_APP": ("Waiting App 2FA Code", "#d97706"),
+    "SUBMITTING_2FA": ("Submitting 2FA Code…", "#2563eb"),
+    "LINKING_LEDGER": ("Confirming Ledger Auth…", "#0284c7"),
+    "AUTHENTICATED": ("Authenticated ✓", "#16a34a"),
+    "NO_LEDGER_ORDER": ("Auth Pending (Order Not Synced)", "#d97706"),
+    "AUTH_FAILED": ("Ledger Auth Error — Retry", "#dc2626"),
+    "PAUSED": ("Automation Paused", "#6b7280"),
+}
+
+EMAIL_REGEX = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", re.IGNORECASE)
+URL_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
+UUID_REGEX = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+PRICE_REGEX = re.compile(r"(?<!\d)\d+(?:[.,]\d+)?\s*(?:₽|руб\.?|rub\b|usd\b|\$)", re.IGNORECASE)
+CODE_6_REGEX = re.compile(r"(?<!\d)(\d{6})(?!\d)")
+
+FILLER_WORDS = {
+    "привет", "здравствуйте", "здрасте", "ку", "хай", "секунду", "сек", "секундочку",
+    "подожди", "подождите", "жди", "ждите", "сейчас", "щас", "ща", "ок", "окей", "ok",
+    "okay", "хорошо", "ладно", "да", "нет", "неа", "не", "ага", "угу", "спасибо",
+    "спс", "благодарю", "готово", "сделал", "сделала", "отправил", "отправила",
+    "минуту", "минутку", "мин", "момент", "код", "почта", "пароль", "майл", "мыло",
+    "логин", "зашел", "зашёл", "выслал", "скинул", "скинула", "пришел", "пришёл",
+    "hello", "hi", "hey", "wait", "sec", "moment", "yes", "no", "thanks", "thank",
+    "done", "ready", "code", "email", "mail", "pass", "password", "please", "pls",
+}
+
+PASS_LABEL_RE = re.compile(
+    r"^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]\s*(.+)$",
+    re.IGNORECASE,
+)
+EMAIL_LABEL_RE = re.compile(
+    r"^(?:почт[аы]?|e-?mail|mail|логин|login)\s*[:=\-–—]\s*(.+)$",
+    re.IGNORECASE,
+)
+
+
+def load_webhook_secret():
+    env_secret = os.environ.get("WEBHOOK_SECRET", "").strip()
+    if env_secret:
+        return env_secret
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    env_path = os.path.join(base_dir, ".env.local")
+    if os.path.exists(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    stripped = line.strip()
+                    if stripped.startswith("WEBHOOK_SECRET="):
+                        val = stripped.split("=", 1)[1].strip().strip('"').strip("'")
+                        if val:
+                            return val
+        except Exception:
+            pass
+
+    bg_path = os.path.join(base_dir, "extension", "background.js")
+    if os.path.exists(bg_path):
+        try:
+            with open(bg_path, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read(8192)
+            match = re.search(r"WEBHOOK_SECRET\s*=\s*['\"]([^'\"]+)['\"]", content)
+            if match:
+                return match.group(1).strip()
+        except Exception:
+            pass
+
+    return ""
+
+
+def is_clean_password_token(token):
+    if not isinstance(token, str):
+        return False
+    t = token.strip().strip("`'\"")
+    if len(t) < 4 or len(t) > 96:
+        return False
+    if any(ch.isspace() for ch in t):
+        return False
+    if "@" in t and EMAIL_REGEX.search(t):
+        return False
+    if re.fullmatch(r"\d{6}", t):
+        return False
+    if t.lower().rstrip(".,!?:;") in FILLER_WORDS:
+        return False
+    if URL_REGEX.match(t) or UUID_REGEX.match(t):
+        return False
+    return True
+
+
+def extract_2fa_code(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    cleaned = URL_REGEX.sub(" ", text)
+    cleaned = UUID_REGEX.sub(" ", cleaned)
+    cleaned = PRICE_REGEX.sub(" ", cleaned)
+    spaced = re.sub(r"\b(\d{3})[\s\-](\d{3})\b", r"\1\2", cleaned)
+    matches = CODE_6_REGEX.findall(spaced)
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        stripped = cleaned.strip()
+        exact = re.fullmatch(r"(?:код|code)?\s*[:\-]?\s*(\d{6})", stripped, re.IGNORECASE)
+        if exact:
+            return exact.group(1)
+        return matches[-1]
+    return None
+
+
+def parse_chat_message_for_credentials(text):
+    combos = []
+    extra_emails = []
+    extra_passwords = []
+    if not isinstance(text, str) or not text.strip():
+        return combos, extra_emails, extra_passwords
+
+    cleaned = URL_REGEX.sub(" ", text)
+    cleaned = UUID_REGEX.sub(" ", cleaned)
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", cleaned) if ln.strip()]
+
+    pending_email = None
+    for line in lines:
+        pass_match = PASS_LABEL_RE.match(line)
+        if pass_match:
+            cand = pass_match.group(1).strip()
+            if cand and cand.lower() not in FILLER_WORDS:
+                if pending_email:
+                    combos.append((pending_email, cand))
+                    pending_email = None
+                else:
+                    extra_passwords.append(cand)
+            continue
+
+        email_label_match = EMAIL_LABEL_RE.match(line)
+        if email_label_match:
+            email_found = EMAIL_REGEX.search(email_label_match.group(1))
+            if email_found:
+                em = email_found.group(0)
+                extra_emails.append(em)
+                rest = email_label_match.group(1)[email_found.end():].strip(" :;|-\t")
+                rest_pass = PASS_LABEL_RE.match(rest)
+                if rest_pass:
+                    pw = rest_pass.group(1).strip()
+                    if pw and pw.lower() not in FILLER_WORDS:
+                        combos.append((em, pw))
+                        continue
+                elif is_clean_password_token(rest):
+                    combos.append((em, rest))
+                    continue
+                pending_email = em
+                continue
+
+        email_found = EMAIL_REGEX.search(line)
+        if email_found:
+            em = email_found.group(0)
+            extra_emails.append(em)
+            after = line[email_found.end():].strip()
+            before = line[:email_found.start()].strip()
+            delim_after = re.match(r"^[:;|,\s]+(.+)$", after)
+            if delim_after:
+                candidate = delim_after.group(1).strip()
+                label_p = PASS_LABEL_RE.match(candidate)
+                pw_val = label_p.group(1).strip() if label_p else candidate.split()[0] if candidate else ""
+                if pw_val and (label_p or is_clean_password_token(pw_val)):
+                    combos.append((em, pw_val))
+                    pending_email = None
+                    continue
+            if not before or EMAIL_LABEL_RE.match(before + ":"):
+                pending_email = em
+            continue
+
+        if pending_email and is_clean_password_token(line):
+            combos.append((pending_email, line.strip()))
+            pending_email = None
+            continue
+
+        if is_clean_password_token(line):
+            extra_passwords.append(line.strip())
+
+    # Deduplicate while preserving order
+    seen_c = set()
+    uniq_combos = []
+    for em, pw in combos:
+        key = (em.lower(), pw)
+        if key not in seen_c:
+            seen_c.add(key)
+            uniq_combos.append((em, pw))
+
+    seen_e = set()
+    uniq_emails = []
+    for em in extra_emails:
+        low = em.lower()
+        if low not in seen_e:
+            seen_e.add(low)
+            uniq_emails.append(em)
+
+    seen_p = set()
+    uniq_passwords = []
+    for pw in extra_passwords:
+        if pw not in seen_p:
+            seen_p.add(pw)
+            uniq_passwords.append(pw)
+
+    return uniq_combos, uniq_emails, uniq_passwords
+
+
+class CredentialQueue:
+    """In-memory ordered credential store: checkout combos first, then chat combos/passwords."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.combos = []
+        self.extra_emails = []
+        self.extra_passwords = []
+        self.tried_emails_invalid = set()
+        self.tried_combos = set()
+
+    def clear(self):
+        with self.lock:
+            self.combos.clear()
+            self.extra_emails.clear()
+            self.extra_passwords.clear()
+            self.tried_emails_invalid.clear()
+            self.tried_combos.clear()
+
+    def _add_combo(self, email, password, prepend=False):
+        em = str(email or "").strip()
+        pw = str(password or "").strip()
+        if not em or not EMAIL_REGEX.fullmatch(em) or not pw:
+            return
+        key = (em.lower(), pw)
+        existing_keys = {(e.lower(), p) for e, p in self.combos}
+        if key not in existing_keys:
+            if prepend:
+                self.combos.insert(0, (em, pw))
+            else:
+                self.combos.append((em, pw))
+        elif prepend:
+            self.combos = [(em, pw)] + [pair for pair in self.combos if (pair[0].lower(), pair[1]) != key]
+
+    def _add_email(self, email, prepend=False):
+        em = str(email or "").strip()
+        if not em or not EMAIL_REGEX.fullmatch(em):
+            return
+        low = em.lower()
+        if low not in [e.lower() for e in self.extra_emails]:
+            if prepend:
+                self.extra_emails.insert(0, em)
+            else:
+                self.extra_emails.append(em)
+
+    def _add_password(self, password, prepend=False):
+        pw = str(password or "").strip()
+        if not pw:
+            return
+        if pw not in self.extra_passwords:
+            if prepend:
+                self.extra_passwords.insert(0, pw)
+            else:
+                self.extra_passwords.append(pw)
+
+    def add_initial_data(self, checkout_combos=None, chat_combos=None, extra_emails=None, extra_passwords=None):
+        with self.lock:
+            for item in checkout_combos or []:
+                if isinstance(item, dict):
+                    self._add_combo(item.get("email"), item.get("password"), prepend=False)
+                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                    self._add_combo(item[0], item[1], prepend=False)
+
+            for item in chat_combos or []:
+                if isinstance(item, dict):
+                    self._add_combo(item.get("email"), item.get("password"), prepend=False)
+                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                    self._add_combo(item[0], item[1], prepend=False)
+
+            for em in extra_emails or []:
+                self._add_email(em, prepend=False)
+
+            for pw in extra_passwords or []:
+                self._add_password(pw, prepend=False)
+
+    def add_correction(self, combos=None, emails=None, passwords=None, preferred_email=None, force_retry=False):
+        with self.lock:
+            added = False
+            for em, pw in combos or []:
+                self.tried_emails_invalid.discard(em.lower())
+                if force_retry:
+                    self.tried_combos.discard((em.lower(), pw))
+                self._add_combo(em, pw, prepend=True)
+                self._add_password(pw, prepend=True)
+                added = True
+
+            for em in emails or []:
+                em_clean = str(em or "").strip()
+                if EMAIL_REGEX.fullmatch(em_clean):
+                    self.tried_emails_invalid.discard(em_clean.lower())
+                    self._add_email(em_clean, prepend=True)
+                    added = True
+
+            target_em = preferred_email or self.get_next_email()
+            for pw in passwords or []:
+                pw_clean = str(pw or "").strip()
+                if not pw_clean:
+                    continue
+                self._add_password(pw_clean, prepend=True)
+                if target_em:
+                    if force_retry:
+                        self.tried_combos.discard((target_em.lower(), pw_clean))
+                    self._add_combo(target_em, pw_clean, prepend=True)
+                added = True
+            return added
+
+    def known_emails(self):
+        with self.lock:
+            seen = set()
+            out = []
+            for em, _ in self.combos:
+                low = em.lower()
+                if low not in seen:
+                    seen.add(low)
+                    out.append(em)
+            for em in self.extra_emails:
+                low = em.lower()
+                if low not in seen:
+                    seen.add(low)
+                    out.append(em)
+            return out
+
+    def all_passwords(self):
+        with self.lock:
+            seen = set()
+            out = []
+            for _, pw in self.combos:
+                if pw not in seen:
+                    seen.add(pw)
+                    out.append(pw)
+            for pw in self.extra_passwords:
+                if pw not in seen:
+                    seen.add(pw)
+                    out.append(pw)
+            return out
+
+    def get_next_email(self):
+        with self.lock:
+            for em in self.known_emails():
+                if em.lower() not in self.tried_emails_invalid:
+                    return em
+            return None
+
+    def get_next_combo(self, preferred_email=None):
+        with self.lock:
+            pref_low = preferred_email.lower() if preferred_email else None
+            # 1. Explicit combos matching preferred_email first
+            if pref_low and pref_low not in self.tried_emails_invalid:
+                for em, pw in self.combos:
+                    if em.lower() == pref_low and (em.lower(), pw) not in self.tried_combos:
+                        return em, pw
+                for pw in self.all_passwords():
+                    if (pref_low, pw) not in self.tried_combos:
+                        return preferred_email, pw
+
+            # 2. Any untried explicit combo with valid email
+            for em, pw in self.combos:
+                if em.lower() not in self.tried_emails_invalid and (em.lower(), pw) not in self.tried_combos:
+                    return em, pw
+
+            # 3. Pair first valid known email with any untried password
+            em = self.get_next_email()
+            if em:
+                for pw in self.all_passwords():
+                    if (em.lower(), pw) not in self.tried_combos:
+                        return em, pw
+            return None, None
+
+    def mark_email_invalid(self, email):
+        with self.lock:
+            if email:
+                self.tried_emails_invalid.add(email.lower())
+
+    def mark_combo_tried(self, email, password):
+        with self.lock:
+            if email and password:
+                self.tried_combos.add((email.lower(), password))
+
+    def snapshot_summary(self):
+        with self.lock:
+            return {
+                "combos": len(self.combos),
+                "emails": len(self.known_emails()),
+                "passwords": len(self.all_passwords()),
+            }
+
+
+class CDPClient:
+    """Thread-safe Chrome DevTools Protocol client for one buyer Chrome instance."""
+
+    def __init__(self, port):
+        self.port = port
+        self.lock = threading.Lock()
+        self.ws = None
+        self.target_id = None
+        self.cmd_id = 0
+
+    def close(self):
+        with self.lock:
+            if self.ws is not None:
+                try:
+                    self.ws.close()
+                except Exception:
+                    pass
+                self.ws = None
+                self.target_id = None
+
+    def _find_target(self):
+        url = f"http://127.0.0.1:{self.port}/json"
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            tabs = json.loads(resp.read().decode("utf-8", "ignore"))
+        pages = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+        if not pages:
+            return None
+        for t in pages:
+            if "epicgames.com" in (t.get("url") or "").lower():
+                return t
+        return pages[0]
+
+    def _ensure_connected(self):
+        target = self._find_target()
+        if not target:
+            raise RuntimeError("No open Chrome tab found")
+        if self.ws is not None and self.target_id == target.get("id"):
+            return
+        if self.ws is not None:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+            self.ws = None
+        self.ws = websocket.create_connection(target["webSocketDebuggerUrl"], timeout=5)
+        self.target_id = target.get("id")
+
+    def call(self, method, params=None):
+        with self.lock:
+            last_err = None
+            for _ in range(2):
+                try:
+                    self._ensure_connected()
+                    self.cmd_id += 1
+                    expected_id = self.cmd_id
+                    payload = {"id": expected_id, "method": method}
+                    if params is not None:
+                        payload["params"] = params
+                    self.ws.send(json.dumps(payload))
+                    deadline = time.time() + 6.0
+                    while time.time() < deadline:
+                        raw = self.ws.recv()
+                        msg = json.loads(raw)
+                        if msg.get("id") == expected_id:
+                            if "error" in msg:
+                                raise RuntimeError(msg["error"].get("message", "CDP error"))
+                            return msg.get("result", {})
+                    raise RuntimeError(f"CDP timeout waiting for {method}")
+                except Exception as exc:
+                    last_err = exc
+                    try:
+                        if self.ws is not None:
+                            self.ws.close()
+                    except Exception:
+                        pass
+                    self.ws = None
+                    self.target_id = None
+            raise RuntimeError(str(last_err or "CDP communication failed"))
+
+    def eval_js(self, expression):
+        res = self.call(
+            "Runtime.evaluate",
+            {
+                "expression": f"(function() {{ {expression} }})()",
+                "returnByValue": True,
+                "awaitPromise": True,
+            },
+        )
+        if "exceptionDetails" in res:
+            return None
+        return res.get("result", {}).get("value")
+
+    def navigate(self, url):
+        self.call("Page.enable")
+        return self.call("Page.navigate", {"url": url})
+
+    def click_by_js(self, js_find_element_expr):
+        rect = self.eval_js(
+            f"""
+            const el = {js_find_element_expr};
+            if (!el) return null;
+            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            const r = el.getBoundingClientRect();
+            if (!r || r.width <= 0 || r.height <= 0) return null;
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+            """
+        )
+        if not rect:
+            return False
+        x = float(rect["x"])
+        y = float(rect["y"])
+        try:
+            self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+            self.call(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+            )
+            self.call(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+            )
+        except Exception:
+            self.eval_js(
+                f"""
+                const el = {js_find_element_expr};
+                if (el) el.click();
+                """
+            )
+        return True
+
+    def fill_input_by_js(self, js_find_input_expr, value):
+        rect = self.eval_js(
+            f"""
+            const el = {js_find_input_expr};
+            if (!el) return null;
+            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            el.focus();
+            const r = el.getBoundingClientRect();
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+            """
+        )
+        if not rect:
+            return False
+        try:
+            x = float(rect["x"])
+            y = float(rect["y"])
+            self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+            self.call(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+            )
+            self.call(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+            )
+            time.sleep(0.08)
+            # Ctrl+A + Backspace to clear cleanly
+            self.call(
+                "Input.dispatchKeyEvent",
+                {"type": "keyDown", "modifiers": 2, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65},
+            )
+            self.call(
+                "Input.dispatchKeyEvent",
+                {"type": "keyUp", "modifiers": 2, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65},
+            )
+            self.call(
+                "Input.dispatchKeyEvent",
+                {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8},
+            )
+            self.call(
+                "Input.dispatchKeyEvent",
+                {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8},
+            )
+        except Exception:
+            pass
+
+        self.eval_js(
+            f"""
+            const el = {js_find_input_expr};
+            if (el) {{
+              el.focus();
+              if (el.value) {{
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                if (setter) setter.call(el, '');
+                else el.value = '';
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+              }}
+            }}
+            """
+        )
+        time.sleep(0.05)
+        self.call("Input.insertText", {"text": value})
+        time.sleep(0.1)
+
+        verified = self.eval_js(
+            f"""
+            const el = {js_find_input_expr};
+            if (!el) return false;
+            if (el.value === {json.dumps(value)}) return true;
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+            if (setter) setter.call(el, {json.dumps(value)});
+            else el.value = {json.dumps(value)};
+            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            return el.value === {json.dumps(value)};
+            """
+        )
+        return bool(verified)
+
+    def fill_2fa_code(self, code):
+        digits = re.sub(r"\D", "", str(code or ""))
+        if len(digits) != 6:
+            return False
+
+        count = self.eval_js(
+            """
+            const vis = (el) => {
+              if (!el || el.disabled) return false;
+              const st = getComputedStyle(el);
+              if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 10 && r.height > 10;
+            };
+            const otpBoxes = Array.from(document.querySelectorAll('input'))
+              .filter(el => vis(el) && !['hidden', 'checkbox', 'radio', 'submit', 'button'].includes(el.type))
+              .filter(el => Number(el.maxLength) === 1 || /code/i.test(el.name || el.id || ''));
+            return otpBoxes.length;
+            """
+        )
+        if isinstance(count, int) and count >= 6:
+            for idx in range(6):
+                box_expr = (
+                    "Array.from(document.querySelectorAll('input'))"
+                    ".filter(el => { const st = getComputedStyle(el); const r = el.getBoundingClientRect(); "
+                    "return !el.disabled && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10 "
+                    "&& !['hidden', 'checkbox', 'radio', 'submit', 'button'].includes(el.type) "
+                    "&& (Number(el.maxLength) === 1 || /code/i.test(el.name || el.id || '')); })"
+                    f"[{idx}]"
+                )
+                self.fill_input_by_js(box_expr, digits[idx])
+                time.sleep(0.06)
+            return True
+
+        single_expr = (
+            "(() => { const vis = el => { const st = getComputedStyle(el); const r = el.getBoundingClientRect(); "
+            "return !el.disabled && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10; }; "
+            "const all = Array.from(document.querySelectorAll('input')).filter(el => vis(el) && !['hidden','checkbox','radio','submit','button'].includes(el.type)); "
+            "return all.find(el => /code|otp|token|pin|mfa/i.test((el.name || '') + ' ' + (el.id || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || ''))) || all[0] || null; })()"
+        )
+        return self.fill_input_by_js(single_expr, digits)
+
+
+DETECT_PAGE_STATE_JS = r"""
+const vis = (el) => {
+  if (!el) return false;
+  const st = getComputedStyle(el);
+  if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 4 && r.height > 4;
+};
+
+const href = location.href || '';
+const lowerHref = href.toLowerCase();
+const bodyTextRaw = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+const bodyLower = bodyTextRaw.toLowerCase();
+
+const allInputs = Array.from(document.querySelectorAll('input')).filter(
+  el => vis(el) && !['hidden', 'checkbox', 'radio', 'submit', 'button'].includes((el.type || '').toLowerCase())
+);
+const emailInput = allInputs.find(el =>
+  el.type === 'email' || /email|mail/i.test((el.id || '') + ' ' + (el.name || '') + ' ' + (el.autocomplete || ''))
+);
+const passwordInput = allInputs.find(el => el.type === 'password' || /password/i.test((el.id || '') + ' ' + (el.name || '')));
+const singleCharInputs = allInputs.filter(el => Number(el.maxLength) === 1);
+const namedCodeInput = allInputs.find(el => /code|otp|totp|mfa|pin|token/i.test((el.name || '') + ' ' + (el.id || '') + ' ' + (el.autocomplete || '')));
+
+const captchaFrames = Array.from(document.querySelectorAll('iframe')).filter(f => {
+  if (!vis(f)) return false;
+  const r = f.getBoundingClientRect();
+  if (r.width < 30 || r.height < 30) return false;
+  const meta = ((f.src || '') + ' ' + (f.title || '') + ' ' + (f.id || '') + ' ' + (f.className || '')).toLowerCase();
+  return /hcaptcha|arkose|funcaptcha|talon|captcha|challenge/i.test(meta);
+});
+const hasCaptcha =
+  captchaFrames.length > 0 ||
+  Boolean(Array.from(document.querySelectorAll('#talon_frame, [id*="captcha"], [class*="captcha"]')).find(el => {
+    if (!vis(el)) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 40 && r.height > 40;
+  })) ||
+  /verify you are human|complete the challenge|подтвердите, что вы человек|проверка безопасности/i.test(bodyLower);
+
+const alertSelectors = '[role="alert"], .MuiFormHelperText-root.Mui-error, [data-testid*="error"], [class*="errorText"], [class*="ErrorMessage"], [class*="alert"]';
+const alertTexts = Array.from(document.querySelectorAll(alertSelectors))
+  .filter(vis)
+  .map(el => (el.innerText || '').trim())
+  .filter(Boolean);
+const errorText = alertTexts.join(' | ').slice(0, 260);
+const errLower = errorText.toLowerCase();
+
+const buttons = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"], a')).filter(vis);
+const buttonTexts = buttons.map(b => (b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim());
+
+const hasSignInWithEpic = !emailInput && !passwordInput && buttons.some(b => {
+  const txt = (b.innerText || '').toLowerCase();
+  return b.id === 'login-with-epic' || /sign in with epic|войти через epic|войти с помощью epic/i.test(txt);
+});
+
+const hasTryAnotherWay = buttons.some(b =>
+  /try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ/i.test(b.innerText || '')
+);
+
+const hasEmailChoice = /email|e-?mail|почт|эл\.\s*почт/i.test(bodyLower) &&
+  /authenticator|sms|аутентификатор|приложен|телефон|sms-сообщен|другой способ|choose.*method|select.*method/i.test(bodyLower) &&
+  singleCharInputs.length < 4 && !namedCodeInput && !passwordInput;
+
+let mfaChannel = 'unknown';
+if (/authenticator app|authenticator|аутентификатор|приложение.*аутентификац/i.test(bodyLower) && !/sent to .*email|отправлен.*почт|отправлен.*адрес/i.test(bodyLower)) {
+  mfaChannel = 'app';
+} else if (/sms|text message|phone|телефон|на номер/i.test(bodyLower) && !/email|почт/i.test(bodyLower)) {
+  mfaChannel = 'sms';
+} else if (/sent.*email|check your email|code sent to|emailed|отправлен.*почт|код.*на.*почт|код.*адрес.*@/i.test(bodyLower)) {
+  mfaChannel = 'email';
+} else if (/email|e-?mail|почт/i.test(bodyLower) && !/authenticator|аутентификатор/i.test(bodyLower)) {
+  mfaChannel = 'email';
+}
+
+const isActivatePage = /\/activate\b/i.test(lowerHref);
+const isRegisterOrCreate = /\/id\/register\b/i.test(lowerHref) ||
+  (/create account|create your epic games account|создать учетную запись|создание учетной записи/i.test(bodyLower) && !passwordInput && singleCharInputs.length < 4);
+const isMfaPrompt = !passwordInput && (
+  singleCharInputs.length >= 4 ||
+  Boolean(namedCodeInput) ||
+  /\/id\/login\/mfa\b/i.test(lowerHref) ||
+  /two-?factor|verification code|enter the .*code|security code|двухфактор|код подтверждения|введите код/i.test(bodyLower)
+);
+const isLoggedOutOfId = /epicgames\.com/i.test(lowerHref) &&
+  !/\/id\/login\b|\/id\/register\b|\/id\/reset-password\b|\/id\/logout\b|\/activate\b/i.test(lowerHref);
+
+let kind = 'UNKNOWN';
+if (hasCaptcha) kind = 'CAPTCHA';
+else if (isActivatePage) kind = 'ACTIVATE_PAGE';
+else if (isRegisterOrCreate) kind = 'WRONG_EMAIL_REGISTER';
+else if (hasEmailChoice) kind = 'MFA_METHOD_CHOOSER';
+else if (isMfaPrompt) kind = 'MFA_PROMPT';
+else if (passwordInput) kind = 'PASSWORD_INPUT';
+else if (hasSignInWithEpic) kind = 'PROVIDER_CHOOSER';
+else if (emailInput) kind = 'EMAIL_INPUT';
+else if (isLoggedOutOfId && bodyTextRaw.length > 20) kind = 'LOGGED_IN';
+
+return {
+  url: href,
+  kind,
+  errorText,
+  mfaChannel,
+  hasTryAnotherWay,
+  hasCaptcha,
+  hasPasswordInput: Boolean(passwordInput),
+  hasEmailInput: Boolean(emailInput),
+  otpCount: singleCharInputs.length,
+  sampleText: bodyTextRaw.slice(0, 320),
+  buttonTexts: buttonTexts.slice(0, 20),
+};
+"""
+
+
+def build_local_handler(app_ref):
+    class EpicBridgeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _send_json(self, status_code, payload):
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _is_authorized(self):
+            token = self.headers.get("X-Epic-Manager-Token", "")
+            return token == LOCAL_BRIDGE_TOKEN
+
+        def _read_json(self):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 2_000_000:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+
+        def do_GET(self):
+            if not self._is_authorized():
+                self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                return
+            if self.path == "/api/health":
+                self._send_json(200, app_ref.get_bridge_health())
+                return
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
+        def do_POST(self):
+            if not self._is_authorized():
+                self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                return
+            body = self._read_json()
+            if self.path == "/api/queue-buyer":
+                result = app_ref.queue_buyer_from_bridge(body)
+                self._send_json(200 if result.get("ok") else 400, result)
+                return
+            if self.path == "/api/chat-message":
+                result = app_ref.ingest_chat_message_from_bridge(body)
+                self._send_json(200, result)
+                return
+            if self.path == "/api/outbox-ack":
+                msg_id = str(body.get("id") or "")
+                app_ref.ack_outbox_message(msg_id)
+                self._send_json(200, {"ok": True})
+                return
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
+    return EpicBridgeHandler
+
+
+class EpicManagerApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Epic Manager (Auto Login + 2FA + Ledger Auth)")
+        self.root.geometry("760x560")
+        self.root.minsize(680, 400)
+        self.root.attributes("-topmost", True)
+
+        self.base_dir = os.path.abspath("temp_epic_sessions")
+        os.makedirs(self.base_dir, exist_ok=True)
+
+        self.active_sessions = {}
+        self.sessions_lock = threading.RLock()
+        self.outbox_lock = threading.Lock()
+        self.extension_outbox = []
+        self.webhook_secret = load_webhook_secret()
+        self.bridge_server = None
+
+        # Top Input Section
+        top_frame = tk.Frame(root)
+        top_frame.pack(fill="x", padx=15, pady=(10, 5))
+
+        header_row = tk.Frame(top_frame)
+        header_row.pack(fill="x")
+        tk.Label(header_row, text="Enter Buyer Name / Label:", font=("Arial", 10, "bold")).pack(side="left")
+        self.bridge_label = tk.Label(
+            header_row,
+            text=f"Bridge: {LOCAL_BRIDGE_HOST}:{LOCAL_BRIDGE_PORT} STARTING",
+            font=("Arial", 9, "bold"),
+            fg="#6b7280",
+        )
+        self.bridge_label.pack(side="right")
+
+        input_row = tk.Frame(top_frame)
+        input_row.pack(fill="x", pady=4)
+
+        self.entry = tk.Entry(input_row, font=("Arial", 12), width=22)
+        self.entry.pack(side="left", padx=(0, 5), fill="x", expand=True)
+        self.entry.focus()
+        self.entry.bind("<Return>", lambda event: self.launch_chrome())
+
+        tk.Button(
+            input_row,
+            text="Open Buyer",
+            font=("Arial", 10, "bold"),
+            bg="#0074e4",
+            fg="white",
+            command=self.launch_chrome,
+        ).pack(side="left", padx=3)
+        tk.Button(
+            input_row,
+            text="Flush RAM Now",
+            font=("Arial", 10, "bold"),
+            bg="#28a745",
+            fg="white",
+            command=self.flush_all_ram,
+        ).pack(side="left", padx=3)
+
+        self.count_label = tk.Label(
+            root,
+            text="Active Buyers (0) — Scroll with mousewheel:",
+            font=("Arial", 9, "bold"),
+            fg="#333",
+        )
+        self.count_label.pack(anchor="w", padx=15, pady=(5, 2))
+
+        # Scrollable List Area (Handles unlimited buyers)
+        container = tk.Frame(root, relief="sunken", bd=1, bg="#f0f0f0")
+        container.pack(fill="both", expand=True, padx=15, pady=5)
+
+        self.canvas = tk.Canvas(container, bg="#f0f0f0", highlightthickness=0)
+        self.scrollbar = tk.Scrollbar(container, orient="vertical", command=self.canvas.yview)
+        self.list_frame = tk.Frame(self.canvas, bg="#f0f0f0")
+
+        self.list_frame.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
+        )
+        self.canvas_window = self.canvas.create_window((0, 0), window=self.list_frame, anchor="nw")
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfig(self.canvas_window, width=e.width))
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.scrollbar.pack(side="right", fill="y")
+
+        # Mousewheel scrolling
+        self.canvas.bind_all("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+        # Bottom Buttons
+        bottom_frame = tk.Frame(root)
+        bottom_frame.pack(fill="x", padx=15, pady=8)
+        tk.Button(
+            bottom_frame,
+            text="Kill All & Wipe All Data",
+            font=("Arial", 10, "bold"),
+            bg="#d9534f",
+            fg="white",
+            command=self.cleanup_all,
+        ).pack(fill="x")
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+        # Recover already-open buyer windows WITHOUT waking them all at once
+        self.recover_existing_sessions()
+        self.start_local_bridge()
+
+        threading.Thread(target=self.auto_ram_trimmer, daemon=True).start()
+
+    def run_on_ui(self, fn):
+        try:
+            self.root.after(0, fn)
+        except Exception:
+            pass
+
+    def sanitize_buyer_name(self, buyer_name):
+        safe = "".join(c for c in str(buyer_name or "") if c.isalnum() or c in (" ", "_", "-")).rstrip().replace(" ", "_")
+        return safe or f"buyer_{uuid.uuid4().hex[:6]}"
+
+    def get_chrome_path(self):
+        chrome_paths = [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            os.path.expanduser(r"~\AppData\Local\Google\Chrome\Application\chrome.exe"),
+        ]
+        return next((p for p in chrome_paths if os.path.exists(p)), None)
+
+    def start_local_bridge(self):
+        try:
+            handler = build_local_handler(self)
+            self.bridge_server = ThreadingHTTPServer((LOCAL_BRIDGE_HOST, LOCAL_BRIDGE_PORT), handler)
+            self.bridge_server.daemon_threads = True
+            threading.Thread(target=self.bridge_server.serve_forever, daemon=True).start()
+            self.bridge_label.config(
+                text=f"Bridge: {LOCAL_BRIDGE_HOST}:{LOCAL_BRIDGE_PORT} ON",
+                fg="#16a34a",
+            )
+        except OSError as exc:
+            self.bridge_label.config(
+                text=f"Bridge ERROR ({exc.strerror or 'port busy'})",
+                fg="#dc2626",
+            )
+
+    def update_counter(self):
+        self.count_label.config(
+            text=f"Active Buyers ({len(self.active_sessions)}) — Scroll with mousewheel:"
+        )
+
+    def get_free_port(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("", 0))
+            return s.getsockname()[1]
+
+    def get_session_tree_pids(self, pid):
+        pids = {pid}
+        try:
+            parent = psutil.Process(pid)
+            for c in parent.children(recursive=True):
+                pids.add(c.pid)
+        except Exception:
+            pass
+        return pids
+
+    def focus_buyer_window(self, buyer_name):
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_name)
+        if not session:
+            return
+        if session.get("sleeping"):
+            self.toggle_sleep(buyer_name)
+        target_pids = self.get_session_tree_pids(session["pid"])
+
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        found_hwnds = []
+
+        def callback(hwnd, _lparam):
+            if user32.IsWindowVisible(hwnd):
+                pid_out = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_out))
+                if pid_out.value in target_pids:
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length > 0:
+                        found_hwnds.append(hwnd)
+            return True
+
+        try:
+            user32.EnumWindows(WNDENUMPROC(callback), 0)
+            if found_hwnds:
+                hwnd = found_hwnds[0]
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                else:
+                    user32.ShowWindow(hwnd, 5)  # SW_SHOW
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+    def trim_process_tree_ram(self, pid):
+        try:
+            parent = psutil.Process(pid)
+            for p in [parent] + parent.children(recursive=True):
+                handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, False, p.pid)
+                if handle:
+                    EmptyWorkingSet(handle)
+                    CloseHandle(handle)
+        except Exception:
+            pass
+
+    def auto_ram_trimmer(self):
+        while True:
+            time.sleep(8)
+            with self.sessions_lock:
+                items = list(self.active_sessions.items())
+            for _, data in items:
+                if data.get("state") in ACTIVE_AUTO_STATES and not data.get("sleeping"):
+                    continue
+                self.trim_process_tree_ram(data["pid"])
+
+    def flush_all_ram(self):
+        with self.sessions_lock:
+            items = list(self.active_sessions.items())
+        for _, data in items:
+            self.trim_process_tree_ram(data["pid"])
+
+    def toggle_sleep(self, buyer_name):
+        """Wakes or sleeps a SINGLE buyer safely."""
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_name)
+        if not session:
+            return
+
+        try:
+            parent = psutil.Process(session["pid"])
+            children = parent.children(recursive=True)
+
+            if not session["sleeping"]:
+                for p in children:
+                    try:
+                        p.suspend()
+                    except Exception:
+                        pass
+                self.trim_process_tree_ram(session["pid"])
+                session["sleeping"] = True
+                session["sleep_btn"].config(text="Wake", bg="#ffc107", fg="black")
+            else:
+                for p in [parent] + children:
+                    for _ in range(6):
+                        try:
+                            p.resume()
+                        except Exception:
+                            pass
+                session["sleeping"] = False
+                session["sleep_btn"].config(text="Sleep", bg="#6c757d", fg="white")
+                session["wake_event"].set()
+        except Exception:
+            pass
+
+    def toggle_pause_auto(self, buyer_name):
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_name)
+        if not session:
+            return
+        session["auto_paused"] = not session.get("auto_paused", False)
+        if session["auto_paused"]:
+            session["pause_btn"].config(text="Auto", bg="#0284c7", fg="white")
+            self.set_session_status(buyer_name, "PAUSED", "Paused (Manual Control)")
+        else:
+            session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
+            self.ensure_worker_running(buyer_name)
+            session["wake_event"].set()
+
+    def set_session_status(self, buyer_name, state, custom_detail=None):
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_name)
+        if not session:
+            return
+        session["state"] = state
+        session["detail"] = custom_detail
+        base_label, color = STATE_LABELS.get(state, (state, "#4b5563"))
+        display = f"{base_label} — {custom_detail}" if custom_detail else base_label
+        session["banner_status"] = display.upper()
+
+        def apply_ui():
+            lbl = session.get("status_label")
+            if lbl and lbl.winfo_exists():
+                lbl.config(text=display, fg=color)
+
+        self.run_on_ui(apply_ui)
+
+    def inject_label_loop(self, buyer_name, port):
+        while True:
+            with self.sessions_lock:
+                session = self.active_sessions.get(buyer_name)
+            if not session:
+                break
+            if not session.get("sleeping", False):
+                display_buyer = str(session.get("buyer_username") or buyer_name).upper()
+                status_text = session.get("banner_status") or f"BUYER: {display_buyer}"
+                banner_text = f"BUYER: {display_buyer}" if status_text == "MANUAL BROWSER" else f"BUYER: {display_buyer} | {status_text}"
+                js_code = f"""
+                (function() {{
+                    const tag = {json.dumps(f"[{display_buyer}] ")};
+                    if (!document.title.startsWith(tag)) {{
+                        document.title = tag + document.title;
+                    }}
+                    if (document.body) {{
+                        let bar = document.getElementById('epic-buyer-bar');
+                        if (!bar) {{
+                            bar = document.createElement('div');
+                            bar.id = 'epic-buyer-bar';
+                            bar.style.cssText = "position:fixed; top:0; left:0; width:100%; background:#ffcc00; color:#000; text-align:center; font-family:Arial,sans-serif; font-size:14px; font-weight:900; padding:5px 0; z-index:2147483647; box-shadow:0 2px 8px rgba(0,0,0,0.6); pointer-events:none;";
+                            document.body.appendChild(bar);
+                        }}
+                        const nextTxt = {json.dumps(banner_text)};
+                        if (bar.textContent !== nextTxt) bar.textContent = nextTxt;
+                    }}
+                }})();
+                """
+                try:
+                    url = f"http://127.0.0.1:{port}/json"
+                    with urllib.request.urlopen(url, timeout=1) as response:
+                        tabs = json.loads(response.read().decode("utf-8", "ignore"))
+                    for tab in tabs:
+                        if tab.get("type") == "page" and "webSocketDebuggerUrl" in tab:
+                            ws = None
+                            try:
+                                ws = websocket.create_connection(tab["webSocketDebuggerUrl"], timeout=1)
+                                ws.send(json.dumps({
+                                    "id": 1,
+                                    "method": "Runtime.evaluate",
+                                    "params": {"expression": js_code},
+                                }))
+                            finally:
+                                if ws is not None:
+                                    try:
+                                        ws.close()
+                                    except Exception:
+                                        pass
+                except Exception:
+                    pass
+            time.sleep(1.5)
+
+    def open_manual_input_modal(self, buyer_name):
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_name)
+        if not session:
+            return
+
+        modal = tk.Toplevel(self.root)
+        modal.title(f"Manual Input — {session.get('buyer_username') or buyer_name}")
+        modal.geometry("420x270")
+        modal.attributes("-topmost", True)
+
+        tk.Label(modal, text=f"Buyer: {session.get('buyer_username') or buyer_name}", font=("Arial", 10, "bold")).pack(
+            anchor="w", padx=12, pady=(10, 4)
+        )
+
+        tk.Label(modal, text="Email (optional):", font=("Arial", 9)).pack(anchor="w", padx=12)
+        email_var = tk.Entry(modal, font=("Arial", 10))
+        email_var.pack(fill="x", padx=12, pady=(0, 6))
+
+        tk.Label(modal, text="Password (optional):", font=("Arial", 9)).pack(anchor="w", padx=12)
+        pass_var = tk.Entry(modal, font=("Arial", 10))
+        pass_var.pack(fill="x", padx=12, pady=(0, 6))
+
+        tk.Label(modal, text="6-digit 2FA Code (optional):", font=("Arial", 9)).pack(anchor="w", padx=12)
+        code_var = tk.Entry(modal, font=("Arial", 10))
+        code_var.pack(fill="x", padx=12, pady=(0, 10))
+
+        def submit_manual():
+            em = email_var.get().strip()
+            pw = pass_var.get().strip()
+            code = re.sub(r"\D", "", code_var.get().strip())
+            q = session["cred_queue"]
+            if em and pw:
+                q.add_correction(combos=[(em, pw)], force_retry=True)
+            elif em:
+                q.add_correction(emails=[em], force_retry=True)
+            elif pw:
+                q.add_correction(passwords=[pw], preferred_email=session.get("current_email"), force_retry=True)
+            if len(code) == 6:
+                with session["input_lock"]:
+                    session["pending_2fa_code"] = code
+            session["auto_paused"] = False
+            session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
+            if session.get("sleeping"):
+                self.toggle_sleep(buyer_name)
+            self.ensure_worker_running(buyer_name)
+            session["wake_event"].set()
+            modal.destroy()
+
+        def trigger_ledger_auth_now():
+            session["force_ledger_auth"] = True
+            session["auto_paused"] = False
+            session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
+            if session.get("sleeping"):
+                self.toggle_sleep(buyer_name)
+            self.ensure_worker_running(buyer_name)
+            session["wake_event"].set()
+            modal.destroy()
+
+        btn_row = tk.Frame(modal)
+        btn_row.pack(fill="x", padx=12, pady=6)
+        tk.Button(
+            btn_row,
+            text="Submit & Resume Auto",
+            font=("Arial", 9, "bold"),
+            bg="#0074e4",
+            fg="white",
+            command=submit_manual,
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            btn_row,
+            text="Retry Ledger Auth",
+            font=("Arial", 9, "bold"),
+            bg="#0284c7",
+            fg="white",
+            command=trigger_ledger_auth_now,
+        ).pack(side="left")
+
+    def add_buyer_row(
+        self,
+        buyer_name,
+        pid,
+        profile_dir,
+        port,
+        is_sleeping=False,
+        chat_id=None,
+        deal_id=None,
+        buyer_username=None,
+        initial_state="MANUAL",
+    ):
+        row = tk.Frame(self.list_frame, bg="#ffffff", pady=5, relief="ridge", bd=1)
+        row.pack(fill="x", padx=4, pady=2)
+
+        info_col = tk.Frame(row, bg="#ffffff")
+        info_col.pack(side="left", padx=8, fill="x", expand=True)
+
+        tk.Label(
+            info_col,
+            text=f"BUYER: {buyer_username or buyer_name}",
+            font=("Arial", 10, "bold"),
+            bg="#ffffff",
+            anchor="w",
+        ).pack(fill="x")
+
+        base_label, color = STATE_LABELS.get(initial_state, (initial_state, "#4b5563"))
+        status_label = tk.Label(
+            info_col,
+            text=base_label,
+            font=("Arial", 8, "bold"),
+            fg=color,
+            bg="#ffffff",
+            anchor="w",
+        )
+        status_label.pack(fill="x")
+
+        controls_col = tk.Frame(row, bg="#ffffff")
+        controls_col.pack(side="right", padx=4)
+
+        tk.Button(
+            controls_col,
+            text="Focus",
+            font=("Arial", 8, "bold"),
+            bg="#0074e4",
+            fg="white",
+            command=lambda b=buyer_name: self.focus_buyer_window(b),
+        ).pack(side="left", padx=2)
+
+        tk.Button(
+            controls_col,
+            text="Input",
+            font=("Arial", 8, "bold"),
+            bg="#7c3aed",
+            fg="white",
+            command=lambda b=buyer_name: self.open_manual_input_modal(b),
+        ).pack(side="left", padx=2)
+
+        pause_btn = tk.Button(
+            controls_col,
+            text="Pause",
+            font=("Arial", 8, "bold"),
+            bg="#475569",
+            fg="white",
+            width=5,
+            command=lambda b=buyer_name: self.toggle_pause_auto(b),
+        )
+        pause_btn.pack(side="left", padx=2)
+
+        btn_text = "Wake" if is_sleeping else "Sleep"
+        btn_bg = "#ffc107" if is_sleeping else "#6c757d"
+        btn_fg = "black" if is_sleeping else "white"
+
+        sleep_btn = tk.Button(
+            controls_col,
+            text=btn_text,
+            font=("Arial", 8, "bold"),
+            bg=btn_bg,
+            fg=btn_fg,
+            width=5,
+            command=lambda b=buyer_name: self.toggle_sleep(b),
+        )
+        sleep_btn.pack(side="left", padx=2)
+
+        tk.Button(
+            controls_col,
+            text="Kill & Wipe",
+            font=("Arial", 8, "bold"),
+            bg="#ff4444",
+            fg="white",
+            command=lambda b=buyer_name: self.kill_single_session(b),
+        ).pack(side="left", padx=2)
+
+        session_obj = {
+            "buyer_key": buyer_name,
+            "buyer_username": buyer_username or buyer_name,
+            "pid": pid,
+            "dir": profile_dir,
+            "row": row,
+            "port": port,
+            "sleeping": is_sleeping,
+            "sleep_btn": sleep_btn,
+            "pause_btn": pause_btn,
+            "status_label": status_label,
+            "state": initial_state,
+            "detail": None,
+            "banner_status": base_label.upper(),
+            "chat_id": chat_id,
+            "deal_id": deal_id,
+            "ledger_order_id": None,
+            "cred_queue": CredentialQueue(),
+            "cdp": CDPClient(port),
+            "wake_event": threading.Event(),
+            "input_lock": threading.Lock(),
+            "seen_message_ids": set(),
+            "wait_started_at_ms": int(time.time() * 1000),
+            "pending_2fa_code": None,
+            "current_email": None,
+            "auto_paused": False,
+            "worker_started": False,
+            "notified_wrong_email": False,
+            "notified_wrong_password": False,
+            "notified_2fa": False,
+            "mfa_email_switch_attempted": False,
+            "mfa_email_unavailable": False,
+            "force_ledger_auth": False,
+        }
+        with self.sessions_lock:
+            self.active_sessions[buyer_name] = session_obj
+        self.update_counter()
+        threading.Thread(target=self.inject_label_loop, args=(buyer_name, port), daemon=True).start()
+        return session_obj
+
+    def ensure_worker_running(self, buyer_name):
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_name)
+            if not session or session.get("worker_started"):
+                return
+            session["worker_started"] = True
+        threading.Thread(target=self.run_buyer_automation, args=(buyer_name,), daemon=True).start()
+
+    def recover_existing_sessions(self):
+        """Finds all currently open buyer Chrome windows and preserves their current sleep/wake state."""
+        for p in psutil.process_iter(["pid", "name", "cmdline", "status"]):
+            try:
+                if p.info["name"] and "chrome" in p.info["name"].lower() and p.info["cmdline"]:
+                    cmd = " ".join(p.info["cmdline"])
+                    if "--type=" not in cmd and "temp_epic_sessions" in cmd:
+                        port_match = re.search(r"--remote-debugging-port=(\d+)", cmd)
+                        dir_match = re.search(r"--user-data-dir=([^\s\"]+)", cmd)
+                        if port_match and dir_match:
+                            port = int(port_match.group(1))
+                            profile_dir = dir_match.group(1)
+                            buyer_name = os.path.basename(profile_dir)
+
+                            is_sleeping = p.info["status"] == psutil.STATUS_STOPPED
+                            if not is_sleeping:
+                                for c in p.children(recursive=True):
+                                    try:
+                                        if c.status() == psutil.STATUS_STOPPED:
+                                            is_sleeping = True
+                                            break
+                                    except Exception:
+                                        pass
+
+                            if buyer_name not in self.active_sessions:
+                                self.add_buyer_row(
+                                    buyer_name,
+                                    p.info["pid"],
+                                    profile_dir,
+                                    port,
+                                    is_sleeping=is_sleeping,
+                                )
+            except Exception:
+                pass
+
+    def _spawn_chrome_process(self, safe_name):
+        chrome_path = self.get_chrome_path()
+        if not chrome_path:
+            raise RuntimeError("Could not find Google Chrome.")
+
+        profile_dir = os.path.join(self.base_dir, safe_name)
+        port = self.get_free_port()
+
+        proc = subprocess.Popen(
+            [
+                chrome_path,
+                f"--user-data-dir={profile_dir}",
+                f"--remote-debugging-port={port}",
+                "--remote-allow-origins=*",
+                "--new-window",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--enable-low-end-device-mode",
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--disable-dev-shm-usage",
+                "--disable-sync",
+                "--disable-background-networking",
+                "--disable-default-apps",
+                "--disable-component-update",
+                "--disable-domain-reliability",
+                "--renderer-process-limit=1",
+                "--js-flags=--max-old-space-size=128",
+                "https://www.epicgames.com/id/login",
+            ]
+        )
+        return proc, profile_dir, port
+
+    def launch_chrome(self):
+        buyer_name = self.entry.get().strip()
+        if not buyer_name:
+            return
+        safe_name = self.sanitize_buyer_name(buyer_name)
+        with self.sessions_lock:
+            if safe_name in self.active_sessions or buyer_name in self.active_sessions:
+                messagebox.showwarning("Duplicate", f"'{buyer_name}' is already open!")
+                return
+
+        self.entry.delete(0, tk.END)
+        try:
+            proc, profile_dir, port = self._spawn_chrome_process(safe_name)
+        except Exception as exc:
+            messagebox.showerror("Error", str(exc))
+            return
+
+        self.add_buyer_row(
+            safe_name,
+            proc.pid,
+            profile_dir,
+            port,
+            is_sleeping=False,
+            buyer_username=buyer_name,
+            initial_state="MANUAL",
+        )
+
+    def kill_single_session(self, buyer_name):
+        with self.sessions_lock:
+            session = self.active_sessions.pop(buyer_name, None)
+        if not session:
+            return
+
+        session["wake_event"].set()
+        session["cred_queue"].clear()
+        try:
+            session["cdp"].close()
+        except Exception:
+            pass
+        self.update_counter()
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(session["pid"])],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if session["row"].winfo_exists():
+            session["row"].destroy()
+
+        def wipe_folder(path):
+            time.sleep(1.5)
+            shutil.rmtree(path, ignore_errors=True)
+
+        threading.Thread(target=wipe_folder, args=(session["dir"],), daemon=True).start()
+
+    def cleanup_all(self):
+        if not messagebox.askyesno(
+            "Confirm Wipe",
+            "Are you sure you want to kill ALL open buyer windows and wipe their data?",
+        ):
+            return
+        with self.sessions_lock:
+            buyers = list(self.active_sessions.keys())
+        for buyer in buyers:
+            self.kill_single_session(buyer)
+        time.sleep(1)
+        shutil.rmtree(self.base_dir, ignore_errors=True)
+        os.makedirs(self.base_dir, exist_ok=True)
+
+    def on_closing(self):
+        if messagebox.askyesno(
+            "Exit Manager",
+            "Close the manager AND kill all open Chrome windows?\n\n(Click 'No' to cancel)",
+        ):
+            with self.sessions_lock:
+                buyers = list(self.active_sessions.keys())
+            for buyer in buyers:
+                self.kill_single_session(buyer)
+            if self.bridge_server:
+                try:
+                    self.bridge_server.shutdown()
+                except Exception:
+                    pass
+            self.root.destroy()
+
+    # ---------- Local Bridge Methods ----------
+
+    def get_bridge_health(self):
+        with self.sessions_lock:
+            sessions = list(self.active_sessions.values())
+        watched = []
+        active_buyers = []
+        for s in sessions:
+            active_buyers.append(
+                {
+                    "buyer": s.get("buyer_key"),
+                    "buyerUsername": s.get("buyer_username"),
+                    "state": s.get("state"),
+                    "chatId": s.get("chat_id"),
+                    "dealId": s.get("deal_id"),
+                }
+            )
+            if s.get("chat_id") and s.get("state") in WATCHABLE_STATES:
+                watched.append(
+                    {
+                        "chatId": s.get("chat_id"),
+                        "buyer": s.get("buyer_username") or s.get("buyer_key"),
+                        "dealId": s.get("deal_id"),
+                        "state": s.get("state"),
+                        "waitingSinceMs": s.get("wait_started_at_ms") or 0,
+                    }
+                )
+        with self.outbox_lock:
+            outbox_copy = list(self.extension_outbox)
+        return {
+            "ok": True,
+            "activeBuyers": active_buyers,
+            "watchedChats": watched,
+            "outbox": outbox_copy,
+        }
+
+    def ack_outbox_message(self, msg_id):
+        if not msg_id:
+            return
+        with self.outbox_lock:
+            self.extension_outbox = [m for m in self.extension_outbox if m.get("id") != msg_id]
+
+    def queue_buyer_from_bridge(self, payload):
+        raw_buyer = str(payload.get("buyerUsername") or payload.get("buyer") or "").strip()
+        chat_id = str(payload.get("chatId") or "").strip() or None
+        deal_id = str(payload.get("dealId") or "").strip() or None
+        if not raw_buyer and not chat_id:
+            return {"ok": False, "error": "Buyer username or chat ID is required."}
+
+        safe_name = self.sanitize_buyer_name(raw_buyer or (chat_id[:8] if chat_id else "buyer"))
+        checkout_combos = payload.get("checkoutCombos") or []
+        chat_combos = payload.get("chatCombos") or []
+        extra_emails = payload.get("extraEmails") or []
+        extra_passwords = payload.get("extraPasswords") or []
+        seen_ids = payload.get("seenMessageIds") or []
+
+        done_evt = threading.Event()
+        result_box = {}
+
+        def apply_on_ui():
+            try:
+                with self.sessions_lock:
+                    existing = self.active_sessions.get(safe_name)
+                    if not existing and chat_id:
+                        for s in self.active_sessions.values():
+                            if s.get("chat_id") == chat_id:
+                                existing = s
+                                break
+
+                if existing:
+                    if chat_id and not existing.get("chat_id"):
+                        existing["chat_id"] = chat_id
+                    if deal_id and not existing.get("deal_id"):
+                        existing["deal_id"] = deal_id
+                    if raw_buyer:
+                        existing["buyer_username"] = raw_buyer
+                    existing["cred_queue"].add_initial_data(
+                        checkout_combos=checkout_combos,
+                        chat_combos=chat_combos,
+                        extra_emails=extra_emails,
+                        extra_passwords=extra_passwords,
+                    )
+                    for mid in seen_ids:
+                        if mid:
+                            existing["seen_message_ids"].add(str(mid))
+                    if existing.get("sleeping"):
+                        self.toggle_sleep(existing["buyer_key"])
+                    existing["auto_paused"] = False
+                    existing["pause_btn"].config(text="Pause", bg="#475569", fg="white")
+                    self.ensure_worker_running(existing["buyer_key"])
+                    existing["wake_event"].set()
+                    self.focus_buyer_window(existing["buyer_key"])
+                    result_box["data"] = {
+                        "ok": True,
+                        "reused": True,
+                        "buyer": existing.get("buyer_username"),
+                        "state": existing.get("state"),
+                        **existing["cred_queue"].snapshot_summary(),
+                    }
+                    return
+
+                proc, profile_dir, port = self._spawn_chrome_process(safe_name)
+                session = self.add_buyer_row(
+                    safe_name,
+                    proc.pid,
+                    profile_dir,
+                    port,
+                    is_sleeping=False,
+                    chat_id=chat_id,
+                    deal_id=deal_id,
+                    buyer_username=raw_buyer or safe_name,
+                    initial_state="STARTING",
+                )
+                session["cred_queue"].add_initial_data(
+                    checkout_combos=checkout_combos,
+                    chat_combos=chat_combos,
+                    extra_emails=extra_emails,
+                    extra_passwords=extra_passwords,
+                )
+                for mid in seen_ids:
+                    if mid:
+                        session["seen_message_ids"].add(str(mid))
+                self.ensure_worker_running(safe_name)
+                result_box["data"] = {
+                    "ok": True,
+                    "reused": False,
+                    "buyer": session["buyer_username"],
+                    "state": session["state"],
+                    **session["cred_queue"].snapshot_summary(),
+                }
+            except Exception as exc:
+                result_box["data"] = {"ok": False, "error": str(exc)}
+            finally:
+                done_evt.set()
+
+        self.run_on_ui(apply_on_ui)
+        done_evt.wait(timeout=10.0)
+        return result_box.get("data") or {"ok": False, "error": "Timed out launching buyer browser."}
+
+    def ingest_chat_message_from_bridge(self, payload):
+        chat_id = str(payload.get("chatId") or "").strip()
+        buyer = str(payload.get("buyer") or payload.get("senderUsername") or "").strip()
+        msg_id = str(payload.get("messageId") or "").strip()
+        text = str(payload.get("text") or "").strip()
+        is_from_buyer = payload.get("isFromBuyer") is not False
+        created_at_ms = payload.get("createdAtMs")
+
+        if not text or not is_from_buyer:
+            return {"ok": True, "ignored": True}
+
+        with self.sessions_lock:
+            candidates = list(self.active_sessions.values())
+
+        target = None
+        if chat_id:
+            target = next((s for s in candidates if s.get("chat_id") == chat_id), None)
+        if not target and buyer:
+            low_buyer = buyer.lower()
+            target = next(
+                (s for s in candidates if str(s.get("buyer_username") or "").strip().lower() == low_buyer),
+                None,
+            )
+        if not target:
+            return {"ok": True, "ignored": True}
+
+        with target["input_lock"]:
+            if msg_id and msg_id in target["seen_message_ids"]:
+                return {"ok": True, "duplicate": True}
+            if msg_id:
+                target["seen_message_ids"].add(msg_id)
+
+        state = target.get("state")
+        if state not in WATCHABLE_STATES:
+            return {"ok": True, "ignored": True}
+
+        wait_since = int(target.get("wait_started_at_ms") or 0)
+        if isinstance(created_at_ms, (int, float)) and wait_since > 0:
+            if int(created_at_ms) < wait_since - 5000:
+                return {"ok": True, "stale": True}
+
+        handled_kind = None
+        if state in ("WAITING_2FA_EMAIL", "WAITING_2FA_APP"):
+            code = extract_2fa_code(text)
+            if code:
+                with target["input_lock"]:
+                    target["pending_2fa_code"] = code
+                handled_kind = "2fa"
+
+        if not handled_kind:
+            combos, emails, passwords = parse_chat_message_for_credentials(text)
+            if combos or emails or passwords:
+                target["cred_queue"].add_correction(
+                    combos=combos,
+                    emails=emails,
+                    passwords=passwords,
+                    preferred_email=target.get("current_email"),
+                    force_retry=False,
+                )
+                handled_kind = "credentials"
+
+        if handled_kind:
+            if target.get("sleeping"):
+                self.run_on_ui(lambda b=target["buyer_key"]: self.toggle_sleep(b))
+            self.ensure_worker_running(target["buyer_key"])
+            target["wake_event"].set()
+            return {"ok": True, "handled": handled_kind}
+
+        return {"ok": True, "ignored": True}
+
+    # ---------- Ledger HTTP + PlayerOK Messaging Helpers ----------
+
+    def _ledger_post(self, path, payload):
+        url = f"{LEDGER_BASE_URL}{path}"
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "EpicManager/1.0",
+        }
+        if self.webhook_secret:
+            headers["x-webhook-secret"] = self.webhook_secret
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8", "ignore")
+                return resp.status, json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", "ignore")
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except Exception:
+                parsed = {"error": raw[:200]}
+            return err.code, parsed
+        except Exception as exc:
+            return 0, {"error": str(exc)}
+
+    def send_playerok_message_for_session(self, session, text):
+        buyer_username = session.get("buyer_username") or session.get("buyer_key")
+        chat_id = session.get("chat_id")
+        deal_id = session.get("deal_id")
+        if not chat_id and not buyer_username:
+            return False
+
+        recipient = {"buyerUsername": buyer_username}
+        if chat_id:
+            recipient["chatId"] = chat_id
+        if deal_id:
+            recipient["orderId"] = deal_id
+
+        status_code, data = self._ledger_post(
+            "/api/playerok/messages",
+            {"recipients": [recipient], "messageText": text},
+        )
+        if status_code == 200 and isinstance(data, dict):
+            results = data.get("results") or []
+            if results and results[0].get("status") == "sent":
+                return True
+
+        # Fallback: enqueue for the Chrome extension to send directly through open PlayerOK tab.
+        if chat_id:
+            with self.outbox_lock:
+                self.extension_outbox.append(
+                    {
+                        "id": uuid.uuid4().hex,
+                        "chatId": chat_id,
+                        "buyerUsername": buyer_username,
+                        "text": text,
+                    }
+                )
+            return True
+        return False
+
+    # ---------- Epic Login + 2FA + Ledger Auth Automation Worker ----------
+
+    def _session_alive(self, buyer_key):
+        with self.sessions_lock:
+            return buyer_key in self.active_sessions
+
+    def _wait_if_paused_or_sleeping(self, session):
+        buyer_key = session["buyer_key"]
+        while self._session_alive(buyer_key) and (session.get("sleeping") or session.get("auto_paused")):
+            session["wake_event"].wait(timeout=1.0)
+            session["wake_event"].clear()
+        return self._session_alive(buyer_key)
+
+    def _detect_state_safe(self, session):
+        try:
+            res = session["cdp"].eval_js(DETECT_PAGE_STATE_JS)
+            return res if isinstance(res, dict) else {"kind": "UNKNOWN", "url": ""}
+        except Exception:
+            return {"kind": "UNKNOWN", "url": ""}
+
+    def _wait_while_captcha(self, session, prev_state):
+        buyer_key = session["buyer_key"]
+        self.set_session_status(buyer_key, "NEEDS_CAPTCHA")
+        self.run_on_ui(lambda b=buyer_key: self.focus_buyer_window(b))
+        while self._session_alive(buyer_key):
+            if not self._wait_if_paused_or_sleeping(session):
+                return {"kind": "STOPPED"}
+            st = self._detect_state_safe(session)
+            if st.get("kind") != "CAPTCHA":
+                return st
+            time.sleep(1.2)
+        return {"kind": "STOPPED"}
+
+    def _click_primary_continue_button(self, cdp):
+        return cdp.click_by_js(
+            """
+            (() => {
+              const vis = el => {
+                const st = getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return !el.disabled && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+              };
+              const btns = Array.from(document.querySelectorAll('button[type="submit"], button')).filter(vis);
+              const submit = btns.find(b => b.type === 'submit' && !/google|apple|facebook|xbox|playstation|nintendo|steam/i.test(b.innerText || ''));
+              if (submit) return submit;
+              return btns.find(b => /^(continue|sign in|log in|next|verify|confirm|allow|send code|продолжить|войти|далее|подтвердить|отправить)$/i.test((b.innerText || '').trim())) || null;
+            })()
+            """
+        )
+
+    def _try_switch_2fa_to_email(self, session):
+        buyer_key = session["buyer_key"]
+        cdp = session["cdp"]
+        self.set_session_status(buyer_key, "SWITCHING_2FA_EMAIL")
+
+        clicked_another = cdp.click_by_js(
+            """
+            (() => {
+              const vis = el => {
+                const st = getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+              };
+              const els = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(vis);
+              return els.find(el => /try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ/i.test(el.innerText || '')) || null;
+            })()
+            """
+        )
+        if not clicked_another:
+            return False
+
+        # Wait up to 6s for method chooser screen to appear
+        deadline = time.time() + 6.0
+        while time.time() < deadline and self._session_alive(buyer_key):
+            st = self._detect_state_safe(session)
+            if st.get("kind") == "CAPTCHA":
+                st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
+            if st.get("kind") == "MFA_METHOD_CHOOSER" or st.get("mfaChannel") == "email":
+                break
+            time.sleep(0.5)
+
+        clicked_email = cdp.click_by_js(
+            r"""
+            (() => {
+              const vis = el => {
+                const st = getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return !el.disabled && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+              };
+              const candidates = Array.from(document.querySelectorAll('button, [role="radio"], [role="button"], label, li, a')).filter(vis);
+              return candidates.find(el => {
+                const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
+                const hasEmail = /email|e-?mail|почт|эл\.\s*почт|@/i.test(txt);
+                const isOther = /authenticator|auth app|приложен|sms|phone|телефон/i.test(txt);
+                return hasEmail && !isOther && txt.length < 180;
+              }) || null;
+            })()
+            """
+        )
+        if not clicked_email:
+            return False
+
+        time.sleep(0.9)
+        self._click_primary_continue_button(cdp)
+
+        deadline = time.time() + 8.0
+        while time.time() < deadline and self._session_alive(buyer_key):
+            st = self._detect_state_safe(session)
+            if st.get("kind") == "CAPTCHA":
+                st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
+            if st.get("kind") == "MFA_PROMPT" and st.get("mfaChannel") == "email":
+                return True
+            time.sleep(0.5)
+        return False
+
+    def _run_ledger_auth(self, session):
+        buyer_key = session["buyer_key"]
+        cdp = session["cdp"]
+        self.set_session_status(buyer_key, "LINKING_LEDGER")
+
+        status_code, gen_data = self._ledger_post(
+            "/api/epic/generate",
+            {
+                "externalOrderId": session.get("deal_id"),
+                "chatId": session.get("chat_id"),
+                "buyerUsername": session.get("buyer_username"),
+            },
+        )
+
+        if status_code == 404:
+            self.set_session_status(buyer_key, "NO_LEDGER_ORDER")
+            return False
+        if status_code < 200 or status_code >= 300 or not isinstance(gen_data, dict):
+            err_msg = gen_data.get("error") if isinstance(gen_data, dict) else f"HTTP {status_code}"
+            self.set_session_status(buyer_key, "AUTH_FAILED", str(err_msg or "Generate failed")[:50])
+            return False
+
+        verify_url = gen_data.get("verification_uri_complete")
+        device_code = gen_data.get("device_code")
+        user_code = gen_data.get("user_code") or ""
+        ledger_order_id = gen_data.get("orderId")
+        if not verify_url or not device_code or not ledger_order_id:
+            self.set_session_status(buyer_key, "AUTH_FAILED", "Invalid Epic auth response")
+            return False
+
+        session["ledger_order_id"] = ledger_order_id
+        try:
+            cdp.navigate(verify_url)
+        except Exception as exc:
+            self.set_session_status(buyer_key, "AUTH_FAILED", str(exc)[:50])
+            return False
+
+        time.sleep(2.0)
+        deadline = time.time() + 75.0
+        last_poll_at = 0.0
+        last_click_at = 0.0
+
+        while time.time() < deadline and self._session_alive(buyer_key):
+            if not self._wait_if_paused_or_sleeping(session):
+                return False
+
+            st = self._detect_state_safe(session)
+            if st.get("kind") == "CAPTCHA":
+                st = self._wait_while_captcha(session, "LINKING_LEDGER")
+                self.set_session_status(buyer_key, "LINKING_LEDGER")
+
+            now = time.time()
+            if st.get("kind") == "ACTIVATE_PAGE" and now - last_click_at >= 2.0:
+                last_click_at = now
+                if user_code:
+                    cdp.eval_js(
+                        f"""
+                        const vis = el => {{ const st = getComputedStyle(el); const r = el.getBoundingClientRect(); return !el.disabled && st.display !== 'none' && r.width > 10 && r.height > 10; }};
+                        const codeEl = Array.from(document.querySelectorAll('input')).find(el => vis(el) && !['hidden','checkbox','radio','submit','button'].includes(el.type) && !el.value);
+                        if (codeEl) {{
+                          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                          if (setter) setter.call(codeEl, {json.dumps(user_code)});
+                          else codeEl.value = {json.dumps(user_code)};
+                          codeEl.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                          codeEl.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                        }}
+                        """
+                    )
+                cdp.click_by_js(
+                    """
+                    (() => {
+                      const vis = el => {
+                        const st = getComputedStyle(el);
+                        const r = el.getBoundingClientRect();
+                        return !el.disabled && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+                      };
+                      const btns = Array.from(document.querySelectorAll('button[type="submit"], button')).filter(vis);
+                      return btns.find(b => {
+                        const t = (b.innerText || '').trim().toLowerCase();
+                        if (/cancel|deny|reject|decline|отмена|отклон|выйти|switch/i.test(t)) return false;
+                        return /confirm|allow|continue|link|approve|authorize|подтверд|разреш|продолж|привяз/i.test(t);
+                      }) || null;
+                    })()
+                    """
+                )
+
+            if now - last_poll_at >= 2.5:
+                last_poll_at = now
+                st_code, st_data = self._ledger_post(
+                    "/api/epic/status",
+                    {"orderId": ledger_order_id, "deviceCode": device_code},
+                )
+                if st_code == 200 and isinstance(st_data, dict):
+                    epic_status = st_data.get("status")
+                    if epic_status == "completed":
+                        disp = st_data.get("displayName") or session.get("buyer_username")
+                        vb = st_data.get("vbucksBefore")
+                        detail = f"{disp}" + (f" · {vb} VB" if vb is not None else "")
+                        session["cred_queue"].clear()
+                        self.set_session_status(buyer_key, "AUTHENTICATED", detail)
+                        return True
+                    if epic_status in ("expired", "error"):
+                        err_txt = st_data.get("error") or epic_status
+                        self.set_session_status(buyer_key, "AUTH_FAILED", str(err_txt)[:50])
+                        return False
+
+            time.sleep(0.8)
+
+        self.set_session_status(buyer_key, "AUTH_FAILED", "Timed out confirming")
+        return False
+
+    def run_buyer_automation(self, buyer_key):
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_key)
+        if not session:
+            return
+
+        cdp = session["cdp"]
+        q = session["cred_queue"]
+
+        # Give newly spawned Chrome a moment to open its debugging port
+        for _ in range(25):
+            if not self._session_alive(buyer_key):
+                return
+            try:
+                cdp.eval_js("return Boolean(document.body);")
+                break
+            except Exception:
+                time.sleep(0.4)
+
+        while self._session_alive(buyer_key):
+            if not self._wait_if_paused_or_sleeping(session):
+                return
+
+            if session.get("force_ledger_auth"):
+                session["force_ledger_auth"] = False
+                self._run_ledger_auth(session)
+                return
+
+            st = self._detect_state_safe(session)
+            kind = st.get("kind")
+
+            if kind == "CAPTCHA":
+                self._wait_while_captcha(session, session.get("state"))
+                continue
+
+            if kind == "LOGGED_IN":
+                if self._run_ledger_auth(session):
+                    return
+                # Wait for user Retry Auth or kill
+                session["auto_paused"] = True
+                self.run_on_ui(lambda: session["pause_btn"].config(text="Auto", bg="#0284c7", fg="white"))
+                continue
+
+            if kind == "PROVIDER_CHOOSER":
+                cdp.click_by_js(
+                    """
+                    (() => {
+                      const vis = el => { const st = getComputedStyle(el); const r = el.getBoundingClientRect(); return !el.disabled && st.display !== 'none' && r.width > 10 && r.height > 10; };
+                      return document.querySelector('#login-with-epic') ||
+                        Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(vis)
+                          .find(el => /sign in with epic|войти через epic|войти с помощью epic/i.test(el.innerText || '')) || null;
+                    })()
+                    """
+                )
+                time.sleep(1.2)
+                continue
+
+            if kind == "WRONG_EMAIL_REGISTER":
+                bad_email = session.get("current_email")
+                q.mark_email_invalid(bad_email)
+                session["current_email"] = None
+                try:
+                    cdp.navigate("https://www.epicgames.com/id/login")
+                except Exception:
+                    pass
+                time.sleep(1.5)
+                next_em = q.get_next_email()
+                if not next_em:
+                    self.set_session_status(buyer_key, "WRONG_EMAIL")
+                    if not session.get("notified_wrong_email"):
+                        session["notified_wrong_email"] = True
+                        session["wait_started_at_ms"] = int(time.time() * 1000)
+                        self.send_playerok_message_for_session(session, MSG_WRONG_EMAIL)
+                    session["wake_event"].wait(timeout=2.0)
+                    session["wake_event"].clear()
+                continue
+
+            if kind in ("MFA_METHOD_CHOOSER", "MFA_PROMPT"):
+                channel = st.get("mfaChannel")
+                if (
+                    channel != "email"
+                    and not session.get("mfa_email_switch_attempted")
+                    and (kind == "MFA_METHOD_CHOOSER" or st.get("hasTryAnotherWay"))
+                ):
+                    session["mfa_email_switch_attempted"] = True
+                    switched = self._try_switch_2fa_to_email(session)
+                    if not switched:
+                        session["mfa_email_unavailable"] = True
+                    continue
+
+                code = None
+                with session["input_lock"]:
+                    code = session.get("pending_2fa_code")
+                    if code:
+                        session["pending_2fa_code"] = None
+
+                if not code:
+                    target_state = (
+                        "WAITING_2FA_APP"
+                        if (channel == "app" and session.get("mfa_email_unavailable"))
+                        else "WAITING_2FA_EMAIL"
+                    )
+                    self.set_session_status(buyer_key, target_state)
+                    if not session.get("notified_2fa"):
+                        session["notified_2fa"] = True
+                        session["wait_started_at_ms"] = int(time.time() * 1000)
+                        self.send_playerok_message_for_session(session, MSG_NEED_2FA_EMAIL)
+                    session["wake_event"].wait(timeout=1.5)
+                    session["wake_event"].clear()
+                    continue
+
+                self.set_session_status(buyer_key, "SUBMITTING_2FA")
+                cdp.fill_2fa_code(code)
+                time.sleep(0.6)
+                self._click_primary_continue_button(cdp)
+
+                deadline = time.time() + 10.0
+                while time.time() < deadline and self._session_alive(buyer_key):
+                    after_st = self._detect_state_safe(session)
+                    if after_st.get("kind") == "CAPTCHA":
+                        after_st = self._wait_while_captcha(session, "SUBMITTING_2FA")
+                    if after_st.get("kind") == "LOGGED_IN":
+                        break
+                    err_low = (after_st.get("errorText") or "").lower()
+                    if re.search(r"invalid|expired|incorrect|неверн|истек|ошибк", err_low):
+                        session["wait_started_at_ms"] = int(time.time() * 1000)
+                        self.send_playerok_message_for_session(session, MSG_INVALID_2FA)
+                        break
+                    time.sleep(0.7)
+                continue
+
+            if kind == "EMAIL_INPUT":
+                err_low = (st.get("errorText") or "").lower()
+                if session.get("current_email") and re.search(
+                    r"not found|invalid email|valid email|doesn't exist|не найден|некорректн|неверный адрес|не удалось найти",
+                    err_low,
+                ):
+                    q.mark_email_invalid(session["current_email"])
+                    session["current_email"] = None
+
+                next_em, _ = q.get_next_combo()
+                if not next_em:
+                    next_em = q.get_next_email()
+                if not next_em:
+                    wait_state = "WRONG_EMAIL" if q.tried_emails_invalid else "WAITING_CREDENTIALS"
+                    self.set_session_status(buyer_key, wait_state)
+                    if wait_state == "WRONG_EMAIL" and not session.get("notified_wrong_email"):
+                        session["notified_wrong_email"] = True
+                        session["wait_started_at_ms"] = int(time.time() * 1000)
+                        self.send_playerok_message_for_session(session, MSG_WRONG_EMAIL)
+                    session["wake_event"].wait(timeout=1.5)
+                    session["wake_event"].clear()
+                    continue
+
+                session["current_email"] = next_em
+                session["notified_wrong_email"] = False
+                self.set_session_status(buyer_key, "ENTERING_EMAIL", next_em)
+                email_expr = (
+                    "(() => { const vis = el => { const st = getComputedStyle(el); const r = el.getBoundingClientRect(); "
+                    "return !el.disabled && st.display !== 'none' && r.width > 10 && r.height > 10; }; "
+                    "const all = Array.from(document.querySelectorAll('input')).filter(vis); "
+                    "return all.find(el => el.type === 'email' || /email|mail/i.test((el.id||'')+(el.name||'')+(el.autocomplete||''))) || all[0] || null; })()"
+                )
+                if cdp.fill_input_by_js(email_expr, next_em):
+                    time.sleep(0.3)
+                    self._click_primary_continue_button(cdp)
+
+                deadline = time.time() + 10.0
+                while time.time() < deadline and self._session_alive(buyer_key):
+                    nxt = self._detect_state_safe(session)
+                    if nxt.get("kind") != "EMAIL_INPUT" or nxt.get("errorText"):
+                        break
+                    time.sleep(0.5)
+                continue
+
+            if kind == "PASSWORD_INPUT":
+                err_low = (st.get("errorText") or "").lower()
+                cur_em = session.get("current_email") or q.get_next_email()
+                if cur_em and re.search(
+                    r"not found|invalid email|не найден|учетная запись не найдена",
+                    err_low,
+                ):
+                    q.mark_email_invalid(cur_em)
+                    session["current_email"] = None
+                    try:
+                        cdp.navigate("https://www.epicgames.com/id/login")
+                    except Exception:
+                        pass
+                    time.sleep(1.5)
+                    continue
+
+                next_em, next_pw = q.get_next_combo(preferred_email=cur_em)
+                if not next_pw:
+                    tried_for_cur = len([1 for e, _ in q.tried_combos if cur_em and e == cur_em.lower()])
+                    has_pw_error = bool(
+                        re.search(
+                            r"incorrect|invalid credentials|sorry, the credentials|wrong password|неверн|данные для входа|ошибк",
+                            err_low,
+                        )
+                    )
+                    if tried_for_cur == 0 and not has_pw_error:
+                        self.set_session_status(buyer_key, "WAITING_CREDENTIALS", "Waiting for Password")
+                    else:
+                        self.set_session_status(buyer_key, "WRONG_PASSWORD")
+                        if not session.get("notified_wrong_password"):
+                            session["notified_wrong_password"] = True
+                            session["wait_started_at_ms"] = int(time.time() * 1000)
+                            self.send_playerok_message_for_session(session, MSG_WRONG_PASSWORD)
+                    session["wake_event"].wait(timeout=1.5)
+                    session["wake_event"].clear()
+                    continue
+
+                if cur_em and next_em and next_em.lower() != cur_em.lower():
+                    session["current_email"] = None
+                    try:
+                        cdp.navigate("https://www.epicgames.com/id/login")
+                    except Exception:
+                        pass
+                    time.sleep(1.5)
+                    continue
+
+                session["current_email"] = next_em
+                session["notified_wrong_password"] = False
+                q.mark_combo_tried(next_em, next_pw)
+                total_pws = len(q.all_passwords())
+                tried_count = len([1 for e, _ in q.tried_combos if e == next_em.lower()])
+                self.set_session_status(
+                    buyer_key,
+                    "TRYING_PASSWORD",
+                    f"Attempt {tried_count}/{max(total_pws, tried_count)}",
+                )
+
+                pw_expr = (
+                    "(() => { const vis = el => { const st = getComputedStyle(el); const r = el.getBoundingClientRect(); "
+                    "return !el.disabled && st.display !== 'none' && r.width > 10 && r.height > 10; }; "
+                    "return Array.from(document.querySelectorAll('input')).find(el => vis(el) && (el.type === 'password' || /password/i.test((el.id||'')+(el.name||'')))) || null; })()"
+                )
+                if cdp.fill_input_by_js(pw_expr, next_pw):
+                    time.sleep(0.3)
+                    self._click_primary_continue_button(cdp)
+
+                deadline = time.time() + 12.0
+                while time.time() < deadline and self._session_alive(buyer_key):
+                    nxt = self._detect_state_safe(session)
+                    nxt_kind = nxt.get("kind")
+                    nxt_err = (nxt.get("errorText") or "").lower()
+                    if nxt_kind != "PASSWORD_INPUT":
+                        break
+                    if re.search(
+                        r"incorrect|invalid credentials|sorry, the credentials|wrong password|неверн|данные для входа|ошибк",
+                        nxt_err,
+                    ):
+                        time.sleep(1.2)
+                        break
+                    time.sleep(0.5)
+                continue
+
+            time.sleep(0.9)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = EpicManagerApp(root)
+    root.mainloop()

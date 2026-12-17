@@ -30,6 +30,30 @@
   // Live GraphQL-sourced maps: normalizedBuyerUsername -> Set of chatIds, dealId -> chat and buyer.
   const buyerChatMap = new Map();
   const dealChatMap = new Map();
+  const chatDealsByChatId = new Map();
+  const chatMessagesByChatId = new Map();
+  const emittedLiveMessageKeys = new Set();
+  const currentSellerIdentity = { id: null, username: null };
+
+  const EPIC_QUEUE_EMAIL_RE = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/;
+  const EPIC_QUEUE_URL_RE = /https?:\/\/\S+/gi;
+  const EPIC_QUEUE_FILLER = new Set([
+    'привет', 'здравствуйте', 'здрасте', 'ку', 'хай', 'секунду', 'сек', 'секундочку',
+    'подожди', 'подождите', 'жди', 'ждите', 'сейчас', 'щас', 'ща', 'ок', 'окей', 'ok',
+    'okay', 'хорошо', 'ладно', 'да', 'нет', 'неа', 'не', 'ага', 'угу', 'спасибо',
+    'спс', 'благодарю', 'готово', 'сделал', 'сделала', 'отправил', 'отправила',
+    'минуту', 'минутку', 'мин', 'момент', 'код', 'почта', 'пароль', 'майл', 'мыло',
+    'логин', 'зашел', 'зашёл', 'выслал', 'скинул', 'скинула', 'пришел', 'пришёл',
+    'hello', 'hi', 'hey', 'wait', 'sec', 'moment', 'yes', 'no', 'thanks', 'thank',
+    'done', 'ready', 'code', 'email', 'mail', 'pass', 'password', 'please', 'pls'
+  ]);
+  const EPIC_BOT_SELF_MESSAGES = [
+    'Неверная почта. Пожалуйста',
+    'Неверный пароль. Пожалуйста',
+    'Код подтверждения (2FA) от Epic Games отправлен',
+    'Неверный или устаревший код.',
+    'Пожалуйста, подождите немного — я обрабатываю ваше пополнение'
+  ];
 
   try {
     const saved = localStorage.getItem('__pk_orders_query__');
@@ -147,10 +171,26 @@
       recordChatMapping(buyerUsername, chatId, deal.id);
     }
 
-    const credentials = (deal.obtainingFields || [])
-      .map((field) => resolveNode(field, cache).value || field?.value)
-      .filter(Boolean)
-      .join(' : ');
+    const rawObtaining = Array.isArray(deal.obtainingFields) ? deal.obtainingFields : [];
+    const obtainingFields = [];
+    for (const rawField of rawObtaining) {
+      const resolvedField = resolveNode(rawField, cache);
+      const fieldMeta = resolveNode(resolvedField?.field || rawField?.field, cache);
+      const val = resolvedField?.value ?? rawField?.value;
+      const lbl =
+        resolvedField?.label ||
+        resolvedField?.name ||
+        fieldMeta?.label ||
+        fieldMeta?.name ||
+        rawField?.label ||
+        rawField?.name ||
+        '';
+      if (val !== undefined && val !== null && String(val).trim()) {
+        obtainingFields.push({ label: String(lbl || '').trim(), value: String(val).trim() });
+      }
+    }
+
+    const credentials = obtainingFields.map((f) => f.value).join(' : ');
 
     const parsedRawPrice = readDealAmount(item.rawPrice, cache);
     const parsedPrice = readDealAmount(item.price, cache);
@@ -181,7 +221,7 @@
       return null;
     }
 
-    return {
+    const ledgerDeal = {
       id: String(deal.id),
       status: isRefunded ? 'REFUNDED' : (status === 'COMPLETED' ? 'CONFIRMED' : status),
       itemTitle: rawTitle || 'Playerok Order',
@@ -193,10 +233,213 @@
       credentials: credentials || null,
       timestamp: deal.createdAt || transaction.createdAt || new Date().toISOString()
     };
+
+    if (chatId) {
+      const chatKey = chatId.toLowerCase();
+      const existingDeals = chatDealsByChatId.get(chatKey) || [];
+      const dealIdx = existingDeals.findIndex((d) => d.id.toLowerCase() === String(deal.id).toLowerCase());
+      const richDeal = {
+        id: String(deal.id),
+        status: ledgerDeal.status,
+        buyerUsername,
+        createdAtMs: Date.parse(ledgerDeal.timestamp) || Date.now(),
+        obtainingFields,
+        dealForWebhook: ledgerDeal
+      };
+      if (dealIdx >= 0) {
+        const prevRich = existingDeals[dealIdx];
+        existingDeals[dealIdx] = {
+          ...prevRich,
+          ...richDeal,
+          obtainingFields: obtainingFields.length > 0 ? obtainingFields : prevRich.obtainingFields,
+          buyerUsername: buyerUsername || prevRich.buyerUsername
+        };
+      } else {
+        existingDeals.push(richDeal);
+      }
+      chatDealsByChatId.set(chatKey, existingDeals);
+    }
+
+    return ledgerDeal;
+  }
+
+  function refreshSellerIdentity(cache = {}) {
+    try {
+      const sources = [cache];
+      const apollo = window.__APOLLO_CLIENT__?.cache?.extract?.();
+      if (apollo && typeof apollo === 'object') sources.push(apollo);
+      const nextProps = window.__NEXT_DATA__?.props?.pageProps;
+      for (const candidate of [nextProps?.currentUser, nextProps?.user, nextProps?.me]) {
+        if (candidate && candidate.id) {
+          currentSellerIdentity.id = String(candidate.id);
+          if (candidate.username) currentSellerIdentity.username = String(candidate.username);
+        }
+      }
+      for (const src of sources) {
+        if (!src || typeof src !== 'object') continue;
+        for (const node of Object.values(src)) {
+          if (node && typeof node === 'object' && node.__typename === 'User' && node.isMe === true) {
+            if (node.id) currentSellerIdentity.id = String(node.id);
+            if (node.username) currentSellerIdentity.username = String(node.username);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  function parseTimestampMs(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return raw > 1e12 ? raw : raw * 1000;
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+      const num = Number(raw);
+      if (Number.isFinite(num) && num > 0) {
+        return num > 1e12 ? num : num * 1000;
+      }
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return Date.now();
+  }
+
+  function recordExtractedChatMessage(msgObj, cache = {}, emitLive = false) {
+    const rawText = typeof msgObj?.text === 'string'
+      ? msgObj.text
+      : typeof msgObj?.message === 'string'
+        ? msgObj.message
+        : typeof msgObj?.body === 'string'
+          ? msgObj.body
+          : '';
+    const text = rawText.trim();
+    if (!text) return;
+
+    const chatRef = resolveNode(msgObj.chat, cache);
+    const dealRef = resolveNode(msgObj.deal, cache);
+    const dealChatRef = resolveNode(dealRef?.chat, cache);
+    const rawChatId = msgObj.chatId || chatRef?.id || msgObj._inheritedChatId || dealChatRef?.id || null;
+    if (!rawChatId || !isValidUuid(String(rawChatId))) return;
+    const chatId = String(rawChatId).trim();
+    const chatKey = chatId.toLowerCase();
+
+    const sender = resolveNode(msgObj.user || msgObj.sender || msgObj.author || msgObj.from, cache);
+    const senderId = sender?.id || msgObj.userId || msgObj.senderId || msgObj.authorId || null;
+    const senderUsername = sender?.username || sender?.name || msgObj.senderUsername || null;
+
+    if (senderUsername && !isFromSelfIdentity(senderId, senderUsername, msgObj, text)) {
+      recordChatMapping(senderUsername, chatId);
+    }
+
+    const isSelf = isFromSelfIdentity(senderId, senderUsername, msgObj, text);
+    const isFromBuyer = !isSelf;
+    const createdAtMs = parseTimestampMs(msgObj.createdAt || msgObj.created_at || msgObj.timestamp);
+    const msgId = msgObj.id ? String(msgObj.id).trim() : `${chatKey}:${createdAtMs}:${text.slice(0, 64)}`;
+
+    if (!chatMessagesByChatId.has(chatKey)) {
+      chatMessagesByChatId.set(chatKey, new Map());
+    }
+    const msgMap = chatMessagesByChatId.get(chatKey);
+    const normalizedMsg = {
+      id: msgId,
+      chatId,
+      text,
+      senderId: senderId ? String(senderId) : null,
+      senderUsername: senderUsername ? String(senderUsername).trim() : null,
+      isFromBuyer,
+      createdAtMs
+    };
+    msgMap.set(msgId, normalizedMsg);
+
+    if (emitLive && isFromBuyer) {
+      const liveKey = `${chatKey}:${msgId}`;
+      const isRecent = Date.now() - createdAtMs <= 180000;
+      if (isRecent && !emittedLiveMessageKeys.has(liveKey)) {
+        emittedLiveMessageKeys.add(liveKey);
+        window.postMessage({
+          source: 'PLAYEROK_LIVE_CHAT_MESSAGE',
+          message: normalizedMsg
+        }, '*');
+      }
+    }
+  }
+
+  function isFromSelfIdentity(senderId, senderUsername, msgObj, text) {
+    if (EPIC_BOT_SELF_MESSAGES.some((prefix) => text.startsWith(prefix))) {
+      return true;
+    }
+    if (currentSellerIdentity.id && senderId) {
+      return String(senderId) === String(currentSellerIdentity.id);
+    }
+    if (currentSellerIdentity.username && senderUsername) {
+      return normalizeUsername(senderUsername) === normalizeUsername(currentSellerIdentity.username);
+    }
+    if (typeof msgObj?.isMy === 'boolean') return msgObj.isMy;
+    if (typeof msgObj?.isOwn === 'boolean') return msgObj.isOwn;
+    if (typeof msgObj?.isFromMe === 'boolean') return msgObj.isFromMe;
+    return false;
+  }
+
+  function extractChatMessagesFromPayload(payload, cache = {}, options = {}) {
+    if (!payload || typeof payload !== 'object') return;
+    refreshSellerIdentity(cache);
+    const emitLive = options.emitLive === true;
+    const urlChatMatch = typeof window.location?.pathname === 'string'
+      ? window.location.pathname.match(/^\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+      : null;
+    const fallbackChatId = options.fallbackChatId || (urlChatMatch ? urlChatMatch[1] : null);
+    const seen = new WeakSet();
+
+    function walk(node, inheritedChatId) {
+      if (!node || typeof node !== 'object' || seen.has(node)) return;
+      seen.add(node);
+
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item, inheritedChatId);
+        return;
+      }
+
+      let nextChatId = inheritedChatId;
+      if ((node.__typename === 'Chat' || (node.messages && node.id)) && isValidUuid(String(node.id || ''))) {
+        nextChatId = String(node.id).trim();
+      } else if (typeof node.chatId === 'string' && isValidUuid(node.chatId)) {
+        nextChatId = node.chatId.trim();
+      } else {
+        const cRef = resolveNode(node.chat, cache);
+        if (cRef?.id && isValidUuid(String(cRef.id))) {
+          nextChatId = String(cRef.id).trim();
+        }
+      }
+
+      const looksLikeMsg =
+        node.__typename === 'ChatMessage' ||
+        ((typeof node.text === 'string' || typeof node.message === 'string' || typeof node.body === 'string') &&
+          (node.user || node.sender || node.author || node.userId || node.senderId || node.createdAt || node.created_at) &&
+          node.__typename !== 'Item' &&
+          node.__typename !== 'ItemDeal' &&
+          !node.price &&
+          !node.obtainingFields);
+
+      if (looksLikeMsg) {
+        recordExtractedChatMessage(
+          nextChatId ? { ...node, _inheritedChatId: nextChatId } : node,
+          cache,
+          emitLive
+        );
+      }
+
+      for (const child of Object.values(node)) {
+        if (child && typeof child === 'object') {
+          walk(child, nextChatId);
+        }
+      }
+    }
+
+    walk(payload, fallbackChatId);
   }
 
   // Deep scan any GraphQL response or cache object for ItemDeal and Chat nodes
-  function extractDealsAndChats(value, cache = {}) {
+  function extractDealsAndChats(value, cache = {}, options = {}) {
+    refreshSellerIdentity(cache);
+    extractChatMessagesFromPayload(value, cache, options);
     const dealsById = new Map();
     const seenObjects = new WeakSet();
 
@@ -2472,6 +2715,7 @@
             observeOrdersResponse(data, actualRequest);
             observeItemsResponse(data, actualRequest);
             scanUnknownPayloadForOffers(data);
+            extractDealsAndChats(data?.data ?? data, {}, { emitLive: true });
           })
           .catch(() => {});
         return response;
@@ -2484,12 +2728,15 @@
         if (
           contentType.includes('application/json') ||
           urlStr.includes('/rest-api/') ||
+          urlStr.includes('/chat/') ||
+          urlStr.includes('api.playerok.com') ||
           urlStr.includes('/_next/') ||
           urlStr.includes('/items') ||
           urlStr.includes('/products')
         ) {
           response.clone().json().then((data) => {
             scanUnknownPayloadForOffers(data);
+            extractChatMessagesFromPayload(data, {}, { emitLive: true });
           }).catch(() => {});
         }
       } catch {}
@@ -2554,12 +2801,19 @@
   const OriginalWebSocket = window.WebSocket;
   window.WebSocket = function (url, protocols) {
     const socket = protocols ? new OriginalWebSocket(url, protocols) : new OriginalWebSocket(url);
-    if (typeof url === 'string' && url.includes('graphql')) {
+    if (typeof url === 'string' && (url.includes('graphql') || url.includes('playerok.com'))) {
       socket.addEventListener('message', (event) => {
         try {
-          const parsed = JSON.parse(event.data);
-          if (parsed?.payload?.data) {
-            extractDealsAndChats(parsed.payload.data);
+          const lines = String(event.data || '').split('\n').filter((line) => line.trim().startsWith('{'));
+          for (const line of lines) {
+            const parsed = JSON.parse(line);
+            if (parsed?.payload?.data) {
+              extractDealsAndChats(parsed.payload.data, {}, { emitLive: true });
+            } else if (parsed?.push?.pub?.data) {
+              extractDealsAndChats(parsed.push.pub.data, {}, { emitLive: true });
+            } else if (parsed?.result || parsed?.data) {
+              extractDealsAndChats(parsed.result || parsed.data, {}, { emitLive: true });
+            }
           }
         } catch {}
         setTimeout(() => extractFromApolloCache(false), 150);
@@ -2667,8 +2921,354 @@
     }, 800);
   }, { once: true });
 
+  function isCleanPasswordTokenJs(token) {
+    if (typeof token !== 'string') return false;
+    const t = token.trim().replace(/^[`'"]+|[`'"]+$/g, '');
+    if (t.length < 4 || t.length > 96 || /\s/.test(t)) return false;
+    if (t.includes('@') && EPIC_QUEUE_EMAIL_RE.test(t)) return false;
+    if (/^\d{6}$/.test(t)) return false;
+    if (EPIC_QUEUE_FILLER.has(t.toLowerCase().replace(/[.,!?:;]+$/, ''))) return false;
+    if (/^https?:\/\//i.test(t) || isValidUuid(t)) return false;
+    return true;
+  }
+
+  function parseCredentialsTextList(text) {
+    const combos = [];
+    const extraEmails = [];
+    const extraPasswords = [];
+    if (typeof text !== 'string' || !text.trim()) return { combos, extraEmails, extraPasswords };
+
+    const cleaned = text.replace(EPIC_QUEUE_URL_RE, ' ').replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ' ');
+    const lines = cleaned.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean);
+    let pendingEmail = null;
+
+    for (const line of lines) {
+      const passMatch = line.match(/^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]\s*(.+)$/i);
+      if (passMatch) {
+        const cand = passMatch[1].trim();
+        if (cand && !EPIC_QUEUE_FILLER.has(cand.toLowerCase())) {
+          if (pendingEmail) {
+            combos.push({ email: pendingEmail, password: cand });
+            pendingEmail = null;
+          } else {
+            extraPasswords.push(cand);
+          }
+        }
+        continue;
+      }
+
+      const emailMatch = line.match(EPIC_QUEUE_EMAIL_RE);
+      if (emailMatch) {
+        const em = emailMatch[0];
+        extraEmails.push(em);
+        const after = line.slice(line.indexOf(em) + em.length).trim();
+        const delim = after.match(/^[:;|,\s]+(.+)$/);
+        if (delim) {
+          const rest = delim[1].trim();
+          const restPass = rest.match(/^(?:парол[ья]|pass(?:word)?|pwd|пас+|пасс)\s*[:=\-–—]\s*(.+)$/i);
+          const pwVal = restPass ? restPass[1].trim() : rest.split(/\s+/)[0];
+          if (pwVal && (restPass || isCleanPasswordTokenJs(pwVal))) {
+            combos.push({ email: em, password: pwVal });
+            pendingEmail = null;
+            continue;
+          }
+        }
+        pendingEmail = em;
+        continue;
+      }
+
+      if (pendingEmail && isCleanPasswordTokenJs(line)) {
+        combos.push({ email: pendingEmail, password: line.trim() });
+        pendingEmail = null;
+        continue;
+      }
+
+      if (isCleanPasswordTokenJs(line)) {
+        extraPasswords.push(line.trim());
+      }
+    }
+
+    return { combos, extraEmails, extraPasswords };
+  }
+
+  function parseObtainingFieldsToCombos(obtainingFields) {
+    if (!Array.isArray(obtainingFields) || obtainingFields.length === 0) {
+      return { combos: [], emails: [], passwords: [] };
+    }
+    const combos = [];
+    const emails = [];
+    const passwords = [];
+    let emailCandidate = null;
+    let passwordCandidate = null;
+
+    for (const f of obtainingFields) {
+      const label = String(f?.label || '').toLowerCase();
+      const val = String(f?.value || '').trim();
+      if (!val) continue;
+
+      const parsed = parseCredentialsTextList(val);
+      for (const c of parsed.combos) combos.push(c);
+      for (const e of parsed.extraEmails) emails.push(e);
+      for (const p of parsed.extraPasswords) passwords.push(p);
+
+      const emInVal = val.match(EPIC_QUEUE_EMAIL_RE);
+      if (/почт|email|e-mail|mail|логин|login/i.test(label) && emInVal) {
+        emailCandidate = emInVal[0];
+      } else if (/парол|pass|pwd/i.test(label) && val && !emInVal) {
+        passwordCandidate = val;
+      } else if (!emInVal && parsed.combos.length === 0 && isCleanPasswordTokenJs(val)) {
+        if (!passwordCandidate) passwordCandidate = val;
+      } else if (emInVal && !emailCandidate) {
+        emailCandidate = emInVal[0];
+      }
+    }
+
+    if (emailCandidate && passwordCandidate) {
+      combos.unshift({ email: emailCandidate, password: passwordCandidate });
+    }
+    return { combos, emails, passwords };
+  }
+
+  function resolveCurrentChatContextIds() {
+    const path = window.location.pathname || '';
+    const chatMatch = path.match(/^\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+    let chatId = chatMatch ? chatMatch[1] : null;
+    let dealId = getCurrentDealIdFromUrl();
+    let buyerUsername = null;
+
+    if (dealId && !chatId) {
+      const mapped = dealChatMap.get(dealId) || dealChatMap.get(dealId.toLowerCase());
+      if (mapped?.chatId) chatId = mapped.chatId;
+      if (mapped?.buyerUsername) buyerUsername = mapped.buyerUsername;
+    }
+
+    if (!chatId) {
+      for (const link of document.querySelectorAll('a[href*="/chats/"], a[href*="/chat/"]')) {
+        if (link.closest('nav, footer')) continue;
+        const href = link.getAttribute('href') || link.href || '';
+        const m = href.match(/\/chats?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+        if (m && isValidUuid(m[1])) {
+          chatId = m[1];
+          break;
+        }
+      }
+    }
+
+    if (chatId) {
+      const deals = chatDealsByChatId.get(chatId.toLowerCase()) || [];
+      const sortedDeals = [...deals].sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+      const latestDeal = sortedDeals.find((d) => !['REFUNDED', 'CONFIRMED', 'COMPLETED'].includes(d.status)) || sortedDeals[0];
+      if (latestDeal) {
+        if (!dealId) dealId = latestDeal.id;
+        if (!buyerUsername) buyerUsername = latestDeal.buyerUsername;
+      }
+      if (!buyerUsername) {
+        for (const msg of (chatMessagesByChatId.get(chatId.toLowerCase())?.values() || [])) {
+          if (msg.isFromBuyer && msg.senderUsername) {
+            buyerUsername = msg.senderUsername;
+            break;
+          }
+        }
+      }
+      if (!buyerUsername) {
+        const activeLink = document.querySelector(`a[href*="${chatId}"]`);
+        if (activeLink) {
+          const t = (activeLink.innerText || '').trim().split('\n')[0]?.trim();
+          if (t && t.length >= 2) buyerUsername = t;
+        }
+      }
+    }
+
+    return { chatId, dealId, buyerUsername };
+  }
+
+  function extractEpicQueueContext() {
+    extractFromApolloCache(false);
+    extractDealsFromNextData(false);
+    scrapeChatsFromDom();
+
+    const { chatId, dealId, buyerUsername } = resolveCurrentChatContextIds();
+    const chatKey = chatId ? chatId.toLowerCase() : null;
+    const deals = chatKey ? [...(chatDealsByChatId.get(chatKey) || [])] : [];
+    deals.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+
+    const targetDeal =
+      (dealId && deals.find((d) => d.id.toLowerCase() === dealId.toLowerCase())) ||
+      deals.find((d) => !['REFUNDED', 'CONFIRMED', 'COMPLETED'].includes(d.status)) ||
+      deals[0] ||
+      null;
+
+    const checkoutCombos = [];
+    const extraEmails = [];
+    const extraPasswords = [];
+    const chatCombos = [];
+
+    if (targetDeal?.obtainingFields?.length) {
+      const fromCheckout = parseObtainingFieldsToCombos(targetDeal.obtainingFields);
+      checkoutCombos.push(...fromCheckout.combos);
+      extraEmails.push(...fromCheckout.emails);
+      extraPasswords.push(...fromCheckout.passwords);
+    }
+
+    const msgMap = chatKey ? chatMessagesByChatId.get(chatKey) : null;
+    const messages = msgMap ? Array.from(msgMap.values()).sort((a, b) => a.createdAtMs - b.createdAtMs) : [];
+    const seenMessageIds = [];
+    let latestMessageAtMs = 0;
+
+    for (const msg of messages) {
+      if (msg.id) seenMessageIds.push(msg.id);
+      if (msg.createdAtMs > latestMessageAtMs) latestMessageAtMs = msg.createdAtMs;
+      if (!msg.isFromBuyer) continue;
+      const parsed = parseCredentialsTextList(msg.text);
+      chatCombos.push(...parsed.combos);
+      extraEmails.push(...parsed.extraEmails);
+      extraPasswords.push(...parsed.extraPasswords);
+    }
+
+    // Fallback: if no messages were parsed in memory yet, scan visible main chat pane text for email/pass
+    if (chatId && checkoutCombos.length === 0 && chatCombos.length === 0 && messages.length === 0) {
+      const mainEl = document.querySelector('main') || document.body;
+      const rawMainText = mainEl ? (mainEl.innerText || '') : '';
+      const fromDom = parseCredentialsTextList(rawMainText);
+      chatCombos.push(...fromDom.combos);
+      extraEmails.push(...fromDom.extraEmails);
+      extraPasswords.push(...fromDom.extraPasswords);
+    }
+
+    if (!chatId && !buyerUsername) {
+      return { error: 'Open a Playerok buyer chat (/chats/...) or deal page first.' };
+    }
+
+    return {
+      buyerUsername: targetDeal?.buyerUsername || buyerUsername || 'Buyer',
+      chatId,
+      dealId: targetDeal?.id || dealId || null,
+      dealForWebhook: targetDeal?.dealForWebhook || null,
+      checkoutCombos,
+      chatCombos,
+      extraEmails,
+      extraPasswords,
+      seenMessageIds,
+      latestMessageAtMs
+    };
+  }
+
+  async function pollPlayerokChatMessagesForChat(chatId) {
+    if (!chatId || !isValidUuid(chatId)) {
+      return { ok: false, error: 'Invalid chat ID' };
+    }
+    const cleanId = String(chatId).trim();
+    const chatKey = cleanId.toLowerCase();
+
+    try {
+      const queries = [
+        `query chatMessages($chatId: UUID!) {
+          chat(id: $chatId) {
+            id
+            messages(first: 25) {
+              edges {
+                node {
+                  id
+                  text
+                  createdAt
+                  user { id username }
+                }
+              }
+            }
+          }
+        }`,
+        `query chat($id: UUID!) {
+          chat(id: $id) {
+            id
+            messages {
+              id
+              text
+              createdAt
+              user { id username }
+            }
+          }
+        }`
+      ];
+
+      for (let i = 0; i < queries.length; i += 1) {
+        const resp = await originalFetch.call(window, window.location.origin + '/graphql', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            accept: '*/*',
+            'content-type': 'application/json',
+            'apollo-require-preflight': 'true',
+            'apollographql-client-name': 'web'
+          },
+          body: JSON.stringify({
+            query: queries[i],
+            variables: i === 0 ? { chatId: cleanId } : { id: cleanId }
+          })
+        }).catch(() => null);
+        if (resp && resp.ok) {
+          const payload = await resp.json().catch(() => null);
+          if (payload?.data && !payload?.errors?.length) {
+            extractChatMessagesFromPayload(payload.data, {}, { emitLive: false, fallbackChatId: cleanId });
+            break;
+          }
+        }
+      }
+    } catch {}
+
+    extractFromApolloCache(false);
+    const list = Array.from(chatMessagesByChatId.get(chatKey)?.values() || []).sort(
+      (a, b) => a.createdAtMs - b.createdAtMs
+    );
+    return { ok: true, chatId: cleanId, messages: list.slice(-30) };
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
+
+    if (event.data?.source === 'PLAYEROK_EXTRACT_EPIC_QUEUE_CONTEXT') {
+      if (event.origin !== window.location.origin) return;
+      const requestId = event.data.requestId;
+      if (typeof requestId !== 'string' || !requestId.trim()) return;
+      const payload = extractEpicQueueContext();
+      window.postMessage({
+        source: 'PLAYEROK_EPIC_QUEUE_CONTEXT_RESULT',
+        requestId,
+        payload
+      }, window.location.origin);
+      return;
+    }
+
+    if (event.data?.source === 'PLAYEROK_POLL_CHAT_MESSAGES') {
+      if (event.origin !== window.location.origin) return;
+      const { requestId, chatId } = event.data;
+      if (typeof requestId !== 'string' || !requestId.trim()) return;
+      pollPlayerokChatMessagesForChat(chatId)
+        .catch((err) => ({ ok: false, error: err?.message || 'Chat poll failed' }))
+        .then((payload) => {
+          window.postMessage({
+            source: 'PLAYEROK_POLL_CHAT_MESSAGES_RESULT',
+            requestId,
+            payload
+          }, window.location.origin);
+        });
+      return;
+    }
+
+    if (event.data?.source === 'PLAYEROK_SEND_SINGLE_MESSAGE') {
+      if (event.origin !== window.location.origin) return;
+      const { requestId, chatId, text } = event.data;
+      if (typeof requestId !== 'string' || !requestId.trim() || !chatId || !text) return;
+      sendPlayerokMessageViaGql(chatId, text)
+        .catch((err) => ({ success: false, error: err?.message || 'Send failed' }))
+        .then((payload) => {
+          window.postMessage({
+            source: 'PLAYEROK_SEND_SINGLE_MESSAGE_RESULT',
+            requestId,
+            payload
+          }, window.location.origin);
+        });
+      return;
+    }
 
     if (event.data?.source === 'PLAYEROK_REFRESH_AUTH_REQUEST') {
       if (event.origin !== window.location.origin) return;
