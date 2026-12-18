@@ -1122,6 +1122,34 @@ function bgParseTimestampMs(raw) {
   return Date.now();
 }
 
+const BG_MUSTACHE_EVENT_RE = /^\{\{\s*[A-Za-z0-9_.\-]+\s*\}\}$/;
+const BG_SYSTEM_EVENT_PREFIX_RE = /^(?:item|deal|order|chat|payment|review|feedback|problem|dispute|arbitrage|obtaining|system|notification|support)_[a-z][a-z_]+$/i;
+const BG_SYSTEM_EVENT_CODES = new Set([
+  'item_paid', 'item_sent', 'item_confirmed', 'item_completed', 'item_refunded',
+  'item_canceled', 'item_cancelled', 'item_created', 'item_deleted',
+  'deal_created', 'deal_paid', 'deal_sent', 'deal_confirmed', 'deal_completed',
+  'deal_refunded', 'deal_canceled', 'deal_cancelled', 'deal_rolled_back',
+  'deal_has_problem', 'deal_problem', 'deal_dispute',
+  'order_paid', 'order_created', 'order_confirmed', 'order_completed',
+  'order_refunded', 'order_canceled', 'order_cancelled',
+  'problem_created', 'problem_resolved', 'review_created', 'feedback_created',
+  'payment_success', 'payment_failed', 'arbitrage_started', 'arbitrage_resolved',
+  'chat_created', 'support_joined', 'auto_response', 'system_message'
+]);
+
+function bgIsPlayerokSystemEventText(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (BG_MUSTACHE_EVENT_RE.test(trimmed)) return true;
+  let unwrapped = trimmed;
+  for (let i = 0; i < 4 && unwrapped.length >= 2 && unwrapped.startsWith('{') && unwrapped.endsWith('}'); i++) {
+    unwrapped = unwrapped.slice(1, -1).trim();
+  }
+  const low = unwrapped.replace(/[.,!?:;]+$/, '').toLowerCase();
+  return Boolean(low && (BG_SYSTEM_EVENT_CODES.has(low) || BG_SYSTEM_EVENT_PREFIX_RE.test(low)));
+}
+
 function extractMessagesFromGraphqlData(data, targetChatId, sellerIdentity) {
   const cleanId = String(targetChatId || '').trim().toLowerCase();
   const byId = new Map();
@@ -1157,8 +1185,13 @@ function extractMessagesFromGraphqlData(data, targetChatId, sellerIdentity) {
           !node.obtainingFields));
 
     if (looksLikeMsg) {
+      const isSystemMsg =
+        node.isSystem === true ||
+        node.isAutoResponse === true ||
+        /^(?:SYSTEM|SERVICE)$/i.test(String(node.type || '')) ||
+        bgIsPlayerokSystemEventText(text);
       const msgChatId = String(node.chatId || node.chat?.id || targetChatId || '').trim().toLowerCase();
-      if (!cleanId || !msgChatId || msgChatId === cleanId) {
+      if (!isSystemMsg && (!cleanId || !msgChatId || msgChatId === cleanId)) {
         const senderObj = node.user || node.sender || node.author || node.from || {};
         const senderId = senderObj?.id || node.userId || node.senderId || node.authorId || null;
         const senderUsername = senderObj?.username || senderObj?.name || node.senderUsername || null;

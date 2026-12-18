@@ -190,8 +190,33 @@ PRODUCT_NOISE_WORDS = {
     "google", "apple", "yandex", "rambler", "outlook", "icloud", "gmail", "mail",
     "telegram", "discord", "support", "admin", "moderator", "account", "login",
     "password", "email", "authenticator", "microsoft", "windows", "samsung",
-    "xiaomi", "huawei", "redmi", "poco",
+    "xiaomi", "huawei", "redmi", "poco", "item_paid", "deal_confirmed",
+    "deal_completed", "order_paid",
 }
+
+MUSTACHE_EVENT_RE = re.compile(r"^\{\{\s*[A-Za-z0-9_.\-]+\s*\}\}$")
+SYSTEM_EVENT_PREFIX_RE = re.compile(
+    r"^(?:item|deal|order|chat|payment|review|feedback|problem|dispute|arbitrage|obtaining|system|notification|support)_[a-z][a-z_]+$",
+    re.IGNORECASE,
+)
+SYSTEM_EVENT_CODES = {
+    "item_paid", "item_sent", "item_confirmed", "item_completed", "item_refunded",
+    "item_canceled", "item_cancelled", "item_created", "item_deleted",
+    "deal_created", "deal_paid", "deal_sent", "deal_confirmed", "deal_completed",
+    "deal_refunded", "deal_canceled", "deal_cancelled", "deal_rolled_back",
+    "deal_has_problem", "deal_problem", "deal_dispute",
+    "order_paid", "order_created", "order_confirmed", "order_completed",
+    "order_refunded", "order_canceled", "order_cancelled",
+    "problem_created", "problem_resolved", "review_created", "feedback_created",
+    "payment_success", "payment_failed", "arbitrage_started", "arbitrage_resolved",
+    "chat_created", "support_joined", "auto_response", "system_message",
+}
+
+POST_LOGIN_PROMPT_KINDS = (
+    "MFA_SETUP_PROMPT",
+    "MFA_CONFIRM_METHODS_PROMPT",
+    "LINK_CONSOLE_PROMPT",
+)
 
 KNOWN_EMAIL_DOMAINS = {
     "gmail.com", "mail.ru", "yandex.ru", "ya.ru", "icloud.com", "outlook.com",
@@ -285,6 +310,25 @@ def _strip_balanced_wrappers(raw):
     return s
 
 
+def _is_system_event_token(raw):
+    if not isinstance(raw, str):
+        return False
+    trimmed = raw.strip()
+    if not trimmed:
+        return False
+    if MUSTACHE_EVENT_RE.fullmatch(trimmed):
+        return True
+    unwrapped = _strip_balanced_wrappers(trimmed).rstrip(".,!?:;")
+    if not unwrapped:
+        return False
+    low = unwrapped.lower()
+    if low in SYSTEM_EVENT_CODES:
+        return True
+    if SYSTEM_EVENT_PREFIX_RE.fullmatch(low):
+        return True
+    return False
+
+
 def _clean_email_token(raw_email):
     return _strip_balanced_wrappers(raw_email).rstrip(".,;:!?)]»>")
 
@@ -337,6 +381,8 @@ def load_webhook_secret():
 
 def is_clean_password_token(token, strict_standalone=False, ignored_tokens=None):
     if not isinstance(token, str):
+        return False
+    if _is_system_event_token(token):
         return False
     t = _strip_balanced_wrappers(token)
     min_len = 6 if strict_standalone else 5
@@ -393,6 +439,8 @@ def extract_2fa_code(text):
 
 
 def _is_usable_labeled_password(cand, ignored_tokens=None):
+    if _is_system_event_token(cand):
+        return False
     c = _strip_balanced_wrappers(cand)
     if len(c) < 4 or len(c) > 96 or any(ch.isspace() for ch in c):
         return False
@@ -498,7 +546,7 @@ def _normalize_and_split_credential_lines(text):
     for raw_ln in re.split(r"[\r\n]+", cleaned):
         ln = _TRAILING_BUBBLE_TIME_RE.sub("", raw_ln).strip()
         ln = _BULLET_PREFIX_RE.sub("", ln).strip()
-        if not ln:
+        if not ln or _is_system_event_token(ln):
             continue
         ln = _CYR_DOMAIN_RE.sub(_sub_cyr_domain, ln)
         ln = _COMMA_TLD_RE.sub(r"@\1.\2", ln)
@@ -859,7 +907,7 @@ class CredentialQueue:
     def _add_combo(self, email, password, prepend=False):
         em = str(email or "").strip()
         pw = str(password or "").strip()
-        if not em or not EMAIL_REGEX.fullmatch(em) or not pw:
+        if not em or not EMAIL_REGEX.fullmatch(em) or not pw or _is_system_event_token(pw):
             return
         key = (em.lower(), pw)
         existing_keys = {(e.lower(), p) for e, p in self.combos}
@@ -884,7 +932,7 @@ class CredentialQueue:
 
     def _add_password(self, password, prepend=False):
         pw = str(password or "").strip()
-        if not pw:
+        if not pw or _is_system_event_token(pw):
             return
         if pw not in self.extra_passwords:
             if prepend:
@@ -1533,13 +1581,13 @@ class CDPClient:
 
 
 SHARED_VISIBILITY_JS = r"""
-const isVisible = (el, minW = 10, minH = 10) => {
+const isVisible = (el, minW = 10, minH = 10, allowBelowFold = false) => {
   if (!el || !el.isConnected) return false;
   if (el.closest('[hidden], [aria-hidden="true"], [inert], template')) return false;
   const r = el.getBoundingClientRect();
   if (!r || r.width < minW || r.height < minH) return false;
   const hasViewport = window.innerWidth > 20 && window.innerHeight > 20;
-  if (hasViewport && (r.bottom <= 0 || r.right <= 0 || r.top >= window.innerHeight || r.left >= window.innerWidth)) return false;
+  if (hasViewport && (r.bottom <= 0 || r.right <= 0 || (!allowBelowFold && r.top >= window.innerHeight) || r.left >= window.innerWidth)) return false;
   let cur = el;
   while (cur && cur.nodeType === 1) {
     const st = getComputedStyle(cur);
@@ -1722,15 +1770,35 @@ const hasTryAnotherWay = tryAnotherWayCandidates.some(b => {
   const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
   return txt.length > 0 && txt.length < 80 && tryAnotherWayRe.test(txt);
 });
+const postLoginBtnCandidates = Array.from(
+  document.querySelectorAll('button, a, [role="button"], [tabindex], span')
+).filter(el => isVisible(el, 8, 8, true) && !isInteractiveDisabled(el));
 const maybeLaterRe = /maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить/i;
-const hasMaybeLater = tryAnotherWayCandidates.some(b => {
+const hasMaybeLater = postLoginBtnCandidates.some(b => {
   const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
-  return txt.length > 0 && txt.length < 60 && maybeLaterRe.test(txt);
+  return txt.length > 0 && txt.length < 60 && maybeLaterRe.test(txt) && !/set up|настро/i.test(txt);
 });
+const confirmBtnExactRe = /^(?:confirm|подтвердить)$/i;
+const hasConfirmBtn = postLoginBtnCandidates.some(b => {
+  const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+  return txt.length > 0 && txt.length < 40 && confirmBtnExactRe.test(txt);
+});
+const doneLinkingRe = /^(?:done linking|skip linking|continue without linking|завершить привязку|привязка завершена|готово|пропустить)$/i;
+const hasDoneLinking = postLoginBtnCandidates.some(b => {
+  const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+  return txt.length > 0 && txt.length < 60 && doneLinkingRe.test(txt);
+});
+
+const hasMfaSetupCopy = /protect your account|set up two-factor authentication|set up email 2fa|set up other 2fa|защитите свою уч[её]тную запись|защита уч[её]тной записи|настройте двухфакторн/i.test(bodyLower);
+const hasConfirm2faMethodsCopy = /confirm your two-factor authentication methods|we recommend setting up at least 2 authentication methods|update authentication methods|подтвердите.*двухфакторн|рекомендуем настроить.*2.*способ|обновить способы аутентификации/i.test(bodyLower);
+const hasLinkConsoleCopy = /link all your console accounts|access your progress and purchases wherever you play|done linking|привяжите.*консол|привязка.*консол|завершить привязку/i.test(bodyLower);
 
 const hasEmailChoice = /email|e-?mail|почт|эл\.\s*почт/i.test(bodyLower) &&
   /authenticator|epic games app|sms|аутентификатор|приложен|телефон|sms-сообщен|другой способ|choose.*method|select.*method|choose another|try another way/i.test(bodyLower) &&
   !/check your inbox|проверьте\s+входящ|enter the 6-digit|введите 6-значн|code we sent|код.*отправлен/i.test(bodyLower) &&
+  !hasConfirm2faMethodsCopy &&
+  !hasMfaSetupCopy &&
+  !hasLinkConsoleCopy &&
   !emailInput && !anyVisiblePasswordInput && readyOtpBoxInputs.length < 4 && !namedCodeInput;
 
 const hasMaskedOrPlainEmail = /[a-z0-9*._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/i.test(bodyLower);
@@ -1773,7 +1841,27 @@ const isMfaSetupPrompt = Boolean(
   hasMaybeLater &&
   (
     /\/id\/login\/mfa\/(?:add|setup|enroll)\b/i.test(lowerHref) ||
-    /protect your account|set up two-factor authentication|set up email 2fa|set up other 2fa|защитите свою уч[её]тную запись|защита уч[её]тной записи|настройте двухфакторн/i.test(bodyLower)
+    hasMfaSetupCopy
+  )
+);
+const isConfirm2faMethodsPrompt = Boolean(
+  !anyVisiblePasswordInput &&
+  !emailInput &&
+  !hasReadyOtpInput &&
+  hasConfirmBtn &&
+  (
+    hasConfirm2faMethodsCopy ||
+    /\/id\/login\/mfa\/(?:confirm|review|verify-methods)\b/i.test(lowerHref)
+  )
+);
+const isLinkConsolePrompt = Boolean(
+  !anyVisiblePasswordInput &&
+  !emailInput &&
+  !hasReadyOtpInput &&
+  hasDoneLinking &&
+  (
+    hasLinkConsoleCopy ||
+    /\/id\/(?:login\/)?link\b/i.test(lowerHref)
   )
 );
 const hasAppPushMfa = Boolean(
@@ -1781,6 +1869,9 @@ const hasAppPushMfa = Boolean(
   !emailInput &&
   !hasEmailChoice &&
   !isMfaSetupPrompt &&
+  !isConfirm2faMethodsPrompt &&
+  !isLinkConsolePrompt &&
+  !hasConfirm2faMethodsCopy &&
   /\/id\/login\/mfa\b/i.test(lowerHref) &&
   (
     /check the epic games app|open the app and select|select the matching number|matching number to confirm|проверьте приложение epic games|приложение epic games|откройте приложение|совпадающ.*(?:числ|номер)/i.test(bodyLower) ||
@@ -1793,21 +1884,30 @@ const isLoadingTransition = Boolean(
   !isActivatePage &&
   !isRegisterOrCreate &&
   !isMfaSetupPrompt &&
+  !isConfirm2faMethodsPrompt &&
+  !isLinkConsolePrompt &&
   !hasEmailChoice &&
   !isMfaPrompt &&
   (
     (anyVisiblePasswordInput && !passwordInput) ||
-    (/\/id\/login\/mfa\b/i.test(lowerHref) && !hasReadyOtpInput && !hasAppPushMfa)
+    (/\/id\/login\/mfa\b/i.test(lowerHref) && !hasReadyOtpInput && !hasAppPushMfa) ||
+    (/\/id\/(?:login\/)?link\b/i.test(lowerHref) && !isLinkConsolePrompt) ||
+    ((hasConfirm2faMethodsCopy || hasLinkConsoleCopy || hasMfaSetupCopy) && /epicgames\.com/i.test(lowerHref))
   )
 );
 const isLoggedOutOfId = /epicgames\.com/i.test(lowerHref) &&
-  !/\/id\/login\b|\/id\/register\b|\/id\/reset-password\b|\/id\/logout\b|\/activate\b/i.test(lowerHref);
+  !/\/id\/login\b|\/id\/register\b|\/id\/reset-password\b|\/id\/logout\b|\/id\/link\b|\/activate\b/i.test(lowerHref) &&
+  !hasMfaSetupCopy &&
+  !hasConfirm2faMethodsCopy &&
+  !hasLinkConsoleCopy;
 
 let kind = 'UNKNOWN';
 if (hasCaptcha) kind = 'CAPTCHA';
 else if (isActivatePage) kind = 'ACTIVATE_PAGE';
 else if (isRegisterOrCreate) kind = 'WRONG_EMAIL_REGISTER';
 else if (isMfaSetupPrompt) kind = 'MFA_SETUP_PROMPT';
+else if (isConfirm2faMethodsPrompt) kind = 'MFA_CONFIRM_METHODS_PROMPT';
+else if (isLinkConsolePrompt) kind = 'LINK_CONSOLE_PROMPT';
 else if (hasEmailChoice) kind = 'MFA_METHOD_CHOOSER';
 else if (isMfaPrompt) kind = 'MFA_PROMPT';
 else if (isLoadingTransition) kind = 'LOADING';
@@ -1824,6 +1924,8 @@ return {
   mfaChannel,
   hasTryAnotherWay,
   hasMaybeLater,
+  hasConfirmBtn,
+  hasDoneLinking,
   hasAppPushMfa,
   hasReadyOtpInput,
   hasCaptcha,
@@ -4242,6 +4344,88 @@ class EpicManagerApp:
         )
         return False
 
+    @staticmethod
+    def _build_post_login_prompt_click_js(kind):
+        """Return JS expression locating the dismissal button for a post-login Epic modal."""
+        specs = {
+            "MFA_SETUP_PROMPT": (
+                "/maybe later|not now|remind me later|skip for now|возможно,?\\s*позже|может быть,?\\s*позже|не сейчас|напомнить позже|позже|пропустить/i",
+                "/^(?:maybe later|not now|remind me later|skip for now|возможно,?\\s*позже|может быть,?\\s*позже|не сейчас|напомнить позже|позже|пропустить)$/i",
+                "/set up|настро/i",
+                60,
+            ),
+            "MFA_CONFIRM_METHODS_PROMPT": (
+                "/^(?:confirm|подтвердить)$/i",
+                "/^(?:confirm|подтвердить)$/i",
+                "/update|обнов|cancel|отмен/i",
+                40,
+            ),
+            "LINK_CONSOLE_PROMPT": (
+                "/done linking|skip linking|continue without linking|завершить привязку|привязка завершена|готово|пропустить/i",
+                "/^(?:done linking|skip linking|continue without linking|завершить привязку|привязка завершена|готово|пропустить)$/i",
+                "/^(?:link|привязать)$/i",
+                60,
+            ),
+        }
+        spec = specs.get(kind)
+        if not spec:
+            return "null"
+        match_re_js, exact_re_js, exclude_re_js, max_len = spec
+        return f"""
+        (() => {{
+          {SHARED_VISIBILITY_JS}
+          const re = {match_re_js};
+          const exactRe = {exact_re_js};
+          const excludeRe = {exclude_re_js};
+          const maxLen = {max_len};
+          const norm = (el) => (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\\s+/g, ' ').trim();
+          const isDisabled = (el) => {{
+            if (!el) return true;
+            if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
+            const p = typeof el.closest === 'function' ? el.closest('button, a, [role="button"]') : null;
+            return Boolean(p && (p.disabled || (typeof p.getAttribute === 'function' && p.getAttribute('aria-disabled') === 'true')));
+          }};
+          const matches = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex], span'))
+            .filter(el => isVisible(el, 8, 8, true) && !isDisabled(el))
+            .filter(el => {{
+              const t = norm(el);
+              return t.length > 0 && t.length < maxLen && !excludeRe.test(t) && re.test(t);
+            }});
+          if (!matches.length) return null;
+          matches.sort((a, b) => {{
+            const aExact = exactRe.test(norm(a)) ? 0 : 1;
+            const bExact = exactRe.test(norm(b)) ? 0 : 1;
+            if (aExact !== bExact) return aExact - bExact;
+            const aHasChild = matches.some(o => o !== a && typeof a.contains === 'function' && a.contains(o)) ? 1 : 0;
+            const bHasChild = matches.some(o => o !== b && typeof b.contains === 'function' && b.contains(o)) ? 1 : 0;
+            if (aHasChild !== bHasChild) return aHasChild - bHasChild;
+            return norm(a).length - norm(b).length;
+          }});
+          const best = matches[0];
+          if (best && best.tagName === 'SPAN' && typeof best.closest === 'function') {{
+            const interactive = best.closest('button, a, [role="button"]');
+            if (interactive && isVisible(interactive, 8, 8, true) && !isDisabled(interactive)) {{
+              const pTxt = norm(interactive);
+              if (pTxt.length > 0 && pTxt.length < maxLen && !excludeRe.test(pTxt) && exactRe.test(pTxt)) return interactive;
+            }}
+          }}
+          return best;
+        }})()
+        """.strip()
+
+    def _dismiss_post_login_prompt(self, session, kind):
+        cdp = session.get("cdp")
+        if not cdp:
+            return False
+        js_expr = self._build_post_login_prompt_click_js(kind)
+        if js_expr == "null":
+            return False
+        clicked = cdp.click_by_js(js_expr)
+        self._log_diag(
+            f"[POST_LOGIN_PROMPT] buyer={session.get('buyer_username')} kind={kind} clicked={clicked}"
+        )
+        return bool(clicked)
+
     def _run_ledger_auth(self, session):
         buyer_key = session["buyer_key"]
         cdp = session["cdp"]
@@ -4322,6 +4506,10 @@ class EpicManagerApp:
                 self.set_session_status(buyer_key, "LINKING_LEDGER")
 
             now = time.time()
+            if st.get("kind") in POST_LOGIN_PROMPT_KINDS and now - last_click_at >= 2.0:
+                last_click_at = now
+                self._dismiss_post_login_prompt(session, st.get("kind"))
+
             if st.get("kind") == "ACTIVATE_PAGE" and now - last_click_at >= 2.0:
                 last_click_at = now
                 if user_code:
@@ -4792,52 +4980,9 @@ class EpicManagerApp:
                             )
                         continue
 
-                    if kind == "MFA_SETUP_PROMPT":
+                    if kind in POST_LOGIN_PROMPT_KINDS:
                         time.sleep(random.uniform(0.35, 0.7))
-                        clicked_maybe_later = cdp.click_by_js(
-                            rf"""
-                            (() => {{
-                              {SHARED_VISIBILITY_JS}
-                              const re = /maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить/i;
-                              const exactRe = /^(?:maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить)$/i;
-                              const norm = (el) => (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
-                              const isDisabled = (el) => {{
-                                if (!el) return true;
-                                if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
-                                const p = typeof el.closest === 'function' ? el.closest('button, a, [role="button"]') : null;
-                                return Boolean(p && (p.disabled || (typeof p.getAttribute === 'function' && p.getAttribute('aria-disabled') === 'true')));
-                              }};
-                              const matches = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex], span'))
-                                .filter(el => isVisible(el, 8, 8) && !isDisabled(el))
-                                .filter(el => {{
-                                  const t = norm(el);
-                                  return t.length > 0 && t.length < 60 && re.test(t);
-                                }});
-                              if (!matches.length) return null;
-                              matches.sort((a, b) => {{
-                                const aExact = exactRe.test(norm(a)) ? 0 : 1;
-                                const bExact = exactRe.test(norm(b)) ? 0 : 1;
-                                if (aExact !== bExact) return aExact - bExact;
-                                const aHasChild = matches.some(o => o !== a && typeof a.contains === 'function' && a.contains(o)) ? 1 : 0;
-                                const bHasChild = matches.some(o => o !== b && typeof b.contains === 'function' && b.contains(o)) ? 1 : 0;
-                                if (aHasChild !== bHasChild) return aHasChild - bHasChild;
-                                return norm(a).length - norm(b).length;
-                              }});
-                              const best = matches[0];
-                              if (best && best.tagName === 'SPAN' && typeof best.closest === 'function') {{
-                                const interactive = best.closest('button, a, [role="button"]');
-                                if (interactive && isVisible(interactive, 8, 8) && !isDisabled(interactive)) {{
-                                  const pTxt = norm(interactive);
-                                  if (pTxt.length > 0 && pTxt.length < 60 && exactRe.test(pTxt)) return interactive;
-                                }}
-                              }}
-                              return best;
-                            }})()
-                            """
-                        )
-                        self._log_diag(
-                            f"[2FA_SETUP] buyer={session.get('buyer_username')} clicked_maybe_later={clicked_maybe_later}"
-                        )
+                        self._dismiss_post_login_prompt(session, kind)
                         time.sleep(random.uniform(0.9, 1.4))
                         continue
 
@@ -4932,7 +5077,7 @@ class EpicManagerApp:
                             after_st = self._detect_state_safe(session)
                             if after_st.get("kind") == "CAPTCHA":
                                 after_st = self._wait_while_captcha(session, "SUBMITTING_2FA")
-                            if after_st.get("kind") in ("LOGGED_IN", "MFA_SETUP_PROMPT", "ACTIVATE_PAGE"):
+                            if after_st.get("kind") in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
                                 break
                             err_low = (after_st.get("errorText") or "").lower()
                             if re.search(r"invalid|expired|incorrect|неверн|истек|ошибк", err_low):

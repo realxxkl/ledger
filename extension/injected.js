@@ -71,7 +71,8 @@
     'google', 'apple', 'yandex', 'rambler', 'outlook', 'icloud', 'gmail', 'mail',
     'telegram', 'discord', 'support', 'admin', 'moderator', 'account', 'login',
     'password', 'email', 'authenticator', 'microsoft', 'windows', 'samsung',
-    'xiaomi', 'huawei', 'redmi', 'poco'
+    'xiaomi', 'huawei', 'redmi', 'poco', 'item_paid', 'deal_confirmed',
+    'deal_completed', 'order_paid'
   ]);
   const EPIC_KNOWN_EMAIL_DOMAINS = new Set([
     'gmail.com', 'mail.ru', 'yandex.ru', 'ya.ru', 'icloud.com', 'outlook.com',
@@ -93,6 +94,20 @@
   const EPIC_EMAIL_LABEL_WORDS_SRC = '(?:почт[аы]?|майл|мэйл|меил|мэил|мыло|е-?м[еэ]йл|и-?м[еэ]йл|e-?mail|mail|логин|лог|login)';
   const EPIC_PASS_LABEL_WORDS_SRC = '(?:парол[ьяи]?|пасс?ворд|pass(?:word)?|pwd|пасс+|пас|parol)';
   const EPIC_PASS_PREPOSITION_SRC = '(?:\\s+(?:от|для|for)\\s+(?:почт[аы]?|майл[а]?|акк(?:аунт)?[а]?|эпик[а]?|e-?mail|mail|epic))?';
+  const EPIC_MUSTACHE_EVENT_RE = /^\{\{\s*[A-Za-z0-9_.\-]+\s*\}\}$/;
+  const EPIC_SYSTEM_EVENT_PREFIX_RE = /^(?:item|deal|order|chat|payment|review|feedback|problem|dispute|arbitrage|obtaining|system|notification|support)_[a-z][a-z_]+$/i;
+  const EPIC_SYSTEM_EVENT_CODES = new Set([
+    'item_paid', 'item_sent', 'item_confirmed', 'item_completed', 'item_refunded',
+    'item_canceled', 'item_cancelled', 'item_created', 'item_deleted',
+    'deal_created', 'deal_paid', 'deal_sent', 'deal_confirmed', 'deal_completed',
+    'deal_refunded', 'deal_canceled', 'deal_cancelled', 'deal_rolled_back',
+    'deal_has_problem', 'deal_problem', 'deal_dispute',
+    'order_paid', 'order_created', 'order_confirmed', 'order_completed',
+    'order_refunded', 'order_canceled', 'order_cancelled',
+    'problem_created', 'problem_resolved', 'review_created', 'feedback_created',
+    'payment_success', 'payment_failed', 'arbitrage_started', 'arbitrage_resolved',
+    'chat_created', 'support_joined', 'auto_response', 'system_message'
+  ]);
   const EPIC_BOT_SELF_MESSAGES = [
     'Неверная почта. Пожалуйста',
     'Неверный пароль. Пожалуйста',
@@ -606,9 +621,17 @@
     const sender = resolveNode(msgObj.user || msgObj.sender || msgObj.author || msgObj.from, cache);
     const senderId = sender?.id || msgObj.userId || msgObj.senderId || msgObj.authorId || null;
     const senderUsername = sender?.username || sender?.name || msgObj.senderUsername || null;
+    const isSystemFlagged =
+      msgObj?.isSystem === true ||
+      msgObj?.isAutoResponse === true ||
+      /^(?:SYSTEM|SERVICE)$/i.test(String(msgObj?.type || ''));
 
-    if (senderUsername && !isFromSelfIdentity(senderId, senderUsername, msgObj, text)) {
+    if (!isSystemFlagged && senderUsername && !isFromSelfIdentity(senderId, senderUsername, msgObj, text)) {
       recordChatMapping(senderUsername, chatId);
+    }
+
+    if (isSystemFlagged || isPlayerokSystemEventTokenJs(text)) {
+      return;
     }
 
     const isSelf = isFromSelfIdentity(senderId, senderUsername, msgObj, text);
@@ -3325,6 +3348,19 @@
     return s;
   }
 
+  function isPlayerokSystemEventTokenJs(raw) {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    if (EPIC_MUSTACHE_EVENT_RE.test(trimmed)) return true;
+    const unwrapped = stripBalancedWrappersJs(trimmed).replace(/[.,!?:;]+$/, '');
+    if (!unwrapped) return false;
+    const low = unwrapped.toLowerCase();
+    if (EPIC_SYSTEM_EVENT_CODES.has(low)) return true;
+    if (EPIC_SYSTEM_EVENT_PREFIX_RE.test(low)) return true;
+    return false;
+  }
+
   function isValidBuyerEmailJs(rawEmail) {
     const em = cleanEmailTokenJs(rawEmail);
     if (!em || !new RegExp(`^${EPIC_QUEUE_EMAIL_RE.source}$`, 'i').test(em)) return false;
@@ -3363,6 +3399,7 @@
   }
 
   function isUsableLabeledPasswordJs(cand, ignoredSet = null) {
+    if (isPlayerokSystemEventTokenJs(cand)) return false;
     const c = stripBalancedWrappersJs(cand);
     if (c.length < 4 || c.length > 96 || /\s/.test(c)) return false;
     if (new RegExp(`^${EPIC_QUEUE_EMAIL_RE.source}$`, 'i').test(c)) return false;
@@ -3378,6 +3415,7 @@
 
   function isCleanPasswordTokenJs(token, strictStandalone = false, ignoredTokens = null) {
     if (typeof token !== 'string') return false;
+    if (isPlayerokSystemEventTokenJs(token)) return false;
     const t = stripBalancedWrappersJs(token);
     const minLen = strictStandalone ? 6 : 5;
     if (t.length < minLen || t.length > 96 || /\s/.test(t)) return false;
@@ -3463,7 +3501,7 @@
           .replace(/\s+\d{1,2}:\d{2}(?::\d{2})?$/, '')
           .replace(/^(?:[-•*–—>→]+|\d+[.)])\s+(?=\S)/, '')
           .trim();
-        if (!ln) continue;
+        if (!ln || isPlayerokSystemEventTokenJs(ln)) continue;
         ln = ln.replace(cyrDomainRe, (full, local, dom) => {
           const mapped = dom.replace(/[аеосрхукмтАЕОСРХУКМТ]/g, (ch) => EPIC_CYR_TO_LAT_DOMAIN_MAP[ch] || ch);
           return EPIC_KNOWN_EMAIL_DOMAINS.has(mapped.toLowerCase()) ? `${local}@${mapped}` : full;
@@ -4432,6 +4470,7 @@
       for (const line of String(rawChunk).split(/[\r\n]+/)) {
         const clean = line.trim();
         if (!clean || UI_BUTTON_NOISE_RE.test(clean)) continue;
+        if (isPlayerokSystemEventTokenJs(clean)) continue;
         if (EPIC_BOT_SELF_MESSAGES.some((prefix) => clean.startsWith(prefix))) continue;
         if (EPIC_QUEUE_TIME_RE.test(clean) || EPIC_QUEUE_DATE_RE.test(clean)) continue;
         if (buyerLow && clean.toLowerCase() === buyerLow) continue;
