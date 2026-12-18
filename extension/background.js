@@ -37,6 +37,35 @@ let autoAuthEnabledCache = false;
 let lastAutoAuthOrderPollAt = 0;
 let activeEpicBuyersList = [];
 let autoAuthSerialChain = Promise.resolve();
+let lastEpicManagerOnline = false;
+let lastPublishedEpicStatusKey = '';
+
+function publishEpicManagerStatus(online, activeBuyers = []) {
+  const isOnline = Boolean(online);
+  lastEpicManagerOnline = isOnline;
+  if (!chrome.storage?.local) return;
+  const compactBuyers = isOnline && Array.isArray(activeBuyers)
+    ? activeBuyers
+        .filter((b) => b && (b.buyer || b.buyerUsername || b.chatId))
+        .map((b) => ({
+          buyer: b.buyer || null,
+          buyerUsername: b.buyerUsername || b.buyer || null,
+          state: b.state || 'MANUAL',
+          chatId: b.chatId || null,
+          dealId: b.dealId || null
+        }))
+    : [];
+  const sig = `${isOnline ? 1 : 0}|${JSON.stringify(compactBuyers)}`;
+  if (sig === lastPublishedEpicStatusKey) return;
+  lastPublishedEpicStatusKey = sig;
+  chrome.storage.local.set({
+    epicManagerStatus: {
+      online: isOnline,
+      updatedAt: Date.now(),
+      activeBuyers: compactBuyers
+    }
+  }).catch(() => {});
+}
 
 const BG_BOT_SELF_PREFIXES = [
   'Неверная почта. Пожалуйста',
@@ -252,6 +281,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
     return true;
   }
+  if (message?.type === 'GET_EPIC_BRIDGE_STATUS') {
+    syncEpicWatchAndPoll(true)
+      .then(() => {
+        sendResponse({
+          ok: true,
+          online: lastEpicManagerOnline,
+          autoAuthEnabled: autoAuthEnabledCache,
+          activeBuyers: activeEpicBuyersList
+        });
+      })
+      .catch(() => {
+        sendResponse({
+          ok: true,
+          online: lastEpicManagerOnline,
+          autoAuthEnabled: autoAuthEnabledCache,
+          activeBuyers: activeEpicBuyersList
+        });
+      });
+    return true;
+  }
   if (message?.type === 'PLAYEROK_LIVE_CHAT_MESSAGE') {
     forwardLiveChatMessageToEpicManager(message.message)
       .then(sendResponse)
@@ -408,6 +457,7 @@ async function setAutoAuthEnabled(enabled, options = {}) {
   autoAuthEnabledCache = next;
   if (chrome.storage?.local) {
     if (next) {
+      autoAuthAttempts.clear();
       const stored = await chrome.storage.local.get(['loggedDeals', 'autoAuthKnownDeals']);
       const known =
         stored.autoAuthKnownDeals && typeof stored.autoAuthKnownDeals === 'object'
@@ -1409,12 +1459,14 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
       activeEpicBuyersCount = 0;
       activeEpicBuyersList = [];
       hasPendingEpicWork = false;
+      publishEpicManagerStatus(false, []);
       updateEpicWatchInterval();
       return;
     }
 
     activeEpicBuyersList = Array.isArray(health.data.activeBuyers) ? health.data.activeBuyers : [];
     activeEpicBuyersCount = activeEpicBuyersList.length;
+    publishEpicManagerStatus(true, activeEpicBuyersList);
 
     if (typeof health.data.pendingAutoAuth === 'boolean') {
       await setAutoAuthEnabled(health.data.pendingAutoAuth, { fromManager: true });

@@ -445,75 +445,391 @@
     }
   });
 
+  let latestEpicManagerStatus = { online: false, activeBuyers: [] };
+  let manualAuthChatId = null;
+  let manualAuthActionAt = 0;
+
+  function safeSendRuntimeMessage(payload, callback) {
+    try {
+      if (!chrome?.runtime?.id) {
+        if (typeof callback === 'function') callback({ error: 'Extension updated — reload tab' });
+        return;
+      }
+      chrome.runtime.sendMessage(payload, (res) => {
+        if (chrome.runtime.lastError) {
+          if (typeof callback === 'function') callback({ error: chrome.runtime.lastError.message });
+          return;
+        }
+        if (typeof callback === 'function') callback(res);
+      });
+    } catch {
+      if (typeof callback === 'function') callback({ error: 'Extension updated — reload tab' });
+    }
+  }
+
+  function ensureBridgeNativeStyles() {
+    if (document.getElementById('pk-bridge-native-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'pk-bridge-native-styles';
+    style.textContent = `
+      #pk-sync-bar {
+        position: fixed;
+        bottom: 16px;
+        left: 16px;
+        z-index: 999999;
+        width: 276px;
+        background: rgba(24, 27, 35, 0.96);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        color: #f3f4f6;
+        padding: 10px 12px;
+        border-radius: 14px;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+        font-family: inherit;
+        font-size: 12px;
+        box-sizing: border-box;
+      }
+      #pk-sync-bar * {
+        box-sizing: border-box;
+      }
+      #pk-sync-bar .pk-bar-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      #pk-sync-bar .pk-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-weight: 700;
+        font-size: 12.5px;
+        color: #f3f4f6;
+        letter-spacing: -0.01em;
+      }
+      #pk-sync-bar .pk-brand-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 9999px;
+        background: #2b6ff7;
+        box-shadow: 0 0 8px rgba(43, 111, 247, 0.65);
+        flex-shrink: 0;
+      }
+      #pk-sync-bar .pk-head-right {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      #pk-epic-pill {
+        font-size: 10.5px;
+        font-weight: 600;
+        padding: 2px 7px;
+        border-radius: 9999px;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        background: rgba(255, 255, 255, 0.05);
+        color: #8b93a7;
+        line-height: 1.3;
+        white-space: nowrap;
+      }
+      #pk-epic-pill.pk-online {
+        color: #22c55e;
+        background: rgba(34, 197, 94, 0.12);
+        border-color: rgba(34, 197, 94, 0.28);
+      }
+      #pk-sync-collapse-btn {
+        width: 22px;
+        height: 22px;
+        border-radius: 7px;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        background: #242834;
+        color: #9ca3af;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 11px;
+        line-height: 1;
+        padding: 0;
+        transition: background 0.15s ease, color 0.15s ease;
+      }
+      #pk-sync-collapse-btn:hover {
+        background: #2f3545;
+        color: #f3f4f6;
+      }
+      #pk-sync-bar.pk-collapsed #pk-sync-body {
+        display: none;
+      }
+      #pk-sync-bar .pk-bar-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        border-top: 1px solid rgba(255, 255, 255, 0.07);
+        padding-top: 7px;
+        margin-top: 7px;
+      }
+      #pk-sync-bar .pk-status {
+        font-size: 11.5px;
+        font-weight: 500;
+        color: #8b93a7;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+        flex: 1;
+      }
+      #pk-sync-bar .pk-btn {
+        height: 26px;
+        padding: 0 10px;
+        border-radius: 8px;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        background: #252936;
+        color: #e5e7eb;
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 600;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+      }
+      #pk-sync-bar .pk-btn:hover:not(:disabled) {
+        background: #2f3545;
+        border-color: rgba(255, 255, 255, 0.16);
+      }
+      #pk-sync-bar .pk-btn-primary {
+        background: #2b6ff7;
+        border-color: transparent;
+        color: #ffffff;
+      }
+      #pk-sync-bar .pk-btn-primary:hover:not(:disabled) {
+        background: #3b7cff;
+      }
+      #pk-sync-bar .pk-btn:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      #pk-autoauth-btn.pk-switch {
+        width: 38px;
+        height: 22px;
+        border-radius: 9999px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: #2a2f3d;
+        position: relative;
+        cursor: pointer;
+        padding: 0;
+        flex-shrink: 0;
+        transition: background 0.18s ease, border-color 0.18s ease;
+      }
+      #pk-autoauth-btn.pk-switch.pk-on {
+        background: #2b6ff7;
+        border-color: #2b6ff7;
+      }
+      #pk-autoauth-btn .pk-switch-thumb {
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 9999px;
+        background: #cbd5e1;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+        transition: transform 0.18s ease, background 0.18s ease;
+      }
+      #pk-autoauth-btn.pk-switch.pk-on .pk-switch-thumb {
+        transform: translateX(16px);
+        background: #ffffff;
+      }
+      #pk-auth-btn-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        margin-left: 10px;
+        vertical-align: middle;
+        flex-shrink: 0;
+      }
+      #pk-auth-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 30px;
+        padding: 0 12px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        background: #2b6ff7;
+        color: #ffffff;
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+        line-height: 1;
+        white-space: nowrap;
+        cursor: pointer;
+        box-shadow: 0 2px 8px rgba(43, 111, 247, 0.28);
+        transition: background 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+      }
+      #pk-auth-btn:hover:not(:disabled) {
+        background: #3b7cff;
+      }
+      #pk-auth-btn:active:not(:disabled) {
+        transform: scale(0.98);
+      }
+      #pk-auth-btn:disabled {
+        opacity: 0.72;
+        cursor: wait;
+      }
+      #pk-auth-status {
+        display: none;
+        align-items: center;
+        font-size: 11.5px;
+        font-weight: 600;
+        padding: 3px 9px;
+        border-radius: 9999px;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        color: #9ca3af;
+        white-space: nowrap;
+        line-height: 1.3;
+      }
+      #pk-bridge-toast {
+        position: fixed;
+        bottom: 16px;
+        right: 16px;
+        z-index: 999999;
+        background: rgba(24, 27, 35, 0.96);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        color: #f3f4f6;
+        padding: 13px 15px;
+        border-radius: 14px;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+        font-family: inherit;
+        font-size: 13px;
+        max-width: 310px;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function renderEpicManagerPill(online) {
+    const pill = document.getElementById('pk-epic-pill');
+    if (!pill) return;
+    const isOnline = Boolean(online);
+    pill.textContent = isOnline ? 'Epic ON' : 'Epic OFF';
+    pill.classList.toggle('pk-online', isOnline);
+  }
+
   function mountSyncWidget() {
     if (document.getElementById('pk-sync-bar')) return;
+    ensureBridgeNativeStyles();
     const bar = document.createElement('div');
     bar.id = 'pk-sync-bar';
-    bar.style.cssText = 'position:fixed;bottom:16px;left:16px;z-index:999999;background:rgba(15,23,42,0.95);backdrop-filter:blur(8px);color:#f8fafc;padding:10px 14px;border-radius:10px;border:1px solid #3c80fe;box-shadow:0 8px 24px rgba(0,0,0,0.6);font-family:sans-serif;font-size:12px;display:flex;flex-direction:column;gap:8px;min-width:250px;';
     bar.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-        <span id="pk-offers-status" style="color:#10b981;font-weight:600;">Offers: Ready</span>
-        <button id="pk-sync-offers-btn" style="background:#10b981;color:#fff;border:none;padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;">
-          Sync Offers
-        </button>
+      <div class="pk-bar-head">
+        <div class="pk-brand">
+          <span class="pk-brand-dot"></span>
+          <span>PlayerOK Bridge</span>
+        </div>
+        <div class="pk-head-right">
+          <span id="pk-epic-pill">Epic OFF</span>
+          <button id="pk-sync-collapse-btn" type="button" title="Collapse / Expand">▾</button>
+        </div>
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid rgba(255,255,255,0.12);padding-top:6px;">
-        <span id="pk-sync-status" style="color:#94a3b8;font-weight:500;">Orders: Ready</span>
-        <button id="pk-sync-btn" style="background:#3c80fe;color:#fff;border:none;padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;">
-          Sync Orders
-        </button>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid rgba(255,255,255,0.12);padding-top:6px;">
-        <span id="pk-cookies-status" style="color:#a7f3d0;font-weight:500;">Cookies: Auto-sync ON</span>
-        <button id="pk-sync-cookies-btn" style="background:#8b5cf6;color:#fff;border:none;padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;">
-          Sync Cookies
-        </button>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid rgba(255,255,255,0.12);padding-top:6px;">
-        <span id="pk-autoauth-status" style="color:#94a3b8;font-weight:500;">Auto-Auth: OFF</span>
-        <button id="pk-autoauth-btn" style="background:#475569;color:#fff;border:none;padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;">
-          Turn ON
-        </button>
+      <div id="pk-sync-body">
+        <div class="pk-bar-row">
+          <span id="pk-offers-status" class="pk-status" style="color:#22c55e;">Offers · Ready</span>
+          <button id="pk-sync-offers-btn" type="button" class="pk-btn">Offers</button>
+        </div>
+        <div class="pk-bar-row">
+          <span id="pk-sync-status" class="pk-status">Orders · Ready</span>
+          <button id="pk-sync-btn" type="button" class="pk-btn pk-btn-primary">Sync Orders</button>
+        </div>
+        <div class="pk-bar-row">
+          <span id="pk-cookies-status" class="pk-status" style="color:#9ca3af;">Cookies · Auto ON</span>
+          <button id="pk-sync-cookies-btn" type="button" class="pk-btn">Cookies</button>
+        </div>
+        <div class="pk-bar-row">
+          <span id="pk-autoauth-status" class="pk-status">Auto-Auth · OFF</span>
+          <button id="pk-autoauth-btn" type="button" role="switch" aria-checked="false" class="pk-switch" title="Auto-Auth OFF (click to turn on)">
+            <span class="pk-switch-thumb"></span>
+          </button>
+        </div>
       </div>
     `;
     document.body.appendChild(bar);
+
+    function applyCollapsedState(collapsed) {
+      const isCollapsed = Boolean(collapsed);
+      bar.classList.toggle('pk-collapsed', isCollapsed);
+      const toggleBtn = document.getElementById('pk-sync-collapse-btn');
+      if (toggleBtn) toggleBtn.textContent = isCollapsed ? '▸' : '▾';
+    }
+
+    document.getElementById('pk-sync-collapse-btn').onclick = () => {
+      const next = !bar.classList.contains('pk-collapsed');
+      applyCollapsedState(next);
+      chrome.storage?.local?.set({ pkSyncBarCollapsed: next }).catch?.(() => {});
+    };
 
     function renderAutoAuthState(enabled) {
       const statusEl = document.getElementById('pk-autoauth-status');
       const btn = document.getElementById('pk-autoauth-btn');
       if (!statusEl || !btn) return;
-      statusEl.innerText = enabled ? 'Auto-Auth: ON (new orders)' : 'Auto-Auth: OFF';
-      statusEl.style.color = enabled ? '#10b981' : '#94a3b8';
-      btn.innerText = enabled ? 'Turn OFF' : 'Turn ON';
-      btn.style.background = enabled ? '#dc2626' : '#475569';
+      statusEl.innerText = enabled ? 'Auto-Auth · ON' : 'Auto-Auth · OFF';
+      statusEl.style.color = enabled ? '#22c55e' : '#8b93a7';
+      btn.setAttribute('aria-checked', enabled ? 'true' : 'false');
+      btn.classList.toggle('pk-on', Boolean(enabled));
+      btn.title = enabled ? 'Auto-Auth ON (click to turn off)' : 'Auto-Auth OFF (click to turn on)';
     }
 
     if (chrome.storage?.local) {
-      chrome.storage.local.get('autoAuthEnabled', (stored) => {
+      chrome.storage.local.get(['autoAuthEnabled', 'pkSyncBarCollapsed', 'epicManagerStatus'], (stored) => {
         renderAutoAuthState(Boolean(stored?.autoAuthEnabled));
+        applyCollapsedState(Boolean(stored?.pkSyncBarCollapsed));
+        if (stored?.epicManagerStatus) {
+          latestEpicManagerStatus = stored.epicManagerStatus;
+          renderEpicManagerPill(stored.epicManagerStatus.online);
+          refreshInlineAuthStatusFromManager();
+        }
       });
       chrome.storage.onChanged?.addListener((changes, areaName) => {
-        if (areaName === 'local' && changes?.autoAuthEnabled) {
+        if (areaName !== 'local') return;
+        if (changes?.autoAuthEnabled) {
           renderAutoAuthState(Boolean(changes.autoAuthEnabled.newValue));
+        }
+        if (changes?.epicManagerStatus) {
+          latestEpicManagerStatus = changes.epicManagerStatus.newValue || { online: false, activeBuyers: [] };
+          renderEpicManagerPill(latestEpicManagerStatus.online);
+          refreshInlineAuthStatusFromManager();
         }
       });
       document.getElementById('pk-autoauth-btn').onclick = () => {
         chrome.storage.local.get('autoAuthEnabled', (stored) => {
           const next = !stored?.autoAuthEnabled;
-          chrome.runtime.sendMessage({ type: 'SET_AUTO_AUTH', enabled: next }, (res) => {
-            if (chrome.runtime.lastError) return;
+          safeSendRuntimeMessage({ type: 'SET_AUTO_AUTH', enabled: next }, (res) => {
             if (res?.ok) renderAutoAuthState(Boolean(res.enabled));
           });
         });
       };
     }
 
+    safeSendRuntimeMessage({ type: 'GET_EPIC_BRIDGE_STATUS' }, (res) => {
+      if (res?.ok) {
+        latestEpicManagerStatus = { online: Boolean(res.online), activeBuyers: res.activeBuyers || [] };
+        renderEpicManagerPill(res.online);
+        if (typeof res.autoAuthEnabled === 'boolean') {
+          renderAutoAuthState(res.autoAuthEnabled);
+        }
+        refreshInlineAuthStatusFromManager();
+      }
+    });
+
     function renderSyncedCookiesTimestamp(timestampMs) {
       const cookiesStatusEl = document.getElementById('pk-cookies-status');
       if (!cookiesStatusEl || typeof timestampMs !== 'number' || !Number.isFinite(timestampMs)) return;
       const timeLabel = new Date(timestampMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      cookiesStatusEl.innerText = `Cookies: Auto-synced ${timeLabel}`;
-      cookiesStatusEl.style.color = '#10b981';
+      cookiesStatusEl.innerText = `Cookies · ${timeLabel}`;
+      cookiesStatusEl.style.color = '#22c55e';
     }
 
     if (chrome.storage?.local) {
@@ -532,15 +848,16 @@
     document.getElementById('pk-sync-offers-btn').onclick = (event) => {
       const statusEl = document.getElementById('pk-offers-status');
       event.currentTarget.disabled = true;
-      statusEl.innerText = 'Scanning offers...';
-      statusEl.style.color = '#38bdf8';
+      statusEl.innerText = 'Offers · Scanning…';
+      statusEl.style.color = '#60a5fa';
       window.postMessage({ source: 'PLAYEROK_WIDGET_OFFERS_SCAN' }, '*');
     };
 
     document.getElementById('pk-sync-btn').onclick = (event) => {
       const statusEl = document.getElementById('pk-sync-status');
       event.currentTarget.disabled = true;
-      statusEl.innerText = 'Syncing orders...';
+      statusEl.innerText = 'Orders · Syncing…';
+      statusEl.style.color = '#60a5fa';
       window.postMessage({ source: 'PLAYEROK_FORCE_SYNC' }, '*');
     };
 
@@ -548,8 +865,8 @@
       const statusEl = document.getElementById('pk-cookies-status');
       const btn = event.currentTarget;
       btn.disabled = true;
-      statusEl.innerText = 'Syncing cookies...';
-      statusEl.style.color = '#c084fc';
+      statusEl.innerText = 'Cookies · Syncing…';
+      statusEl.style.color = '#60a5fa';
 
       let finished = false;
       function proceed() {
@@ -585,7 +902,7 @@
           } catch (_) {}
         }
 
-        chrome.runtime.sendMessage({
+        safeSendRuntimeMessage({
           type: 'SYNC_COOKIES_TO_LEDGER',
           ordersQuery: query,
           ordersVariables: vars,
@@ -596,11 +913,11 @@
             statusEl.innerText = `Cookies: ${res.error}`;
             statusEl.style.color = '#f87171';
           } else {
-            if (res.hasOrdersQuery) {
-              statusEl.innerText = `Cookies & Sales query ready!`;
-              statusEl.style.color = '#10b981';
+            if (res?.hasOrdersQuery) {
+              statusEl.innerText = `Cookies & query ready`;
+              statusEl.style.color = '#22c55e';
             } else {
-              statusEl.innerText = `Cookies synced! Click between Sales tabs to link query`;
+              statusEl.innerText = `Cookies synced (open Sales)`;
               statusEl.style.color = '#fbbf24';
             }
           }
@@ -819,6 +1136,85 @@
     return { anchorEl: null, expectedName };
   }
 
+  function formatEpicBuyerStateBadge(state) {
+    switch (state) {
+      case 'AUTHENTICATED':
+        return { label: 'Authenticated ✓', color: '#22c55e', bg: 'rgba(34,197,94,0.14)', border: 'rgba(34,197,94,0.32)' };
+      case 'WAITING_2FA_EMAIL':
+        return { label: 'Waiting 2FA', color: '#a78bfa', bg: 'rgba(167,139,250,0.14)', border: 'rgba(167,139,250,0.32)' };
+      case 'WAITING_2FA_APP':
+        return { label: 'App 2FA', color: '#fbbf24', bg: 'rgba(251,191,36,0.14)', border: 'rgba(251,191,36,0.32)' };
+      case 'NEEDS_CAPTCHA':
+        return { label: 'Solve CAPTCHA', color: '#fbbf24', bg: 'rgba(251,191,36,0.14)', border: 'rgba(251,191,36,0.32)' };
+      case 'WRONG_EMAIL':
+        return { label: 'Wrong Email', color: '#f87171', bg: 'rgba(248,113,113,0.14)', border: 'rgba(248,113,113,0.32)' };
+      case 'WRONG_PASSWORD':
+        return { label: 'Wrong Password', color: '#f87171', bg: 'rgba(248,113,113,0.14)', border: 'rgba(248,113,113,0.32)' };
+      case 'AUTH_FAILED':
+        return { label: 'Auth Error', color: '#f87171', bg: 'rgba(248,113,113,0.14)', border: 'rgba(248,113,113,0.32)' };
+      case 'WAITING_CREDENTIALS':
+        return { label: 'Waiting Creds', color: '#a78bfa', bg: 'rgba(167,139,250,0.14)', border: 'rgba(167,139,250,0.32)' };
+      case 'NO_LEDGER_ORDER':
+        return { label: 'Sync Order', color: '#fbbf24', bg: 'rgba(251,191,36,0.14)', border: 'rgba(251,191,36,0.32)' };
+      case 'PAUSED':
+        return { label: 'Paused', color: '#9ca3af', bg: 'rgba(255,255,255,0.06)', border: 'rgba(255,255,255,0.12)' };
+      case 'STARTING':
+      case 'ENTERING_EMAIL':
+      case 'TRYING_PASSWORD':
+      case 'SWITCHING_2FA_EMAIL':
+      case 'SUBMITTING_2FA':
+      case 'LINKING_LEDGER':
+        return {
+          label: state === 'LINKING_LEDGER' ? 'Linking Ledger…' : state === 'SUBMITTING_2FA' ? 'Submitting 2FA…' : 'Authenticating…',
+          color: '#60a5fa',
+          bg: 'rgba(43,111,247,0.16)',
+          border: 'rgba(43,111,247,0.34)'
+        };
+      default:
+        return { label: 'Session Open', color: '#9ca3af', bg: 'rgba(255,255,255,0.06)', border: 'rgba(255,255,255,0.12)' };
+    }
+  }
+
+  function applyAuthStatusPill(statusSpan, label, color, bg = 'rgba(255,255,255,0.06)', border = 'rgba(255,255,255,0.09)') {
+    if (!statusSpan) return;
+    statusSpan.style.display = 'inline-flex';
+    statusSpan.style.color = color;
+    statusSpan.style.background = bg;
+    statusSpan.style.borderColor = border;
+    statusSpan.textContent = label;
+  }
+
+  function refreshInlineAuthStatusFromManager() {
+    const wrap = document.getElementById('pk-auth-btn-wrap');
+    const statusSpan = document.getElementById('pk-auth-status');
+    if (!wrap || !statusSpan) return;
+    const chatId = wrap.dataset.chatId || '';
+    const buyerHint = normalizeUsername(wrap.dataset.buyerName || '');
+    const buyers = Array.isArray(latestEpicManagerStatus?.activeBuyers) ? latestEpicManagerStatus.activeBuyers : [];
+    const match = latestEpicManagerStatus?.online
+      ? buyers.find((b) => {
+          if (!b) return false;
+          if (chatId && b.chatId && String(b.chatId).toLowerCase() === chatId.toLowerCase()) return true;
+          const bu = normalizeUsername(b.buyerUsername || b.buyer || '');
+          return Boolean(buyerHint && bu && bu === buyerHint);
+        })
+      : null;
+
+    const justClickedLocally = manualAuthChatId === chatId && Date.now() - manualAuthActionAt < 3500;
+    if (match) {
+      const badge = formatEpicBuyerStateBadge(match.state);
+      const isTerminalOrWait = ['AUTHENTICATED', 'WAITING_2FA_EMAIL', 'WAITING_2FA_APP', 'NEEDS_CAPTCHA', 'WRONG_EMAIL', 'WRONG_PASSWORD'].includes(match.state);
+      if (!justClickedLocally || isTerminalOrWait) {
+        applyAuthStatusPill(statusSpan, badge.label, badge.color, badge.bg, badge.border);
+      }
+      return;
+    }
+
+    if (!justClickedLocally && statusSpan.dataset.source === 'manager') {
+      statusSpan.style.display = 'none';
+    }
+  }
+
   function removeInlineAuthenticateButton() {
     const existing = document.getElementById('pk-auth-btn-wrap');
     if (existing) existing.remove();
@@ -831,8 +1227,11 @@
       return;
     }
 
+    ensureBridgeNativeStyles();
+
     const existing = document.getElementById('pk-auth-btn-wrap');
     if (existing && existing.isConnected && existing.dataset.chatId === chatId) {
+      refreshInlineAuthStatusFromManager();
       return;
     }
 
@@ -867,37 +1266,31 @@
     const wrap = document.createElement('span');
     wrap.id = 'pk-auth-btn-wrap';
     wrap.dataset.chatId = chatId;
-    wrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;margin-left:10px;vertical-align:middle;flex-shrink:0;';
+    if (expectedName) wrap.dataset.buyerName = expectedName;
 
     const btn = document.createElement('button');
     btn.id = 'pk-auth-btn';
     btn.type = 'button';
-    btn.textContent = 'Authenticate';
-    btn.style.cssText = 'background:#0ea5e9;color:#ffffff;border:none;padding:4px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px;line-height:1.2;white-space:nowrap;transition:background 0.15s ease;';
-    btn.onmouseenter = () => {
-      if (!btn.disabled) btn.style.background = '#0284c7';
-    };
-    btn.onmouseleave = () => {
-      if (!btn.disabled) btn.style.background = '#0ea5e9';
-    };
+    btn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg><span>Authenticate</span>`;
 
     const statusSpan = document.createElement('span');
     statusSpan.id = 'pk-auth-status';
-    statusSpan.style.cssText = 'font-size:11px;font-weight:600;white-space:nowrap;display:none;';
+    statusSpan.dataset.source = 'manager';
 
     wrap.appendChild(btn);
     wrap.appendChild(statusSpan);
 
     mountAfter.insertAdjacentElement('afterend', wrap);
+    refreshInlineAuthStatusFromManager();
 
     btn.onclick = async (event) => {
       event.preventDefault();
       event.stopPropagation();
       btn.disabled = true;
-      btn.style.background = '#0369a1';
-      statusSpan.style.display = 'inline';
-      statusSpan.style.color = '#38bdf8';
-      statusSpan.textContent = 'Reading…';
+      manualAuthChatId = chatId;
+      manualAuthActionAt = Date.now();
+      statusSpan.dataset.source = 'manual';
+      applyAuthStatusPill(statusSpan, 'Reading…', '#60a5fa', 'rgba(43,111,247,0.16)', 'rgba(43,111,247,0.34)');
 
       try {
         const context = await relayWindowRpc(
@@ -908,46 +1301,36 @@
         );
         if (context?.error) {
           btn.disabled = false;
-          btn.style.background = '#0ea5e9';
-          statusSpan.style.color = '#f87171';
-          statusSpan.textContent = context.error;
+          applyAuthStatusPill(statusSpan, context.error, '#f87171', 'rgba(248,113,113,0.14)', 'rgba(248,113,113,0.32)');
           return;
         }
 
-        chrome.runtime.sendMessage({
+        safeSendRuntimeMessage({
           type: 'QUEUE_BUYER_IN_EPIC_MANAGER',
           context
         }, (res) => {
           btn.disabled = false;
-          btn.style.background = '#0ea5e9';
-          const err = chrome.runtime.lastError;
-          if (err || res?.error || !res?.ok) {
-            statusSpan.style.color = '#f87171';
-            statusSpan.textContent = res?.error || err?.message || 'Start epic_manager.py';
+          manualAuthActionAt = Date.now();
+          if (res?.error || !res?.ok) {
+            applyAuthStatusPill(statusSpan, res?.error || 'Start epic_manager.py', '#f87171', 'rgba(248,113,113,0.14)', 'rgba(248,113,113,0.32)');
             return;
           }
           const emailCount = Number(res.emails || 0);
           const passCount = Number(res.passwords || res.combos || 0);
           const invalidLoginCount = Number(res.invalidLogins || 0);
           if (emailCount > 0 || res.combos > 0) {
-            statusSpan.style.color = '#10b981';
-            statusSpan.textContent = `Queued (${emailCount || 1} email, ${passCount} pass)`;
+            applyAuthStatusPill(statusSpan, `Queued (${emailCount || 1} email, ${passCount} pass)`, '#22c55e', 'rgba(34,197,94,0.14)', 'rgba(34,197,94,0.32)');
           } else if (invalidLoginCount > 0) {
-            statusSpan.style.color = '#f59e0b';
-            statusSpan.textContent = `Queued (not an email${passCount > 0 ? `, ${passCount} pass` : ''})`;
+            applyAuthStatusPill(statusSpan, `Not an email${passCount > 0 ? ` (${passCount} pass)` : ''}`, '#fbbf24', 'rgba(251,191,36,0.14)', 'rgba(251,191,36,0.32)');
           } else if (passCount > 0) {
-            statusSpan.style.color = '#f59e0b';
-            statusSpan.textContent = `Queued (no email, ${passCount} pass)`;
+            applyAuthStatusPill(statusSpan, `Queued (no email, ${passCount} pass)`, '#fbbf24', 'rgba(251,191,36,0.14)', 'rgba(251,191,36,0.32)');
           } else {
-            statusSpan.style.color = '#f59e0b';
-            statusSpan.textContent = 'Queued (no email yet)';
+            applyAuthStatusPill(statusSpan, 'Queued (no email yet)', '#fbbf24', 'rgba(251,191,36,0.14)', 'rgba(251,191,36,0.32)');
           }
         });
       } catch (err) {
         btn.disabled = false;
-        btn.style.background = '#0ea5e9';
-        statusSpan.style.color = '#f87171';
-        statusSpan.textContent = err?.message || 'Failed';
+        applyAuthStatusPill(statusSpan, err?.message || 'Failed', '#f87171', 'rgba(248,113,113,0.14)', 'rgba(248,113,113,0.32)');
       }
     };
   }
@@ -984,24 +1367,27 @@
   }
 
   function showAuthToast(orderId, authLink, itemTitle) {
+    ensureBridgeNativeStyles();
     let container = document.getElementById('pk-bridge-toast');
     if (!container) {
       container = document.createElement('div');
       container.id = 'pk-bridge-toast';
-      container.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:999999;background:rgba(17,24,39,0.95);backdrop-filter:blur(8px);color:#f9fafb;padding:14px 16px;border-radius:10px;border:1px solid #9144fb;box-shadow:0 10px 25px rgba(0,0,0,0.6);font-family:sans-serif;font-size:13px;max-width:320px;';
       document.body.appendChild(container);
     }
 
     container.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-        <span style="font-weight:700;color:#10b981;">✅ Order Logged</span>
-        <span id="pk-toast-close" style="cursor:pointer;color:#9ca3af;font-size:14px;">✕</span>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
+        <span style="display:inline-flex;align-items:center;gap:6px;font-weight:700;color:#22c55e;">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+          <span>Order Logged</span>
+        </span>
+        <span id="pk-toast-close" style="cursor:pointer;color:#8b93a7;font-size:14px;line-height:1;">✕</span>
       </div>
-      <div style="margin-bottom:10px;color:#d1d5db;font-size:12px;word-break:break-word;">
-        <b>${itemTitle || 'Order'}</b> (#${String(orderId).slice(0, 8)})
+      <div style="margin-bottom:10px;color:#cbd5e1;font-size:12px;word-break:break-word;">
+        <b>${itemTitle || 'Order'}</b> <span style="color:#8b93a7;">#${String(orderId).slice(0, 8)}</span>
       </div>
-      <button id="pk-copy-auth" style="background:linear-gradient(90deg,#3c80fe,#9144fb);color:#fff;border:none;padding:7px 12px;border-radius:6px;cursor:pointer;font-weight:600;width:100%;font-size:12px;">
-        Copy Prepared Auth Link
+      <button id="pk-copy-auth" type="button" style="background:#2b6ff7;color:#ffffff;border:none;height:30px;padding:0 12px;border-radius:9px;cursor:pointer;font-weight:600;width:100%;font-size:12px;transition:background 0.15s ease;">
+        Copy Auth Link
       </button>
     `;
 
@@ -1009,8 +1395,8 @@
     document.getElementById('pk-copy-auth').onclick = () => {
       navigator.clipboard.writeText(authLink);
       const btn = document.getElementById('pk-copy-auth');
-      btn.innerText = 'Copied to Clipboard!';
-      btn.style.background = '#10b981';
+      btn.innerText = 'Copied ✓';
+      btn.style.background = '#22c55e';
     };
   }
 

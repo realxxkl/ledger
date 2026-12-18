@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import font as tkfont, messagebox, ttk
 import urllib.error
 import urllib.request
 import uuid
@@ -107,24 +107,48 @@ WATCHABLE_STATES = {
     "SUBMITTING_2FA",
 }
 
+LEDGER_THEME = {
+    "bg": "#0b0b0b",
+    "card": "#131313",
+    "secondary": "#1f1f1f",
+    "secondary_hover": "#2a2a2a",
+    "border": "#2e2e2e",
+    "fg": "#f2f2f2",
+    "muted": "#929292",
+    "primary": "#c2f433",
+    "primary_hover": "#d2fa5e",
+    "primary_fg": "#0d0d0d",
+    "destructive": "#e64343",
+    "negative": "#f75d59",
+    "danger_bg": "#261212",
+    "danger_border": "#5c2020",
+    "amber": "#f9ad26",
+    "amber_bg": "#261d0c",
+    "amber_border": "#5c4314",
+    "info": "#38bdf8",
+    "info_bg": "#0f2230",
+    "info_border": "#1d4f73",
+    "violet": "#c084fc",
+}
+
 STATE_LABELS = {
-    "MANUAL": ("Manual Browser", "#4b5563"),
-    "STARTING": ("Starting Chrome…", "#2563eb"),
-    "WAITING_CREDENTIALS": ("Waiting Credentials", "#7c3aed"),
-    "ENTERING_EMAIL": ("Entering Email…", "#2563eb"),
-    "WRONG_EMAIL": ("Wrong Email (Asked Buyer)", "#dc2626"),
-    "TRYING_PASSWORD": ("Trying Password…", "#2563eb"),
-    "WRONG_PASSWORD": ("Wrong Password (Asked Buyer)", "#dc2626"),
-    "NEEDS_CAPTCHA": ("NEEDS CAPTCHA — Solve Manually", "#d97706"),
-    "SWITCHING_2FA_EMAIL": ("Switching 2FA to Email…", "#2563eb"),
-    "WAITING_2FA_EMAIL": ("Waiting Email 2FA Code", "#7c3aed"),
-    "WAITING_2FA_APP": ("Waiting App 2FA Code", "#d97706"),
-    "SUBMITTING_2FA": ("Submitting 2FA Code…", "#2563eb"),
-    "LINKING_LEDGER": ("Confirming Ledger Auth…", "#0284c7"),
-    "AUTHENTICATED": ("Authenticated ✓", "#16a34a"),
-    "NO_LEDGER_ORDER": ("Auth Pending (Order Not Synced)", "#d97706"),
-    "AUTH_FAILED": ("Ledger Auth Error — Retry", "#dc2626"),
-    "PAUSED": ("Automation Paused", "#6b7280"),
+    "MANUAL": ("Manual Browser", "#929292"),
+    "STARTING": ("Starting Chrome…", "#38bdf8"),
+    "WAITING_CREDENTIALS": ("Waiting Credentials", "#c084fc"),
+    "ENTERING_EMAIL": ("Entering Email…", "#38bdf8"),
+    "WRONG_EMAIL": ("Wrong Email (Asked Buyer)", "#f75d59"),
+    "TRYING_PASSWORD": ("Trying Password…", "#38bdf8"),
+    "WRONG_PASSWORD": ("Wrong Password (Asked Buyer)", "#f75d59"),
+    "NEEDS_CAPTCHA": ("NEEDS CAPTCHA — Solve Manually", "#f9ad26"),
+    "SWITCHING_2FA_EMAIL": ("Switching 2FA to Email…", "#38bdf8"),
+    "WAITING_2FA_EMAIL": ("Waiting Email 2FA Code", "#c084fc"),
+    "WAITING_2FA_APP": ("Waiting App 2FA Code", "#f9ad26"),
+    "SUBMITTING_2FA": ("Submitting 2FA Code…", "#38bdf8"),
+    "LINKING_LEDGER": ("Confirming Ledger Auth…", "#38bdf8"),
+    "AUTHENTICATED": ("Authenticated ✓", "#c2f433"),
+    "NO_LEDGER_ORDER": ("Auth Pending (Order Not Synced)", "#f9ad26"),
+    "AUTH_FAILED": ("Ledger Auth Error — Retry", "#f75d59"),
+    "PAUSED": ("Automation Paused", "#929292"),
 }
 
 EMAIL_REGEX = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", re.IGNORECASE)
@@ -1167,37 +1191,40 @@ class CDPClient:
             pass
         return False
 
+    def _call_locked(self, method, params=None):
+        last_err = None
+        for _ in range(2):
+            try:
+                self._ensure_connected()
+                self.cmd_id += 1
+                expected_id = self.cmd_id
+                payload = {"id": expected_id, "method": method}
+                if params is not None:
+                    payload["params"] = params
+                self.ws.send(json.dumps(payload))
+                deadline = time.time() + 6.0
+                while time.time() < deadline:
+                    raw = self.ws.recv()
+                    msg = json.loads(raw)
+                    if msg.get("id") == expected_id:
+                        if "error" in msg:
+                            raise RuntimeError(msg["error"].get("message", "CDP error"))
+                        return msg.get("result", {})
+                raise RuntimeError(f"CDP timeout waiting for {method}")
+            except Exception as exc:
+                last_err = exc
+                try:
+                    if self.ws is not None:
+                        self.ws.close()
+                except Exception:
+                    pass
+                self.ws = None
+                self.target_id = None
+        raise RuntimeError(str(last_err or "CDP communication failed"))
+
     def call(self, method, params=None):
         with self.lock:
-            last_err = None
-            for _ in range(2):
-                try:
-                    self._ensure_connected()
-                    self.cmd_id += 1
-                    expected_id = self.cmd_id
-                    payload = {"id": expected_id, "method": method}
-                    if params is not None:
-                        payload["params"] = params
-                    self.ws.send(json.dumps(payload))
-                    deadline = time.time() + 6.0
-                    while time.time() < deadline:
-                        raw = self.ws.recv()
-                        msg = json.loads(raw)
-                        if msg.get("id") == expected_id:
-                            if "error" in msg:
-                                raise RuntimeError(msg["error"].get("message", "CDP error"))
-                            return msg.get("result", {})
-                    raise RuntimeError(f"CDP timeout waiting for {method}")
-                except Exception as exc:
-                    last_err = exc
-                    try:
-                        if self.ws is not None:
-                            self.ws.close()
-                    except Exception:
-                        pass
-                    self.ws = None
-                    self.target_id = None
-            raise RuntimeError(str(last_err or "CDP communication failed"))
+            return self._call_locked(method, params)
 
     def eval_js(self, expression):
         res = self.call(
@@ -1211,6 +1238,26 @@ class CDPClient:
         if "exceptionDetails" in res:
             return None
         return res.get("result", {}).get("value")
+
+    def eval_js_if_idle(self, expression):
+        if not self.lock.acquire(blocking=False):
+            return None
+        try:
+            res = self._call_locked(
+                "Runtime.evaluate",
+                {
+                    "expression": f"(function() {{ {expression} }})()",
+                    "returnByValue": True,
+                    "awaitPromise": True,
+                },
+            )
+            if "exceptionDetails" in res:
+                return None
+            return res.get("result", {}).get("value")
+        except Exception:
+            return None
+        finally:
+            self.lock.release()
 
     def navigate(self, url):
         self.call("Page.enable")
@@ -1869,12 +1916,106 @@ def build_local_handler(app_ref):
 
 
 class EpicManagerApp:
+    def _apply_dark_titlebar(self, win):
+        if os.name != "nt":
+            return
+        try:
+            win.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+            val = ctypes.c_int(1)
+            for attr in (20, 19):
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
+                )
+        except Exception:
+            pass
+
+    def _make_flat_button(
+        self,
+        parent,
+        text,
+        command,
+        bg,
+        fg,
+        hover_bg=None,
+        border=None,
+        font_size=9,
+        padx=10,
+        pady=4,
+        width=None,
+    ):
+        t = LEDGER_THEME
+        hbg = hover_bg or t["secondary_hover"]
+        bdr = border or t["border"]
+        kw = {
+            "text": text,
+            "font": (getattr(self, "ui_font", "Consolas"), font_size, "bold"),
+            "bg": bg,
+            "fg": fg,
+            "activebackground": hbg,
+            "activeforeground": fg,
+            "relief": "flat",
+            "bd": 0,
+            "highlightthickness": 1,
+            "highlightbackground": bdr,
+            "highlightcolor": bdr,
+            "cursor": "hand2",
+            "padx": padx,
+            "pady": pady,
+            "command": command,
+        }
+        if width is not None:
+            kw["width"] = width
+        btn = tk.Button(parent, **kw)
+        btn._base_bg = bg
+        btn._hover_bg = hbg
+        btn._ledger_flat = True
+        btn.bind("<Enter>", lambda _e, b=btn: b.config(bg=getattr(b, "_hover_bg", b.cget("bg"))))
+        btn.bind("<Leave>", lambda _e, b=btn: b.config(bg=getattr(b, "_base_bg", b.cget("bg"))))
+        return btn
+
+    def _update_flat_button(self, btn, text=None, bg=None, fg=None, hover_bg=None, border=None):
+        if not btn:
+            return
+        cfg = {}
+        if text is not None:
+            cfg["text"] = text
+        if bg is not None:
+            cfg["bg"] = bg
+        if fg is not None:
+            cfg["fg"] = fg
+        if getattr(btn, "_ledger_flat", False):
+            hbg = hover_bg or bg
+            if bg is not None:
+                btn._base_bg = bg
+            if hbg is not None:
+                btn._hover_bg = hbg
+                cfg["activebackground"] = hbg
+            if fg is not None:
+                cfg["activeforeground"] = fg
+            if border is not None:
+                cfg["highlightbackground"] = border
+                cfg["highlightcolor"] = border
+        btn.config(**cfg)
+
     def __init__(self, root):
+        t = LEDGER_THEME
         self.root = root
-        self.root.title("Epic Manager (Auto Login + 2FA + Ledger Auth)")
-        self.root.geometry("760x560")
-        self.root.minsize(680, 400)
+        self.root.title("EPIC MANAGER · LEDGER BRIDGE")
+        self.root.geometry("800x600")
+        self.root.minsize(700, 440)
+        self.root.configure(bg=t["bg"])
         self.root.attributes("-topmost", True)
+        self._apply_dark_titlebar(self.root)
+
+        try:
+            avail_fonts = set(tkfont.families())
+        except Exception:
+            avail_fonts = set()
+        self.ui_font = next(
+            (f for f in ("JetBrains Mono", "Cascadia Mono", "Consolas") if f in avail_fonts),
+            "Consolas",
+        )
 
         self.base_dir = os.path.abspath("temp_epic_sessions")
         os.makedirs(self.base_dir, exist_ok=True)
@@ -1896,94 +2037,211 @@ class EpicManagerApp:
         self.auto_auth_pending = None
         self.auto_auth_var = tk.BooleanVar(value=False)
 
-        # Top Input Section
-        top_frame = tk.Frame(root)
-        top_frame.pack(fill="x", padx=15, pady=(10, 5))
+        # Header Bar
+        top_frame = tk.Frame(root, bg=t["bg"])
+        top_frame.pack(fill="x", padx=16, pady=(12, 8))
 
-        header_row = tk.Frame(top_frame)
-        header_row.pack(fill="x")
-        tk.Label(header_row, text="Enter Buyer Name / Label:", font=("Arial", 10, "bold")).pack(side="left")
+        header_row = tk.Frame(top_frame, bg=t["bg"])
+        header_row.pack(fill="x", pady=(0, 10))
+        brand_box = tk.Frame(header_row, bg=t["bg"])
+        brand_box.pack(side="left")
+        tk.Frame(brand_box, bg=t["primary"], width=10, height=10).pack(side="left", padx=(0, 8))
+        tk.Label(
+            brand_box,
+            text="EPIC MANAGER",
+            font=(self.ui_font, 12, "bold"),
+            bg=t["bg"],
+            fg=t["fg"],
+        ).pack(side="left")
+        tk.Label(
+            brand_box,
+            text="AUTO LOGIN · 2FA · LEDGER AUTH",
+            font=(self.ui_font, 8),
+            bg=t["bg"],
+            fg=t["muted"],
+        ).pack(side="left", padx=(10, 0), pady=(2, 0))
+
         self.bridge_label = tk.Label(
             header_row,
-            text=f"Bridge: {LOCAL_BRIDGE_HOST}:{LOCAL_BRIDGE_PORT} STARTING",
-            font=("Arial", 9, "bold"),
-            fg="#6b7280",
+            text=f"BRIDGE :{LOCAL_BRIDGE_PORT} · STARTING",
+            font=(self.ui_font, 8, "bold"),
+            bg=t["card"],
+            fg=t["muted"],
+            padx=8,
+            pady=3,
+            highlightthickness=1,
+            highlightbackground=t["border"],
         )
         self.bridge_label.pack(side="right")
 
-        input_row = tk.Frame(top_frame)
-        input_row.pack(fill="x", pady=4)
+        # Launch & Action Card
+        launch_card = tk.Frame(
+            top_frame,
+            bg=t["card"],
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            padx=12,
+            pady=10,
+        )
+        launch_card.pack(fill="x")
 
-        self.entry = tk.Entry(input_row, font=("Arial", 12), width=22)
-        self.entry.pack(side="left", padx=(0, 5), fill="x", expand=True)
+        tk.Label(
+            launch_card,
+            text="BUYER / SESSION",
+            font=(self.ui_font, 8, "bold"),
+            bg=t["card"],
+            fg=t["muted"],
+        ).pack(anchor="w", pady=(0, 5))
+
+        input_row = tk.Frame(launch_card, bg=t["card"])
+        input_row.pack(fill="x")
+
+        self.entry = tk.Entry(
+            input_row,
+            font=(self.ui_font, 11),
+            width=22,
+            bg=t["secondary"],
+            fg=t["fg"],
+            insertbackground=t["primary"],
+            selectbackground=t["primary"],
+            selectforeground=t["primary_fg"],
+            relief="flat",
+            bd=6,
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            highlightcolor=t["primary"],
+        )
+        self.entry.pack(side="left", padx=(0, 8), fill="x", expand=True)
         self.entry.focus()
         self.entry.bind("<Return>", lambda event: self.launch_chrome())
 
-        tk.Button(
+        self._make_flat_button(
             input_row,
-            text="Open Buyer",
-            font=("Arial", 10, "bold"),
-            bg="#0074e4",
-            fg="white",
+            text="OPEN BUYER",
             command=self.launch_chrome,
-        ).pack(side="left", padx=3)
-        tk.Button(
+            bg=t["primary"],
+            fg=t["primary_fg"],
+            hover_bg=t["primary_hover"],
+            border=t["primary"],
+            font_size=9,
+            padx=12,
+            pady=5,
+        ).pack(side="left", padx=(0, 5))
+        self._make_flat_button(
             input_row,
-            text="Flush RAM Now",
-            font=("Arial", 10, "bold"),
-            bg="#28a745",
-            fg="white",
+            text="FLUSH RAM",
             command=self.flush_all_ram,
-        ).pack(side="left", padx=3)
-        tk.Button(
+            bg=t["secondary"],
+            fg=t["fg"],
+            hover_bg=t["secondary_hover"],
+            border=t["border"],
+            font_size=9,
+            padx=10,
+            pady=5,
+        ).pack(side="left", padx=(0, 5))
+        self._make_flat_button(
             input_row,
-            text="Kill Completed",
-            font=("Arial", 10, "bold"),
-            bg="#f59e0b",
-            fg="black",
+            text="KILL COMPLETED",
             command=self.trigger_kill_completed_now,
-        ).pack(side="left", padx=3)
+            bg=t["amber_bg"],
+            fg=t["amber"],
+            hover_bg=t["amber_border"],
+            border=t["amber_border"],
+            font_size=9,
+            padx=10,
+            pady=5,
+        ).pack(side="left")
 
-        status_row = tk.Frame(root)
-        status_row.pack(fill="x", padx=15, pady=(5, 2))
+        # Status & Toggles Strip
+        status_row = tk.Frame(root, bg=t["bg"])
+        status_row.pack(fill="x", padx=16, pady=(6, 4))
         self.count_label = tk.Label(
             status_row,
-            text="Active Buyers (0):",
-            font=("Arial", 9, "bold"),
-            fg="#333",
+            text="ACTIVE BUYERS (0)",
+            font=(self.ui_font, 9, "bold"),
+            bg=t["bg"],
+            fg=t["fg"],
         )
         self.count_label.pack(side="left")
 
         tk.Checkbutton(
             status_row,
-            text="Auto-Kill Completed Orders",
-            font=("Arial", 8, "bold"),
+            text="AUTO-KILL COMPLETED",
+            font=(self.ui_font, 8, "bold"),
+            bg=t["bg"],
+            fg=t["fg"],
+            activebackground=t["bg"],
+            activeforeground=t["fg"],
+            selectcolor=t["card"],
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
             variable=self.auto_kill_completed_var,
             command=self._toggle_auto_kill_completed,
         ).pack(side="right")
         tk.Checkbutton(
             status_row,
-            text="Auto-Auth New Orders",
-            font=("Arial", 8, "bold"),
-            fg="#15803d",
+            text="AUTO-AUTH NEW ORDERS",
+            font=(self.ui_font, 8, "bold"),
+            bg=t["bg"],
+            fg=t["primary"],
+            activebackground=t["bg"],
+            activeforeground=t["primary"],
+            selectcolor=t["card"],
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
             variable=self.auto_auth_var,
             command=self._toggle_auto_auth_from_ui,
-        ).pack(side="right", padx=(0, 8))
+        ).pack(side="right", padx=(0, 12))
         self.reap_status_label = tk.Label(
             status_row,
             text="",
-            font=("Arial", 8),
-            fg="#4b5563",
+            font=(self.ui_font, 8),
+            bg=t["bg"],
+            fg=t["muted"],
         )
-        self.reap_status_label.pack(side="right", padx=(0, 8))
+        self.reap_status_label.pack(side="right", padx=(0, 10))
 
-        # Scrollable List Area (Handles unlimited buyers)
-        container = tk.Frame(root, relief="sunken", bd=1, bg="#f0f0f0")
-        container.pack(fill="both", expand=True, padx=15, pady=5)
+        # Scrollable Dark List Area
+        try:
+            style = ttk.Style(root)
+            style.theme_use("clam")
+            style.configure(
+                "Ledger.Vertical.TScrollbar",
+                troughcolor=t["bg"],
+                background=t["border"],
+                darkcolor=t["border"],
+                lightcolor=t["border"],
+                bordercolor=t["bg"],
+                arrowcolor=t["muted"],
+                borderwidth=0,
+                relief="flat",
+            )
+            style.map(
+                "Ledger.Vertical.TScrollbar",
+                background=[("active", t["muted"])],
+            )
+        except Exception:
+            pass
 
-        self.canvas = tk.Canvas(container, bg="#f0f0f0", highlightthickness=0)
-        self.scrollbar = tk.Scrollbar(container, orient="vertical", command=self.canvas.yview)
-        self.list_frame = tk.Frame(self.canvas, bg="#f0f0f0")
+        container = tk.Frame(
+            root,
+            bg=t["bg"],
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            bd=0,
+        )
+        container.pack(fill="both", expand=True, padx=16, pady=4)
+
+        self.canvas = tk.Canvas(container, bg=t["bg"], highlightthickness=0, bd=0)
+        self.scrollbar = ttk.Scrollbar(
+            container,
+            orient="vertical",
+            command=self.canvas.yview,
+            style="Ledger.Vertical.TScrollbar",
+        )
+        self.list_frame = tk.Frame(self.canvas, bg=t["bg"])
 
         self.list_frame.bind(
             "<Configure>",
@@ -1999,16 +2257,19 @@ class EpicManagerApp:
         # Mousewheel scrolling
         self.canvas.bind_all("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
 
-        # Bottom Buttons
-        bottom_frame = tk.Frame(root)
-        bottom_frame.pack(fill="x", padx=15, pady=8)
-        tk.Button(
+        # Bottom Actions
+        bottom_frame = tk.Frame(root, bg=t["bg"])
+        bottom_frame.pack(fill="x", padx=16, pady=(6, 12))
+        self._make_flat_button(
             bottom_frame,
-            text="Kill All & Wipe All Data",
-            font=("Arial", 10, "bold"),
-            bg="#d9534f",
-            fg="white",
+            text="KILL ALL & WIPE SESSIONS",
             command=self.cleanup_all,
+            bg=t["danger_bg"],
+            fg=t["negative"],
+            hover_bg=t["destructive"],
+            border=t["danger_border"],
+            font_size=9,
+            pady=7,
         ).pack(fill="x")
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -2048,11 +2309,11 @@ class EpicManagerApp:
             "pendingAutoAuth": self.auto_auth_pending,
         }
 
-    def _set_reap_status_text(self, text, color="#4b5563"):
+    def _set_reap_status_text(self, text, color=None):
         def apply_ui():
             lbl = getattr(self, "reap_status_label", None)
             if lbl and lbl.winfo_exists():
-                lbl.config(text=text, fg=color)
+                lbl.config(text=text, fg=color or LEDGER_THEME["muted"])
 
         self.run_on_ui(apply_ui)
 
@@ -2112,24 +2373,27 @@ class EpicManagerApp:
         return next((p for p in chrome_paths if os.path.exists(p)), None)
 
     def start_local_bridge(self):
+        t = LEDGER_THEME
         try:
             handler = build_local_handler(self)
             self.bridge_server = ThreadingHTTPServer((LOCAL_BRIDGE_HOST, LOCAL_BRIDGE_PORT), handler)
             self.bridge_server.daemon_threads = True
             threading.Thread(target=self.bridge_server.serve_forever, daemon=True).start()
             self.bridge_label.config(
-                text=f"Bridge: {LOCAL_BRIDGE_HOST}:{LOCAL_BRIDGE_PORT} ON",
-                fg="#16a34a",
+                text=f"BRIDGE :{LOCAL_BRIDGE_PORT} · ON",
+                fg=t["primary"],
+                highlightbackground=t["primary"],
             )
         except OSError as exc:
             self.bridge_label.config(
-                text=f"Bridge ERROR ({exc.strerror or 'port busy'})",
-                fg="#dc2626",
+                text=f"BRIDGE ERR ({exc.strerror or 'port busy'})",
+                fg=t["negative"],
+                highlightbackground=t["danger_border"],
             )
 
     def update_counter(self):
         self.count_label.config(
-            text=f"Active Buyers ({len(self.active_sessions)}):"
+            text=f"ACTIVE BUYERS ({len(self.active_sessions)})"
         )
 
     def get_free_port(self):
@@ -2404,30 +2668,65 @@ class EpicManagerApp:
         for _, data in items:
             self.trim_process_tree_ram(data["pid"])
 
+    def _banner_accent_for_state(self, state):
+        t = LEDGER_THEME
+        if state in ("WRONG_EMAIL", "WRONG_PASSWORD", "AUTH_FAILED"):
+            return t["negative"]
+        if state in ("NEEDS_CAPTCHA", "WAITING_2FA_APP", "NO_LEDGER_ORDER"):
+            return t["amber"]
+        if state in ("WAITING_CREDENTIALS", "WAITING_2FA_EMAIL"):
+            return t["violet"]
+        if state in ACTIVE_AUTO_STATES and state != "STARTING":
+            return t["info"]
+        return t["primary"]
+
+    def _build_banner_js(self, session, include_title=True):
+        display_buyer = str(session.get("buyer_username") or session.get("buyer_key") or "").upper()
+        status_text = session.get("banner_status") or f"BUYER: {display_buyer}"
+        banner_text = (
+            f"BUYER: {display_buyer}"
+            if status_text == "MANUAL BROWSER"
+            else f"BUYER: {display_buyer} | {status_text}"
+        )
+        accent = self._banner_accent_for_state(session.get("state"))
+        t = LEDGER_THEME
+        css = (
+            f"position:fixed;top:0;left:0;width:100%;background:{t['bg']};color:{accent};"
+            f"border-bottom:2px solid {accent};text-align:center;"
+            f"font-family:'JetBrains Mono','Cascadia Mono',Consolas,monospace;"
+            f"font-size:12px;font-weight:800;letter-spacing:0.06em;padding:5px 12px;"
+            f"z-index:2147483647;box-shadow:0 4px 14px rgba(0,0,0,0.65);pointer-events:none;"
+        )
+        title_block = ""
+        if include_title:
+            title_block = (
+                f"const tag = {json.dumps(f'[{display_buyer}] ')};"
+                f"if (!document.title.startsWith(tag)) {{ document.title = tag + document.title; }}"
+            )
+        return banner_text, (
+            f"""
+            {title_block}
+            if (document.body) {{
+              let bar = document.getElementById('epic-buyer-bar');
+              if (!bar) {{
+                bar = document.createElement('div');
+                bar.id = 'epic-buyer-bar';
+                document.body.appendChild(bar);
+              }}
+              if (bar.getAttribute('data-style') !== {json.dumps(css)}) {{
+                bar.style.cssText = {json.dumps(css)};
+                bar.setAttribute('data-style', {json.dumps(css)});
+              }}
+              const nextTxt = {json.dumps(banner_text)};
+              if (bar.textContent !== nextTxt) bar.textContent = nextTxt;
+            }}
+            """
+        )
+
     def _push_banner_once(self, session):
         try:
-            display_buyer = str(session.get("buyer_username") or session.get("buyer_key") or "").upper()
-            status_text = session.get("banner_status") or f"BUYER: {display_buyer}"
-            banner_text = (
-                f"BUYER: {display_buyer}"
-                if status_text == "MANUAL BROWSER"
-                else f"BUYER: {display_buyer} | {status_text}"
-            )
-            session["cdp"].eval_js(
-                f"""
-                if (document.body) {{
-                  let bar = document.getElementById('epic-buyer-bar');
-                  if (!bar) {{
-                    bar = document.createElement('div');
-                    bar.id = 'epic-buyer-bar';
-                    bar.style.cssText = "position:fixed; top:0; left:0; width:100%; background:#ffcc00; color:#000; text-align:center; font-family:Arial,sans-serif; font-size:14px; font-weight:900; padding:5px 0; z-index:2147483647; box-shadow:0 2px 8px rgba(0,0,0,0.6); pointer-events:none;";
-                    document.body.appendChild(bar);
-                  }}
-                  const nextTxt = {json.dumps(banner_text)};
-                  if (bar.textContent !== nextTxt) bar.textContent = nextTxt;
-                }}
-                """
-            )
+            _, js_code = self._build_banner_js(session, include_title=False)
+            session["cdp"].eval_js(js_code)
         except Exception:
             pass
 
@@ -2451,6 +2750,7 @@ class EpicManagerApp:
             except Exception:
                 return False
 
+            t = LEDGER_THEME
             if target_sleep:
                 self._push_banner_once(session)
                 try:
@@ -2468,7 +2768,14 @@ class EpicManagerApp:
                 def mark_ui_sleeping():
                     btn = session.get("sleep_btn")
                     if btn and btn.winfo_exists():
-                        btn.config(text="Wake", bg="#ffc107", fg="black")
+                        self._update_flat_button(
+                            btn,
+                            text="Wake",
+                            bg=t["amber_bg"],
+                            fg=t["amber"],
+                            hover_bg=t["amber_border"],
+                            border=t["amber_border"],
+                        )
 
                 self.run_on_ui(mark_ui_sleeping)
                 self._log_diag(f"[RAM] Paused/slept browser for buyer={session.get('buyer_username') or buyer_name}")
@@ -2485,7 +2792,14 @@ class EpicManagerApp:
             def mark_ui_awake():
                 btn = session.get("sleep_btn")
                 if btn and btn.winfo_exists():
-                    btn.config(text="Sleep", bg="#6c757d", fg="white")
+                    self._update_flat_button(
+                        btn,
+                        text="Sleep",
+                        bg=t["secondary"],
+                        fg=t["muted"],
+                        hover_bg=t["secondary_hover"],
+                        border=t["border"],
+                    )
 
             self.run_on_ui(mark_ui_awake)
             if not from_ui:
@@ -2508,13 +2822,28 @@ class EpicManagerApp:
             session = self.active_sessions.get(buyer_name)
         if not session:
             return
+        t = LEDGER_THEME
         session["auto_paused"] = not session.get("auto_paused", False)
         if session["auto_paused"]:
-            session["pause_btn"].config(text="Auto", bg="#0284c7", fg="white")
+            self._update_flat_button(
+                session["pause_btn"],
+                text="Auto",
+                bg=t["info_bg"],
+                fg=t["info"],
+                hover_bg=t["info_border"],
+                border=t["info_border"],
+            )
             self.set_session_status(buyer_name, "PAUSED", "Paused (Manual Control)")
         else:
             session["consecutive_required_errors"] = 0
-            session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
+            self._update_flat_button(
+                session["pause_btn"],
+                text="Pause",
+                bg=t["secondary"],
+                fg=t["fg"],
+                hover_bg=t["secondary_hover"],
+                border=t["border"],
+            )
             self.ensure_worker_running(buyer_name)
             session["wake_event"].set()
 
@@ -2525,7 +2854,7 @@ class EpicManagerApp:
             return
         session["state"] = state
         session["detail"] = custom_detail
-        base_label, color = STATE_LABELS.get(state, (state, "#4b5563"))
+        base_label, color = STATE_LABELS.get(state, (state, LEDGER_THEME["muted"]))
         display = f"{base_label} — {custom_detail}" if custom_detail else base_label
         session["banner_status"] = display.upper()
 
@@ -2533,60 +2862,37 @@ class EpicManagerApp:
             lbl = session.get("status_label")
             if lbl and lbl.winfo_exists():
                 lbl.config(text=display, fg=color)
+            accent_bar = session.get("accent_bar")
+            if accent_bar and accent_bar.winfo_exists():
+                accent_bar.config(bg=color)
 
         self.run_on_ui(apply_ui)
 
     def inject_label_loop(self, buyer_name, port):
+        last_pushed_sig = None
+        last_push_at = 0.0
         while True:
             with self.sessions_lock:
                 session = self.active_sessions.get(buyer_name)
             if not session:
                 break
+            pid = session.get("pid")
+            if pid and not psutil.pid_exists(pid):
+                self._log_diag(f"[EPIC] Chrome exited for buyer={session.get('buyer_username') or buyer_name}")
+                self.set_session_status(buyer_name, "PAUSED", "Browser closed — Re-Auth or Kill")
+                session["wake_event"].set()
+                break
             if not session.get("sleeping", False):
-                display_buyer = str(session.get("buyer_username") or buyer_name).upper()
-                status_text = session.get("banner_status") or f"BUYER: {display_buyer}"
-                banner_text = f"BUYER: {display_buyer}" if status_text == "MANUAL BROWSER" else f"BUYER: {display_buyer} | {status_text}"
-                js_code = f"""
-                (function() {{
-                    const tag = {json.dumps(f"[{display_buyer}] ")};
-                    if (!document.title.startsWith(tag)) {{
-                        document.title = tag + document.title;
-                    }}
-                    if (document.body) {{
-                        let bar = document.getElementById('epic-buyer-bar');
-                        if (!bar) {{
-                            bar = document.createElement('div');
-                            bar.id = 'epic-buyer-bar';
-                            bar.style.cssText = "position:fixed; top:0; left:0; width:100%; background:#ffcc00; color:#000; text-align:center; font-family:Arial,sans-serif; font-size:14px; font-weight:900; padding:5px 0; z-index:2147483647; box-shadow:0 2px 8px rgba(0,0,0,0.6); pointer-events:none;";
-                            document.body.appendChild(bar);
-                        }}
-                        const nextTxt = {json.dumps(banner_text)};
-                        if (bar.textContent !== nextTxt) bar.textContent = nextTxt;
-                    }}
-                }})();
-                """
-                try:
-                    url = f"http://127.0.0.1:{port}/json"
-                    with urllib.request.urlopen(url, timeout=1) as response:
-                        tabs = json.loads(response.read().decode("utf-8", "ignore"))
-                    for tab in tabs:
-                        if tab.get("type") == "page" and "webSocketDebuggerUrl" in tab:
-                            ws = None
-                            try:
-                                ws = websocket.create_connection(tab["webSocketDebuggerUrl"], timeout=1)
-                                ws.send(json.dumps({
-                                    "id": 1,
-                                    "method": "Runtime.evaluate",
-                                    "params": {"expression": js_code},
-                                }))
-                            finally:
-                                if ws is not None:
-                                    try:
-                                        ws.close()
-                                    except Exception:
-                                        pass
-                except Exception:
-                    pass
+                cdp = session.get("cdp")
+                if cdp:
+                    banner_text, js_code = self._build_banner_js(session, include_title=True)
+                    accent = self._banner_accent_for_state(session.get("state"))
+                    sig = (banner_text, accent)
+                    now = time.time()
+                    if sig != last_pushed_sig or (now - last_push_at) >= 5.0:
+                        if cdp.eval_js_if_idle(js_code) is not None:
+                            last_pushed_sig = sig
+                            last_push_at = now
             time.sleep(1.5)
 
     def _sync_banner_now(self, session):
@@ -2595,34 +2901,9 @@ class EpicManagerApp:
         cdp = session.get("cdp")
         if not cdp:
             return
-        buyer_name = session.get("buyer_key") or ""
-        display_buyer = str(session.get("buyer_username") or buyer_name).upper()
-        status_text = session.get("banner_status") or f"BUYER: {display_buyer}"
-        banner_text = (
-            f"BUYER: {display_buyer}"
-            if status_text == "MANUAL BROWSER"
-            else f"BUYER: {display_buyer} | {status_text}"
-        )
         try:
-            cdp.eval_js(
-                f"""
-                const tag = {json.dumps(f"[{display_buyer}] ")};
-                if (!document.title.startsWith(tag)) {{
-                  document.title = tag + document.title;
-                }}
-                if (document.body) {{
-                  let bar = document.getElementById('epic-buyer-bar');
-                  if (!bar) {{
-                    bar = document.createElement('div');
-                    bar.id = 'epic-buyer-bar';
-                    bar.style.cssText = "position:fixed; top:0; left:0; width:100%; background:#ffcc00; color:#000; text-align:center; font-family:Arial,sans-serif; font-size:14px; font-weight:900; padding:5px 0; z-index:2147483647; box-shadow:0 2px 8px rgba(0,0,0,0.6); pointer-events:none;";
-                    document.body.appendChild(bar);
-                  }}
-                  bar.textContent = {json.dumps(banner_text)};
-                }}
-                return true;
-                """
-            )
+            _, js_code = self._build_banner_js(session, include_title=True)
+            cdp.eval_js(js_code + "\nreturn true;")
         except Exception:
             pass
 
@@ -2632,26 +2913,49 @@ class EpicManagerApp:
         if not session:
             return
 
+        t = LEDGER_THEME
+        fnt = getattr(self, "ui_font", "Consolas")
         modal = tk.Toplevel(self.root)
-        modal.title(f"Manual Input — {session.get('buyer_username') or buyer_name}")
-        modal.geometry("420x270")
+        modal.title(f"MANUAL INPUT · {session.get('buyer_username') or buyer_name}")
+        modal.geometry("430x295")
+        modal.configure(bg=t["bg"])
         modal.attributes("-topmost", True)
+        self._apply_dark_titlebar(modal)
 
-        tk.Label(modal, text=f"Buyer: {session.get('buyer_username') or buyer_name}", font=("Arial", 10, "bold")).pack(
-            anchor="w", padx=12, pady=(10, 4)
-        )
+        tk.Label(
+            modal,
+            text=f"BUYER: {session.get('buyer_username') or buyer_name}",
+            font=(fnt, 10, "bold"),
+            bg=t["bg"],
+            fg=t["primary"],
+        ).pack(anchor="w", padx=14, pady=(12, 8))
 
-        tk.Label(modal, text="Email (optional):", font=("Arial", 9)).pack(anchor="w", padx=12)
-        email_var = tk.Entry(modal, font=("Arial", 10))
-        email_var.pack(fill="x", padx=12, pady=(0, 6))
+        def _make_modal_entry(label_text):
+            tk.Label(
+                modal,
+                text=label_text,
+                font=(fnt, 8, "bold"),
+                bg=t["bg"],
+                fg=t["muted"],
+            ).pack(anchor="w", padx=14)
+            e = tk.Entry(
+                modal,
+                font=(fnt, 10),
+                bg=t["secondary"],
+                fg=t["fg"],
+                insertbackground=t["primary"],
+                relief="flat",
+                bd=5,
+                highlightthickness=1,
+                highlightbackground=t["border"],
+                highlightcolor=t["primary"],
+            )
+            e.pack(fill="x", padx=14, pady=(2, 8))
+            return e
 
-        tk.Label(modal, text="Password (optional):", font=("Arial", 9)).pack(anchor="w", padx=12)
-        pass_var = tk.Entry(modal, font=("Arial", 10))
-        pass_var.pack(fill="x", padx=12, pady=(0, 6))
-
-        tk.Label(modal, text="6-digit 2FA Code (optional):", font=("Arial", 9)).pack(anchor="w", padx=12)
-        code_var = tk.Entry(modal, font=("Arial", 10))
-        code_var.pack(fill="x", padx=12, pady=(0, 10))
+        email_var = _make_modal_entry("EMAIL (OPTIONAL)")
+        pass_var = _make_modal_entry("PASSWORD (OPTIONAL)")
+        code_var = _make_modal_entry("6-DIGIT 2FA CODE (OPTIONAL)")
 
         def _resume_and_wake_async(target_fn):
             threading.Thread(target=target_fn, daemon=True).start()
@@ -2675,10 +2979,18 @@ class EpicManagerApp:
             session["pw_wave_attempts"] = 0
             session["email_wave_attempts"] = 0
             session["consecutive_required_errors"] = 0
+            session["otp_fill_failures"] = 0
             if em or pw:
                 session["notified_wrong_email"] = False
                 session["notified_wrong_password"] = False
-            session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
+            self._update_flat_button(
+                session["pause_btn"],
+                text="Pause",
+                bg=t["secondary"],
+                fg=t["fg"],
+                hover_bg=t["secondary_hover"],
+                border=t["border"],
+            )
             modal.destroy()
 
             def finish_wake():
@@ -2696,7 +3008,15 @@ class EpicManagerApp:
             session["pw_wave_attempts"] = 0
             session["email_wave_attempts"] = 0
             session["consecutive_required_errors"] = 0
-            session["pause_btn"].config(text="Pause", bg="#475569", fg="white")
+            session["otp_fill_failures"] = 0
+            self._update_flat_button(
+                session["pause_btn"],
+                text="Pause",
+                bg=t["secondary"],
+                fg=t["fg"],
+                hover_bg=t["secondary_hover"],
+                border=t["border"],
+            )
             modal.destroy()
 
             def finish_wake():
@@ -2707,23 +3027,31 @@ class EpicManagerApp:
 
             _resume_and_wake_async(finish_wake)
 
-        btn_row = tk.Frame(modal)
-        btn_row.pack(fill="x", padx=12, pady=6)
-        tk.Button(
+        btn_row = tk.Frame(modal, bg=t["bg"])
+        btn_row.pack(fill="x", padx=14, pady=6)
+        self._make_flat_button(
             btn_row,
-            text="Submit & Resume Auto",
-            font=("Arial", 9, "bold"),
-            bg="#0074e4",
-            fg="white",
+            text="SUBMIT & RESUME",
             command=submit_manual,
-        ).pack(side="left", padx=(0, 6))
-        tk.Button(
+            bg=t["primary"],
+            fg=t["primary_fg"],
+            hover_bg=t["primary_hover"],
+            border=t["primary"],
+            font_size=9,
+            padx=12,
+            pady=5,
+        ).pack(side="left", padx=(0, 8))
+        self._make_flat_button(
             btn_row,
-            text="Retry Ledger Auth",
-            font=("Arial", 9, "bold"),
-            bg="#0284c7",
-            fg="white",
+            text="RETRY LEDGER AUTH",
             command=trigger_ledger_auth_now,
+            bg=t["info_bg"],
+            fg=t["info"],
+            hover_bg=t["info_border"],
+            border=t["info_border"],
+            font_size=9,
+            padx=12,
+            pady=5,
         ).pack(side="left")
 
     def add_buyer_row(
@@ -2741,86 +3069,121 @@ class EpicManagerApp:
         recovered=False,
         created_at_ms=None,
     ):
-        row = tk.Frame(self.list_frame, bg="#ffffff", pady=5, relief="ridge", bd=1)
-        row.pack(fill="x", padx=4, pady=2)
+        t = LEDGER_THEME
+        fnt = getattr(self, "ui_font", "Consolas")
+        base_label, color = STATE_LABELS.get(initial_state, (initial_state, t["muted"]))
 
-        info_col = tk.Frame(row, bg="#ffffff")
-        info_col.pack(side="left", padx=8, fill="x", expand=True)
+        row = tk.Frame(
+            self.list_frame,
+            bg=t["card"],
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            bd=0,
+        )
+        row.pack(fill="x", padx=6, pady=3)
+
+        accent_bar = tk.Frame(row, bg=color, width=3)
+        accent_bar.pack(side="left", fill="y")
+
+        info_col = tk.Frame(row, bg=t["card"], pady=6)
+        info_col.pack(side="left", padx=10, fill="x", expand=True)
 
         tk.Label(
             info_col,
-            text=f"BUYER: {buyer_username or buyer_name}",
-            font=("Arial", 10, "bold"),
-            bg="#ffffff",
+            text=f"{buyer_username or buyer_name}",
+            font=(fnt, 10, "bold"),
+            bg=t["card"],
+            fg=t["fg"],
             anchor="w",
         ).pack(fill="x")
 
-        base_label, color = STATE_LABELS.get(initial_state, (initial_state, "#4b5563"))
         status_label = tk.Label(
             info_col,
             text=base_label,
-            font=("Arial", 8, "bold"),
+            font=(fnt, 8, "bold"),
             fg=color,
-            bg="#ffffff",
+            bg=t["card"],
             anchor="w",
         )
         status_label.pack(fill="x")
 
-        controls_col = tk.Frame(row, bg="#ffffff")
-        controls_col.pack(side="right", padx=4)
+        controls_col = tk.Frame(row, bg=t["card"])
+        controls_col.pack(side="right", padx=8)
 
-        tk.Button(
+        self._make_flat_button(
             controls_col,
-            text="Focus",
-            font=("Arial", 8, "bold"),
-            bg="#0074e4",
-            fg="white",
+            text="FOCUS",
             command=lambda b=buyer_name: self.focus_buyer_window(b),
+            bg=t["info_bg"],
+            fg=t["info"],
+            hover_bg=t["info_border"],
+            border=t["info_border"],
+            font_size=8,
+            padx=7,
+            pady=3,
         ).pack(side="left", padx=2)
 
-        tk.Button(
+        self._make_flat_button(
             controls_col,
-            text="Input",
-            font=("Arial", 8, "bold"),
-            bg="#7c3aed",
-            fg="white",
+            text="INPUT",
             command=lambda b=buyer_name: self.open_manual_input_modal(b),
+            bg=t["secondary"],
+            fg=t["violet"],
+            hover_bg=t["secondary_hover"],
+            border=t["border"],
+            font_size=8,
+            padx=7,
+            pady=3,
         ).pack(side="left", padx=2)
 
-        pause_btn = tk.Button(
+        pause_btn = self._make_flat_button(
             controls_col,
             text="Pause",
-            font=("Arial", 8, "bold"),
-            bg="#475569",
-            fg="white",
-            width=5,
             command=lambda b=buyer_name: self.toggle_pause_auto(b),
+            bg=t["secondary"],
+            fg=t["fg"],
+            hover_bg=t["secondary_hover"],
+            border=t["border"],
+            font_size=8,
+            padx=6,
+            pady=3,
+            width=5,
         )
         pause_btn.pack(side="left", padx=2)
 
         btn_text = "Wake" if is_sleeping else "Sleep"
-        btn_bg = "#ffc107" if is_sleeping else "#6c757d"
-        btn_fg = "black" if is_sleeping else "white"
+        btn_bg = t["amber_bg"] if is_sleeping else t["secondary"]
+        btn_fg = t["amber"] if is_sleeping else t["muted"]
+        btn_hover = t["amber_border"] if is_sleeping else t["secondary_hover"]
+        btn_bdr = t["amber_border"] if is_sleeping else t["border"]
 
-        sleep_btn = tk.Button(
+        sleep_btn = self._make_flat_button(
             controls_col,
             text=btn_text,
-            font=("Arial", 8, "bold"),
+            command=lambda b=buyer_name: self.toggle_sleep(b),
             bg=btn_bg,
             fg=btn_fg,
+            hover_bg=btn_hover,
+            border=btn_bdr,
+            font_size=8,
+            padx=6,
+            pady=3,
             width=5,
-            command=lambda b=buyer_name: self.toggle_sleep(b),
         )
         sleep_btn.pack(side="left", padx=2)
 
-        tk.Button(
+        self._make_flat_button(
             controls_col,
-            text="Kill & Wipe",
-            font=("Arial", 8, "bold"),
-            bg="#ff4444",
-            fg="white",
+            text="KILL",
             command=lambda b=buyer_name: self.kill_single_session(b),
-        ).pack(side="left", padx=2)
+            bg=t["danger_bg"],
+            fg=t["negative"],
+            hover_bg=t["destructive"],
+            border=t["danger_border"],
+            font_size=8,
+            padx=7,
+            pady=3,
+        ).pack(side="left", padx=(2, 0))
 
         session_obj = {
             "buyer_key": buyer_name,
@@ -2828,6 +3191,7 @@ class EpicManagerApp:
             "pid": pid,
             "dir": profile_dir,
             "row": row,
+            "accent_bar": accent_bar,
             "port": port,
             "sleeping": is_sleeping,
             "sleep_btn": sleep_btn,
@@ -2856,6 +3220,7 @@ class EpicManagerApp:
             "pw_wave_attempts": 0,
             "email_wave_attempts": 0,
             "consecutive_required_errors": 0,
+            "otp_fill_failures": 0,
             "worker_started": False,
             "notified_wrong_email": False,
             "notified_wrong_password": False,
@@ -3205,6 +3570,15 @@ class EpicManagerApp:
                                 break
 
                 if existing:
+                    existing_pid = existing.get("pid")
+                    if existing_pid and not psutil.pid_exists(existing_pid):
+                        self._log_diag(
+                            f"[QUEUE] Dead Chrome PID {existing_pid} for buyer={existing.get('buyer_username') or existing['buyer_key']} — replacing session"
+                        )
+                        self.kill_single_session(existing["buyer_key"], sync_kill=True)
+                        existing = None
+
+                if existing:
                     if chat_id and not existing.get("chat_id"):
                         existing["chat_id"] = chat_id
                     if deal_id and not existing.get("deal_id"):
@@ -3226,9 +3600,17 @@ class EpicManagerApp:
                     existing["pw_wave_attempts"] = 0
                     existing["email_wave_attempts"] = 0
                     existing["consecutive_required_errors"] = 0
+                    existing["otp_fill_failures"] = 0
                     existing["woken_by_peek"] = False
                     existing["manual_launch"] = False
-                    existing["pause_btn"].config(text="Pause", bg="#475569", fg="white")
+                    self._update_flat_button(
+                        existing["pause_btn"],
+                        text="Pause",
+                        bg=LEDGER_THEME["secondary"],
+                        fg=LEDGER_THEME["fg"],
+                        hover_bg=LEDGER_THEME["secondary_hover"],
+                        border=LEDGER_THEME["border"],
+                    )
                     self._save_session_meta(existing)
                     if existing.get("sleeping"):
                         self.set_session_sleeping(existing["buyer_key"], False, from_ui=True)
@@ -3451,7 +3833,7 @@ class EpicManagerApp:
                 err_msg = data.get("error") if isinstance(data, dict) else None
                 if manual:
                     label_err = err_msg or (f"HTTP {status_code}" if status_code else "Offline")
-                    self._set_reap_status_text(f"Check failed ({str(label_err)[:24]})", "#dc2626")
+                    self._set_reap_status_text(f"Check failed ({str(label_err)[:24]})", LEDGER_THEME["negative"])
                 return {
                     "ok": False,
                     "error": err_msg or f"HTTP {status_code}",
@@ -3502,9 +3884,9 @@ class EpicManagerApp:
 
             if to_kill:
                 prefix = "Killed" if manual else "Auto-killed"
-                self._set_reap_status_text(f"{prefix} {len(to_kill)} completed", "#16a34a")
+                self._set_reap_status_text(f"{prefix} {len(to_kill)} completed", LEDGER_THEME["primary"])
             elif manual:
-                self._set_reap_status_text("No completed orders open", "#4b5563")
+                self._set_reap_status_text("No completed orders open", LEDGER_THEME["muted"])
 
             return {"ok": True, "checked": len(items), "killed": to_kill}
         finally:
@@ -3525,7 +3907,7 @@ class EpicManagerApp:
                 pass
 
     def trigger_kill_completed_now(self):
-        self._set_reap_status_text("Checking completed…", "#0284c7")
+        self._set_reap_status_text("Checking completed…", LEDGER_THEME["info"])
         threading.Thread(
             target=lambda: self.check_and_kill_completed_sessions(manual=True),
             daemon=True,
@@ -3865,14 +4247,38 @@ class EpicManagerApp:
         cdp = session["cdp"]
         self.set_session_status(buyer_key, "LINKING_LEDGER")
 
-        status_code, gen_data = self._ledger_post(
-            "/api/epic/generate",
-            {
-                "externalOrderId": session.get("deal_id"),
-                "chatId": session.get("chat_id"),
-                "buyerUsername": session.get("buyer_username"),
-            },
-        )
+        gen_attempts = 3
+        status_code, gen_data = 0, {}
+        for attempt in range(gen_attempts):
+            if not self._session_alive(buyer_key):
+                return False
+            status_code, gen_data = self._ledger_post(
+                "/api/epic/generate",
+                {
+                    "externalOrderId": session.get("deal_id"),
+                    "chatId": session.get("chat_id"),
+                    "buyerUsername": session.get("buyer_username"),
+                },
+            )
+            if status_code not in (0, 404, 500, 502, 503, 504) or attempt >= gen_attempts - 1:
+                break
+            delay = 2.5 if attempt == 0 else 4.0
+            if status_code == 404:
+                self.set_session_status(
+                    buyer_key,
+                    "LINKING_LEDGER",
+                    f"Waiting for Ledger sync… (retry {attempt + 2}/{gen_attempts})",
+                )
+            else:
+                self.set_session_status(
+                    buyer_key,
+                    "LINKING_LEDGER",
+                    f"Retrying Ledger… ({attempt + 2}/{gen_attempts})",
+                )
+            for _ in range(max(1, int(round(delay / 0.25)))):
+                if not self._session_alive(buyer_key):
+                    return False
+                time.sleep(0.25)
 
         if status_code == 404:
             self.set_session_status(buyer_key, "NO_LEDGER_ORDER")
@@ -3938,9 +4344,10 @@ class EpicManagerApp:
                     f"""
                     (() => {{
                       {SHARED_VISIBILITY_JS}
-                      const btns = Array.from(document.querySelectorAll('button[type="submit"], button')).filter(b => !b.disabled && isVisible(b, 12, 12));
+                      const btns = Array.from(document.querySelectorAll('button[type="submit"], button, a, [role="button"]'))
+                        .filter(b => !b.disabled && !(typeof b.getAttribute === 'function' && b.getAttribute('aria-disabled') === 'true') && isVisible(b, 12, 12));
                       return btns.find(b => {{
-                        const t = (b.innerText || '').trim().toLowerCase();
+                        const t = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').trim().toLowerCase();
                         if (/cancel|deny|reject|decline|отмена|отклон|выйти|switch/i.test(t)) return false;
                         return /confirm|allow|continue|link|approve|authorize|подтверд|разреш|продолж|привяз/i.test(t);
                       }}) || null;
@@ -4044,7 +4451,16 @@ class EpicManagerApp:
             if req_count >= 3:
                 session["auto_paused"] = True
                 session["auto_slept_state"] = None
-                self.run_on_ui(lambda btn=session["pause_btn"]: btn.config(text="Auto", bg="#0284c7", fg="white"))
+                self.run_on_ui(
+                    lambda btn=session["pause_btn"]: self._update_flat_button(
+                        btn,
+                        text="Auto",
+                        bg=LEDGER_THEME["info_bg"],
+                        fg=LEDGER_THEME["info"],
+                        hover_bg=LEDGER_THEME["info_border"],
+                        border=LEDGER_THEME["info_border"],
+                    )
+                )
                 self.set_session_status(buyer_key, "MANUAL", "Form rejected input (Required)")
                 return
             time.sleep(random.uniform(1.5, 2.5))
@@ -4185,322 +4601,456 @@ class EpicManagerApp:
         cdp = session["cdp"]
         q = session["cred_queue"]
         last_logged_state = None
+        consecutive_loop_errors = 0
+        stuck_kind = None
+        stuck_since = 0.0
+        watchdog_reloads = 0
+        soft_wake_sent = False
 
-        # Give newly spawned Chrome a moment to open its debugging port
-        for _ in range(25):
-            if not self._session_alive(buyer_key):
-                return
-            try:
-                cdp.eval_js("return Boolean(document.body);")
-                break
-            except Exception:
-                time.sleep(0.3)
-
-        if session.get("start_minimized") and not session.get("minimized_once") and not session.get("user_focused"):
-            session["minimized_once"] = True
-            parked = False
-            for _ in range(8):
-                if session.get("user_focused") or not self._session_alive(buyer_key):
-                    break
-                if self.park_buyer_window_offscreen(buyer_key):
-                    parked = True
-                    break
-                time.sleep(0.2)
-            if not parked and not session.get("user_focused"):
-                self.minimize_buyer_window(buyer_key)
-                cdp.ensure_background_active(viewport_collapsed=True, doc_hidden=True)
-            else:
-                cdp.ensure_background_active(viewport_collapsed=False, doc_hidden=True)
-
-        while self._session_alive(buyer_key):
-            if not self._wait_if_paused_or_sleeping(session):
-                return
-
-            if session.get("state") in ACTIVE_AUTO_STATES or session.get("pending_2fa_code"):
-                if self._is_session_window_minimized(session):
-                    self.park_buyer_window_offscreen(buyer_key)
-
-            if session.get("force_ledger_auth"):
-                session["force_ledger_auth"] = False
-                session["auto_slept_state"] = None
-                self._run_ledger_auth(session)
-                return
-
-            st = self._detect_state_safe(session)
-            kind = st.get("kind")
-            state_sig = (
-                kind,
-                st.get("mfaChannel"),
-                st.get("hasEmailInput"),
-                st.get("hasPasswordInput"),
-                (st.get("errorText") or "")[:80],
-            )
-            if state_sig != last_logged_state:
-                last_logged_state = state_sig
-                self._log_diag(
-                    f"[EPIC] buyer={session.get('buyer_username')} kind={kind} mfa={st.get('mfaChannel')} "
-                    f"hasEmail={st.get('hasEmailInput')} hasPass={st.get('hasPasswordInput')} "
-                    f"err={repr((st.get('errorText') or '')[:80])}"
-                )
-
-            if kind == "CAPTCHA":
-                self._wait_while_captcha(session, session.get("state"))
-                time.sleep(random.uniform(1.8, 2.6))
-                continue
-
-            if kind == "LOGGED_IN":
-                session["auto_slept_state"] = None
-                if self._run_ledger_auth(session):
+        try:
+            # Give newly spawned Chrome a moment to open its debugging port
+            for _ in range(25):
+                if not self._session_alive(buyer_key):
                     return
-                # Wait for user Retry Auth or kill
-                session["auto_paused"] = True
-                self.run_on_ui(lambda: session["pause_btn"].config(text="Auto", bg="#0284c7", fg="white"))
-                continue
-
-            if kind == "PROVIDER_CHOOSER":
-                cdp.click_by_js(
-                    f"""
-                    (() => {{
-                      {SHARED_VISIBILITY_JS}
-                      const btn = document.querySelector('#login-with-epic');
-                      if (btn && !btn.disabled && isVisible(btn, 12, 12)) return btn;
-                      return Array.from(document.querySelectorAll('button, a, [role="button"]'))
-                        .filter(el => !el.disabled && isVisible(el, 12, 12))
-                        .find(el => /sign in with epic|войти через epic|войти с помощью epic/i.test(el.innerText || '')) || null;
-                    }})()
-                    """
-                )
-                time.sleep(0.8)
-                continue
-
-            if kind == "WRONG_EMAIL_REGISTER":
-                bad_email = session.get("current_email")
-                q.mark_email_invalid(bad_email)
-                session["current_email"] = None
                 try:
-                    cdp.navigate("https://www.epicgames.com/id/login")
+                    cdp.eval_js("return Boolean(document.body);")
+                    break
                 except Exception:
-                    pass
-                time.sleep(1.0)
-                next_em = q.get_next_email()
-                if not next_em:
-                    self._enter_wait_and_sleep(
-                        session,
-                        "WRONG_EMAIL",
-                        notify_flag="notified_wrong_email",
-                        notify_msg=MSG_WRONG_EMAIL,
-                    )
-                continue
+                    time.sleep(0.3)
 
-            if kind == "MFA_SETUP_PROMPT":
-                time.sleep(random.uniform(0.35, 0.7))
-                clicked_maybe_later = cdp.click_by_js(
-                    rf"""
-                    (() => {{
-                      {SHARED_VISIBILITY_JS}
-                      const re = /maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить/i;
-                      const exactRe = /^(?:maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить)$/i;
-                      const norm = (el) => (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
-                      const isDisabled = (el) => {{
-                        if (!el) return true;
-                        if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
-                        const p = typeof el.closest === 'function' ? el.closest('button, a, [role="button"]') : null;
-                        return Boolean(p && (p.disabled || (typeof p.getAttribute === 'function' && p.getAttribute('aria-disabled') === 'true')));
-                      }};
-                      const matches = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex], span'))
-                        .filter(el => isVisible(el, 8, 8) && !isDisabled(el))
-                        .filter(el => {{
-                          const t = norm(el);
-                          return t.length > 0 && t.length < 60 && re.test(t);
-                        }});
-                      if (!matches.length) return null;
-                      matches.sort((a, b) => {{
-                        const aExact = exactRe.test(norm(a)) ? 0 : 1;
-                        const bExact = exactRe.test(norm(b)) ? 0 : 1;
-                        if (aExact !== bExact) return aExact - bExact;
-                        const aHasChild = matches.some(o => o !== a && typeof a.contains === 'function' && a.contains(o)) ? 1 : 0;
-                        const bHasChild = matches.some(o => o !== b && typeof b.contains === 'function' && b.contains(o)) ? 1 : 0;
-                        if (aHasChild !== bHasChild) return aHasChild - bHasChild;
-                        return norm(a).length - norm(b).length;
-                      }});
-                      const best = matches[0];
-                      if (best && best.tagName === 'SPAN' && typeof best.closest === 'function') {{
-                        const interactive = best.closest('button, a, [role="button"]');
-                        if (interactive && isVisible(interactive, 8, 8) && !isDisabled(interactive)) {{
-                          const pTxt = norm(interactive);
-                          if (pTxt.length > 0 && pTxt.length < 60 && exactRe.test(pTxt)) return interactive;
-                        }}
-                      }}
-                      return best;
-                    }})()
-                    """
-                )
-                self._log_diag(
-                    f"[2FA_SETUP] buyer={session.get('buyer_username')} clicked_maybe_later={clicked_maybe_later}"
-                )
-                time.sleep(random.uniform(0.9, 1.4))
-                continue
-
-            if kind in ("MFA_METHOD_CHOOSER", "MFA_PROMPT"):
-                channel = st.get("mfaChannel")
-                should_switch_to_email = (
-                    not session.get("mfa_email_switch_attempted")
-                    and (
-                        kind == "MFA_METHOD_CHOOSER"
-                        or (channel in ("app", "sms") and st.get("hasTryAnotherWay"))
-                    )
-                )
-                if should_switch_to_email:
-                    session["mfa_email_switch_attempted"] = True
-                    switched = self._try_switch_2fa_to_email(session, initial_kind=kind)
-                    if not switched:
-                        session["mfa_email_unavailable"] = True
-                    continue
-
-                if kind == "MFA_METHOD_CHOOSER":
-                    # Email option unavailable on chooser: keep browser awake so user can choose manually
-                    self.set_session_status(buyer_key, "WAITING_2FA_APP", "Choose 2FA method")
-                    session["wake_event"].wait(timeout=1.5)
-                    session["wake_event"].clear()
-                    continue
-
-                if st.get("hasAppPushMfa") and not st.get("hasReadyOtpInput"):
-                    self.set_session_status(buyer_key, "WAITING_2FA_APP", "Approve in Epic app / Choose 2FA")
-                    session["wake_event"].wait(timeout=1.5)
-                    session["wake_event"].clear()
-                    continue
-
-                code = None
-                with session["input_lock"]:
-                    code = session.get("pending_2fa_code")
-                    if code:
-                        session["pending_2fa_code"] = None
-
-                if not code:
-                    target_state = (
-                        "WAITING_2FA_APP"
-                        if (channel == "app" and session.get("mfa_email_unavailable"))
-                        else "WAITING_2FA_EMAIL"
-                    )
-                    self._enter_wait_and_sleep(
-                        session,
-                        target_state,
-                        notify_flag="notified_2fa",
-                        notify_msg=MSG_NEED_2FA_EMAIL,
-                    )
-                    continue
-
-                session["auto_slept_state"] = None
-                self.set_session_status(buyer_key, "SUBMITTING_2FA")
-                filled = cdp.fill_2fa_code(code)
-                self._log_diag(f"[2FA] buyer={session.get('buyer_username')} otp_filled={filled}")
-                time.sleep(random.uniform(0.6, 1.0))
-                check_st = self._detect_state_safe(session)
-                if check_st.get("kind") in ("MFA_PROMPT", "MFA_METHOD_CHOOSER", "UNKNOWN"):
-                    self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
-
-                deadline = time.time() + 10.0
-                while time.time() < deadline and self._session_alive(buyer_key):
-                    after_st = self._detect_state_safe(session)
-                    if after_st.get("kind") == "CAPTCHA":
-                        after_st = self._wait_while_captcha(session, "SUBMITTING_2FA")
-                    if after_st.get("kind") == "LOGGED_IN":
+            if session.get("start_minimized") and not session.get("minimized_once") and not session.get("user_focused"):
+                session["minimized_once"] = True
+                parked = False
+                for _ in range(8):
+                    if session.get("user_focused") or not self._session_alive(buyer_key):
                         break
-                    err_low = (after_st.get("errorText") or "").lower()
-                    if re.search(r"invalid|expired|incorrect|неверн|истек|ошибк", err_low):
-                        session["auto_slept_state"] = None
-                        session["wait_started_at_ms"] = int(time.time() * 1000)
-                        self.send_playerok_message_for_session(session, MSG_INVALID_2FA)
+                    if self.park_buyer_window_offscreen(buyer_key):
+                        parked = True
                         break
-                    time.sleep(0.35)
-                continue
-
-            if kind == "EMAIL_INPUT":
-                err_low = (st.get("errorText") or "").lower()
-                is_required_err = bool(re.search(r"\brequired\b|обязательн", err_low))
-                if is_required_err:
-                    req_count = int(session.get("consecutive_required_errors") or 0) + 1
-                    session["consecutive_required_errors"] = req_count
-                    if req_count >= 3:
-                        session["auto_paused"] = True
-                        session["auto_slept_state"] = None
-                        self.run_on_ui(lambda btn=session["pause_btn"]: btn.config(text="Auto", bg="#0284c7", fg="white"))
-                        self.set_session_status(buyer_key, "MANUAL", "Form rejected input (Required)")
-                        continue
-                    time.sleep(random.uniform(1.5, 2.5))
+                    time.sleep(0.2)
+                if not parked and not session.get("user_focused"):
+                    self.minimize_buyer_window(buyer_key)
+                    cdp.ensure_background_active(viewport_collapsed=True, doc_hidden=True)
                 else:
-                    session["consecutive_required_errors"] = 0
+                    cdp.ensure_background_active(viewport_collapsed=False, doc_hidden=True)
 
-                if session.get("current_email") and not is_required_err and re.search(
-                    r"not found|invalid email|valid email|doesn't exist|не найден|некорректн|неверный адрес|не удалось найти",
-                    err_low,
-                ):
-                    q.mark_email_invalid(session["current_email"])
-                    session["current_email"] = None
+            while self._session_alive(buyer_key):
+                try:
+                    if not self._wait_if_paused_or_sleeping(session):
+                        return
 
-                next_em, _ = q.get_next_combo()
-                if not next_em:
-                    next_em = q.get_next_email()
-                if not next_em:
-                    wait_state, detail, notify_flag, notify_msg = self._resolve_missing_email_wait_state(q)
-                    self._enter_wait_and_sleep(
-                        session,
-                        wait_state,
-                        detail=detail,
-                        notify_flag=notify_flag,
-                        notify_msg=notify_msg,
-                    )
-                    continue
+                    pid = session.get("pid")
+                    if pid and not psutil.pid_exists(pid):
+                        self._log_diag(
+                            f"[EPIC] Chrome exited for buyer={session.get('buyer_username') or buyer_key}"
+                        )
+                        self.set_session_status(buyer_key, "PAUSED", "Browser closed — Re-Auth or Kill")
+                        return
 
-                email_wave = int(session.get("email_wave_attempts") or 0)
-                if email_wave >= MAX_AUTO_EMAIL_ATTEMPTS_PER_WAVE:
-                    self._enter_wait_and_sleep(
-                        session,
-                        "WRONG_EMAIL",
-                        detail="Waiting for Buyer / Manual",
-                        notify_flag="notified_wrong_email",
-                        notify_msg=MSG_WRONG_EMAIL,
-                    )
-                    continue
-                if email_wave >= 1:
-                    delay = random.uniform(*EMAIL_RETRY_COOLDOWN_RANGE)
-                    if not self._interruptible_cooldown(
-                        session, delay, "ENTERING_EMAIL", "Cooling down before next email"
-                    ):
+                    if session.get("state") in ACTIVE_AUTO_STATES or session.get("pending_2fa_code"):
+                        if self._is_session_window_minimized(session):
+                            self.park_buyer_window_offscreen(buyer_key)
+
+                    if session.get("force_ledger_auth"):
+                        session["force_ledger_auth"] = False
+                        session["auto_slept_state"] = None
+                        if self._run_ledger_auth(session):
+                            return
+                        session["auto_paused"] = True
+                        self.run_on_ui(
+                            lambda btn=session["pause_btn"]: self._update_flat_button(
+                                btn,
+                                text="Auto",
+                                bg=LEDGER_THEME["info_bg"],
+                                fg=LEDGER_THEME["info"],
+                                hover_bg=LEDGER_THEME["info_border"],
+                                border=LEDGER_THEME["info_border"],
+                            )
+                        )
                         continue
 
-                time.sleep(random.uniform(0.3, 0.6))
-                session["current_email"] = next_em
-                session["notified_wrong_email"] = False
-                session["auto_slept_state"] = None
-                session["email_wave_attempts"] = email_wave + 1
-                self.set_session_status(buyer_key, "ENTERING_EMAIL", next_em)
-                if not cdp.fill_input_by_js(EMAIL_INPUT_EXPR, next_em):
-                    self._log_diag(f"[EPIC] buyer={session.get('buyer_username')} email fill failed (retrying)")
-                    time.sleep(0.5)
-                    continue
+                    st = self._detect_state_safe(session)
+                    kind = st.get("kind")
+                    consecutive_loop_errors = 0
+                    state_sig = (
+                        kind,
+                        st.get("mfaChannel"),
+                        st.get("hasEmailInput"),
+                        st.get("hasPasswordInput"),
+                        (st.get("errorText") or "")[:80],
+                    )
+                    if state_sig != last_logged_state:
+                        last_logged_state = state_sig
+                        self._log_diag(
+                            f"[EPIC] buyer={session.get('buyer_username')} kind={kind} mfa={st.get('mfaChannel')} "
+                            f"hasEmail={st.get('hasEmailInput')} hasPass={st.get('hasPasswordInput')} "
+                            f"err={repr((st.get('errorText') or '')[:80])}"
+                        )
 
-                time.sleep(random.uniform(0.45, 0.85))
-                self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
+                    cur_url = str(st.get("url") or "").lower()
+                    if cur_url.startswith("chrome-error://"):
+                        self._log_diag(
+                            f"[WATCHDOG] buyer={session.get('buyer_username')} chrome-error -> navigating login"
+                        )
+                        cdp.navigate("https://www.epicgames.com/id/login")
+                        stuck_kind = None
+                        stuck_since = 0.0
+                        soft_wake_sent = False
+                        time.sleep(1.2)
+                        continue
 
-                deadline = time.time() + 10.0
-                while time.time() < deadline and self._session_alive(buyer_key):
-                    nxt = self._detect_state_safe(session)
-                    nxt_err = (nxt.get("errorText") or "").lower()
-                    if nxt.get("kind") != "EMAIL_INPUT" or (nxt_err and not re.search(r"\brequired\b|обязательн", nxt_err)):
-                        break
-                    time.sleep(0.25)
-                continue
+                    if kind in ("LOADING", "UNKNOWN"):
+                        now = time.time()
+                        if kind != stuck_kind:
+                            stuck_kind = kind
+                            stuck_since = now
+                            soft_wake_sent = False
+                        else:
+                            stuck_sec = now - stuck_since
+                            if cur_url == "about:blank" and stuck_sec > 8.0:
+                                self._log_diag(
+                                    f"[WATCHDOG] buyer={session.get('buyer_username')} about:blank > 8s -> navigating login"
+                                )
+                                cdp.navigate("https://www.epicgames.com/id/login")
+                                stuck_since = now
+                                soft_wake_sent = False
+                                time.sleep(1.0)
+                                continue
+                            if stuck_sec > 20.0 and not soft_wake_sent:
+                                soft_wake_sent = True
+                                cdp.ensure_background_active(viewport_collapsed=True, doc_hidden=True)
+                            elif stuck_sec > 40.0 and watchdog_reloads < 2:
+                                watchdog_reloads += 1
+                                self._log_diag(
+                                    f"[WATCHDOG] buyer={session.get('buyer_username')} stuck {kind} {stuck_sec:.0f}s -> reload {watchdog_reloads}/2"
+                                )
+                                cdp.call("Page.reload", {"ignoreCache": False})
+                                stuck_since = time.time()
+                                soft_wake_sent = False
+                                time.sleep(1.5)
+                                continue
+                    else:
+                        stuck_kind = None
+                        stuck_since = 0.0
+                        soft_wake_sent = False
 
-            if kind == "COMBINED_LOGIN":
-                self._submit_password_step(session, st, include_email=True)
-                continue
+                    if kind == "CAPTCHA":
+                        self._wait_while_captcha(session, session.get("state"))
+                        time.sleep(random.uniform(1.8, 2.6))
+                        continue
 
-            if kind == "PASSWORD_INPUT":
-                self._submit_password_step(session, st, include_email=False)
-                continue
+                    if kind == "LOGGED_IN":
+                        session["auto_slept_state"] = None
+                        if self._run_ledger_auth(session):
+                            return
+                        # Wait for user Retry Auth or kill
+                        session["auto_paused"] = True
+                        self.run_on_ui(
+                            lambda btn=session["pause_btn"]: self._update_flat_button(
+                                btn,
+                                text="Auto",
+                                bg=LEDGER_THEME["info_bg"],
+                                fg=LEDGER_THEME["info"],
+                                hover_bg=LEDGER_THEME["info_border"],
+                                border=LEDGER_THEME["info_border"],
+                            )
+                        )
+                        continue
 
-            time.sleep(0.3)
+                    if kind == "PROVIDER_CHOOSER":
+                        cdp.click_by_js(
+                            f"""
+                            (() => {{
+                              {SHARED_VISIBILITY_JS}
+                              const btn = document.querySelector('#login-with-epic');
+                              if (btn && !btn.disabled && isVisible(btn, 12, 12)) return btn;
+                              return Array.from(document.querySelectorAll('button, a, [role="button"]'))
+                                .filter(el => !el.disabled && isVisible(el, 12, 12))
+                                .find(el => /sign in with epic|войти через epic|войти с помощью epic/i.test(el.innerText || '')) || null;
+                            }})()
+                            """
+                        )
+                        time.sleep(0.8)
+                        continue
+
+                    if kind == "WRONG_EMAIL_REGISTER":
+                        bad_email = session.get("current_email")
+                        q.mark_email_invalid(bad_email)
+                        session["current_email"] = None
+                        try:
+                            cdp.navigate("https://www.epicgames.com/id/login")
+                        except Exception:
+                            pass
+                        time.sleep(1.0)
+                        next_em = q.get_next_email()
+                        if not next_em:
+                            self._enter_wait_and_sleep(
+                                session,
+                                "WRONG_EMAIL",
+                                notify_flag="notified_wrong_email",
+                                notify_msg=MSG_WRONG_EMAIL,
+                            )
+                        continue
+
+                    if kind == "MFA_SETUP_PROMPT":
+                        time.sleep(random.uniform(0.35, 0.7))
+                        clicked_maybe_later = cdp.click_by_js(
+                            rf"""
+                            (() => {{
+                              {SHARED_VISIBILITY_JS}
+                              const re = /maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить/i;
+                              const exactRe = /^(?:maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить)$/i;
+                              const norm = (el) => (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+                              const isDisabled = (el) => {{
+                                if (!el) return true;
+                                if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
+                                const p = typeof el.closest === 'function' ? el.closest('button, a, [role="button"]') : null;
+                                return Boolean(p && (p.disabled || (typeof p.getAttribute === 'function' && p.getAttribute('aria-disabled') === 'true')));
+                              }};
+                              const matches = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex], span'))
+                                .filter(el => isVisible(el, 8, 8) && !isDisabled(el))
+                                .filter(el => {{
+                                  const t = norm(el);
+                                  return t.length > 0 && t.length < 60 && re.test(t);
+                                }});
+                              if (!matches.length) return null;
+                              matches.sort((a, b) => {{
+                                const aExact = exactRe.test(norm(a)) ? 0 : 1;
+                                const bExact = exactRe.test(norm(b)) ? 0 : 1;
+                                if (aExact !== bExact) return aExact - bExact;
+                                const aHasChild = matches.some(o => o !== a && typeof a.contains === 'function' && a.contains(o)) ? 1 : 0;
+                                const bHasChild = matches.some(o => o !== b && typeof b.contains === 'function' && b.contains(o)) ? 1 : 0;
+                                if (aHasChild !== bHasChild) return aHasChild - bHasChild;
+                                return norm(a).length - norm(b).length;
+                              }});
+                              const best = matches[0];
+                              if (best && best.tagName === 'SPAN' && typeof best.closest === 'function') {{
+                                const interactive = best.closest('button, a, [role="button"]');
+                                if (interactive && isVisible(interactive, 8, 8) && !isDisabled(interactive)) {{
+                                  const pTxt = norm(interactive);
+                                  if (pTxt.length > 0 && pTxt.length < 60 && exactRe.test(pTxt)) return interactive;
+                                }}
+                              }}
+                              return best;
+                            }})()
+                            """
+                        )
+                        self._log_diag(
+                            f"[2FA_SETUP] buyer={session.get('buyer_username')} clicked_maybe_later={clicked_maybe_later}"
+                        )
+                        time.sleep(random.uniform(0.9, 1.4))
+                        continue
+
+                    if kind in ("MFA_METHOD_CHOOSER", "MFA_PROMPT"):
+                        channel = st.get("mfaChannel")
+                        should_switch_to_email = (
+                            not session.get("mfa_email_switch_attempted")
+                            and (
+                                kind == "MFA_METHOD_CHOOSER"
+                                or (channel in ("app", "sms") and st.get("hasTryAnotherWay"))
+                            )
+                        )
+                        if should_switch_to_email:
+                            session["mfa_email_switch_attempted"] = True
+                            switched = self._try_switch_2fa_to_email(session, initial_kind=kind)
+                            if not switched:
+                                session["mfa_email_unavailable"] = True
+                            continue
+
+                        if kind == "MFA_METHOD_CHOOSER":
+                            # Email option unavailable on chooser: keep browser awake so user can choose manually
+                            self.set_session_status(buyer_key, "WAITING_2FA_APP", "Choose 2FA method")
+                            session["wake_event"].wait(timeout=1.5)
+                            session["wake_event"].clear()
+                            continue
+
+                        if st.get("hasAppPushMfa") and not st.get("hasReadyOtpInput"):
+                            self.set_session_status(buyer_key, "WAITING_2FA_APP", "Approve in Epic app / Choose 2FA")
+                            session["wake_event"].wait(timeout=1.5)
+                            session["wake_event"].clear()
+                            continue
+
+                        code = None
+                        with session["input_lock"]:
+                            code = session.get("pending_2fa_code")
+                            if code:
+                                session["pending_2fa_code"] = None
+
+                        if not code:
+                            target_state = (
+                                "WAITING_2FA_APP"
+                                if (channel == "app" and session.get("mfa_email_unavailable"))
+                                else "WAITING_2FA_EMAIL"
+                            )
+                            self._enter_wait_and_sleep(
+                                session,
+                                target_state,
+                                notify_flag="notified_2fa",
+                                notify_msg=MSG_NEED_2FA_EMAIL,
+                            )
+                            continue
+
+                        session["auto_slept_state"] = None
+                        self.set_session_status(buyer_key, "SUBMITTING_2FA")
+                        filled = cdp.fill_2fa_code(code)
+                        if not filled:
+                            cdp.ensure_background_active(viewport_collapsed=True, doc_hidden=True)
+                            time.sleep(0.6)
+                            filled = cdp.fill_2fa_code(code)
+                        self._log_diag(f"[2FA] buyer={session.get('buyer_username')} otp_filled={filled}")
+                        if not filled:
+                            fail_count = int(session.get("otp_fill_failures") or 0) + 1
+                            session["otp_fill_failures"] = fail_count
+                            if fail_count >= 3:
+                                session["auto_paused"] = True
+                                self.run_on_ui(
+                                    lambda btn=session["pause_btn"]: self._update_flat_button(
+                                        btn,
+                                        text="Auto",
+                                        bg=LEDGER_THEME["info_bg"],
+                                        fg=LEDGER_THEME["info"],
+                                        hover_bg=LEDGER_THEME["info_border"],
+                                        border=LEDGER_THEME["info_border"],
+                                    )
+                                )
+                                self.set_session_status(buyer_key, "MANUAL", "2FA input failed — enter manually")
+                                continue
+                            with session["input_lock"]:
+                                if not session.get("pending_2fa_code"):
+                                    session["pending_2fa_code"] = code
+                            time.sleep(0.8)
+                            continue
+
+                        session["otp_fill_failures"] = 0
+                        time.sleep(random.uniform(0.6, 1.0))
+                        check_st = self._detect_state_safe(session)
+                        if check_st.get("kind") in ("MFA_PROMPT", "MFA_METHOD_CHOOSER", "UNKNOWN"):
+                            self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
+
+                        deadline = time.time() + 10.0
+                        while time.time() < deadline and self._session_alive(buyer_key):
+                            after_st = self._detect_state_safe(session)
+                            if after_st.get("kind") == "CAPTCHA":
+                                after_st = self._wait_while_captcha(session, "SUBMITTING_2FA")
+                            if after_st.get("kind") in ("LOGGED_IN", "MFA_SETUP_PROMPT", "ACTIVATE_PAGE"):
+                                break
+                            err_low = (after_st.get("errorText") or "").lower()
+                            if re.search(r"invalid|expired|incorrect|неверн|истек|ошибк", err_low):
+                                session["auto_slept_state"] = None
+                                session["notified_2fa"] = True
+                                session["wait_started_at_ms"] = int(time.time() * 1000)
+                                self.send_playerok_message_for_session(session, MSG_INVALID_2FA)
+                                break
+                            time.sleep(0.35)
+                        continue
+
+                    if kind == "EMAIL_INPUT":
+                        err_low = (st.get("errorText") or "").lower()
+                        is_required_err = bool(re.search(r"\brequired\b|обязательн", err_low))
+                        if is_required_err:
+                            req_count = int(session.get("consecutive_required_errors") or 0) + 1
+                            session["consecutive_required_errors"] = req_count
+                            if req_count >= 3:
+                                session["auto_paused"] = True
+                                session["auto_slept_state"] = None
+                                self.run_on_ui(
+                                    lambda btn=session["pause_btn"]: self._update_flat_button(
+                                        btn,
+                                        text="Auto",
+                                        bg=LEDGER_THEME["info_bg"],
+                                        fg=LEDGER_THEME["info"],
+                                        hover_bg=LEDGER_THEME["info_border"],
+                                        border=LEDGER_THEME["info_border"],
+                                    )
+                                )
+                                self.set_session_status(buyer_key, "MANUAL", "Form rejected input (Required)")
+                                continue
+                            time.sleep(random.uniform(1.5, 2.5))
+                        else:
+                            session["consecutive_required_errors"] = 0
+
+                        if session.get("current_email") and not is_required_err and re.search(
+                            r"not found|invalid email|valid email|doesn't exist|не найден|некорректн|неверный адрес|не удалось найти",
+                            err_low,
+                        ):
+                            q.mark_email_invalid(session["current_email"])
+                            session["current_email"] = None
+
+                        next_em, _ = q.get_next_combo()
+                        if not next_em:
+                            next_em = q.get_next_email()
+                        if not next_em:
+                            wait_state, detail, notify_flag, notify_msg = self._resolve_missing_email_wait_state(q)
+                            self._enter_wait_and_sleep(
+                                session,
+                                wait_state,
+                                detail=detail,
+                                notify_flag=notify_flag,
+                                notify_msg=notify_msg,
+                            )
+                            continue
+
+                        email_wave = int(session.get("email_wave_attempts") or 0)
+                        if email_wave >= MAX_AUTO_EMAIL_ATTEMPTS_PER_WAVE:
+                            self._enter_wait_and_sleep(
+                                session,
+                                "WRONG_EMAIL",
+                                detail="Waiting for Buyer / Manual",
+                                notify_flag="notified_wrong_email",
+                                notify_msg=MSG_WRONG_EMAIL,
+                            )
+                            continue
+                        if email_wave >= 1:
+                            delay = random.uniform(*EMAIL_RETRY_COOLDOWN_RANGE)
+                            if not self._interruptible_cooldown(
+                                session, delay, "ENTERING_EMAIL", "Cooling down before next email"
+                            ):
+                                continue
+
+                        time.sleep(random.uniform(0.3, 0.6))
+                        session["current_email"] = next_em
+                        session["notified_wrong_email"] = False
+                        session["auto_slept_state"] = None
+                        session["email_wave_attempts"] = email_wave + 1
+                        self.set_session_status(buyer_key, "ENTERING_EMAIL", next_em)
+                        if not cdp.fill_input_by_js(EMAIL_INPUT_EXPR, next_em):
+                            self._log_diag(f"[EPIC] buyer={session.get('buyer_username')} email fill failed (retrying)")
+                            time.sleep(0.5)
+                            continue
+
+                        time.sleep(random.uniform(0.45, 0.85))
+                        self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
+
+                        deadline = time.time() + 10.0
+                        while time.time() < deadline and self._session_alive(buyer_key):
+                            nxt = self._detect_state_safe(session)
+                            nxt_err = (nxt.get("errorText") or "").lower()
+                            if nxt.get("kind") != "EMAIL_INPUT" or (nxt_err and not re.search(r"\brequired\b|обязательн", nxt_err)):
+                                break
+                            time.sleep(0.25)
+                        continue
+
+                    if kind == "COMBINED_LOGIN":
+                        self._submit_password_step(session, st, include_email=True)
+                        continue
+
+                    if kind == "PASSWORD_INPUT":
+                        self._submit_password_step(session, st, include_email=False)
+                        continue
+
+                    time.sleep(0.3)
+                except Exception as exc:
+                    consecutive_loop_errors += 1
+                    self._log_diag(
+                        f"[ERR] buyer={session.get('buyer_username') or buyer_key} loop error #{consecutive_loop_errors}: {exc}"
+                    )
+                    try:
+                        cdp.close()
+                    except Exception:
+                        pass
+                    time.sleep(min(5.0, 0.75 * consecutive_loop_errors))
+        finally:
+            session["worker_started"] = False
 
 
 if __name__ == "__main__":
