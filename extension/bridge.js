@@ -1154,6 +1154,8 @@
         return { label: 'Auth Error', color: '#f87171', bg: 'rgba(248,113,113,0.14)', border: 'rgba(248,113,113,0.32)' };
       case 'WAITING_CREDENTIALS':
         return { label: 'Waiting Creds', color: '#a78bfa', bg: 'rgba(167,139,250,0.14)', border: 'rgba(167,139,250,0.32)' };
+      case 'MANUAL_LOGIN':
+        return { label: 'Manual Login', color: '#60a5fa', bg: 'rgba(43,111,247,0.16)', border: 'rgba(43,111,247,0.34)' };
       case 'NO_LEDGER_ORDER':
         return { label: 'Sync Order', color: '#fbbf24', bg: 'rgba(251,191,36,0.14)', border: 'rgba(251,191,36,0.32)' };
       case 'PAUSED':
@@ -1318,7 +1320,9 @@
           const emailCount = Number(res.emails || 0);
           const passCount = Number(res.passwords || res.combos || 0);
           const invalidLoginCount = Number(res.invalidLogins || 0);
-          if (emailCount > 0 || res.combos > 0) {
+          if (res.manualLoginMode) {
+            applyAuthStatusPill(statusSpan, 'Manual Login — Enter Creds', '#60a5fa', 'rgba(43,111,247,0.16)', 'rgba(43,111,247,0.34)');
+          } else if (emailCount > 0 || res.combos > 0) {
             applyAuthStatusPill(statusSpan, `Queued (${emailCount || 1} email, ${passCount} pass)`, '#22c55e', 'rgba(34,197,94,0.14)', 'rgba(34,197,94,0.32)');
           } else if (invalidLoginCount > 0) {
             applyAuthStatusPill(statusSpan, `Not an email${passCount > 0 ? ` (${passCount} pass)` : ''}`, '#fbbf24', 'rgba(251,191,36,0.14)', 'rgba(251,191,36,0.32)');

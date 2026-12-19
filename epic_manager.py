@@ -54,6 +54,16 @@ LOCAL_BRIDGE_PORT = int(os.environ.get("EPIC_MANAGER_PORT", "48123"))
 LOCAL_BRIDGE_TOKEN = os.environ.get("EPIC_MANAGER_TOKEN", "pk-epic-mgr-local-9f4e2a7c1b8d3e6f")
 LEDGER_BASE_URL = os.environ.get("LEDGER_BASE_URL", "https://ledger-one-gules.vercel.app").rstrip("/")
 SESSION_META_FILENAME = ".epic_session_meta.json"
+SETTINGS_FILE_PATH = os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+    "epic_manager_settings.json",
+)
+DEFAULT_MANAGER_SETTINGS = {
+    "manual_login_mode": False,
+    "auto_kill_completed": True,
+    "auto_minimize_on_wait": True,
+    "always_on_top": True,
+}
 COMPLETED_REAP_INTERVAL_SEC = 12.0
 MANUAL_REAP_GRACE_SEC = 60.0
 MAX_AUTO_PW_ATTEMPTS_PER_WAVE = 3
@@ -95,6 +105,7 @@ SLEEPABLE_WAIT_STATES = WAIT_POLL_STATES | {"AUTHENTICATED"}
 
 WATCHABLE_STATES = {
     "STARTING",
+    "MANUAL_LOGIN",
     "WAITING_CREDENTIALS",
     "ENTERING_EMAIL",
     "WRONG_EMAIL",
@@ -133,6 +144,7 @@ LEDGER_THEME = {
 
 STATE_LABELS = {
     "MANUAL": ("Manual Browser", "#929292"),
+    "MANUAL_LOGIN": ("Manual Login", "#38bdf8"),
     "STARTING": ("Starting Chrome…", "#38bdf8"),
     "WAITING_CREDENTIALS": ("Waiting Credentials", "#c084fc"),
     "ENTERING_EMAIL": ("Entering Email…", "#38bdf8"),
@@ -2107,7 +2119,15 @@ class EpicManagerApp:
         self.root.geometry("800x600")
         self.root.minsize(700, 440)
         self.root.configure(bg=t["bg"])
-        self.root.attributes("-topmost", True)
+
+        self.settings_path = SETTINGS_FILE_PATH
+        loaded_cfg = self._load_manager_settings()
+        self.manual_login_mode = loaded_cfg["manual_login_mode"]
+        self.auto_kill_completed = loaded_cfg["auto_kill_completed"]
+        self.auto_minimize_on_wait = loaded_cfg["auto_minimize_on_wait"]
+        self.always_on_top = loaded_cfg["always_on_top"]
+
+        self.root.attributes("-topmost", self.always_on_top)
         self._apply_dark_titlebar(self.root)
 
         try:
@@ -2133,18 +2153,43 @@ class EpicManagerApp:
         self.webhook_secret = load_webhook_secret()
         self.bridge_server = None
         self.reap_lock = threading.Lock()
-        self.auto_kill_completed = True
-        self.auto_kill_completed_var = tk.BooleanVar(value=True)
+        self.manual_login_mode_var = tk.BooleanVar(value=self.manual_login_mode)
+        self.auto_kill_completed_var = tk.BooleanVar(value=self.auto_kill_completed)
+        self.auto_minimize_on_wait_var = tk.BooleanVar(value=self.auto_minimize_on_wait)
+        self.always_on_top_var = tk.BooleanVar(value=self.always_on_top)
         self.auto_auth_enabled = False
         self.auto_auth_pending = None
         self.auto_auth_var = tk.BooleanVar(value=False)
+        self._active_tab = "sessions"
 
-        # Header Bar
+        # Scrollbar Theme
+        try:
+            style = ttk.Style(root)
+            style.theme_use("clam")
+            style.configure(
+                "Ledger.Vertical.TScrollbar",
+                troughcolor=t["bg"],
+                background=t["border"],
+                darkcolor=t["border"],
+                lightcolor=t["border"],
+                bordercolor=t["bg"],
+                arrowcolor=t["muted"],
+                borderwidth=0,
+                relief="flat",
+            )
+            style.map(
+                "Ledger.Vertical.TScrollbar",
+                background=[("active", t["muted"])],
+            )
+        except Exception:
+            pass
+
+        # Persistent Header Bar + Tab Navigation
         top_frame = tk.Frame(root, bg=t["bg"])
-        top_frame.pack(fill="x", padx=16, pady=(12, 8))
+        top_frame.pack(fill="x", padx=16, pady=(12, 6))
 
         header_row = tk.Frame(top_frame, bg=t["bg"])
-        header_row.pack(fill="x", pady=(0, 10))
+        header_row.pack(fill="x", pady=(0, 8))
         brand_box = tk.Frame(header_row, bg=t["bg"])
         brand_box.pack(side="left")
         tk.Frame(brand_box, bg=t["primary"], width=10, height=10).pack(side="left", padx=(0, 8))
@@ -2176,16 +2221,66 @@ class EpicManagerApp:
         )
         self.bridge_label.pack(side="right")
 
+        tab_bar = tk.Frame(top_frame, bg=t["bg"])
+        tab_bar.pack(fill="x")
+        self.tab_sessions_btn = self._make_flat_button(
+            tab_bar,
+            text="SESSIONS",
+            command=lambda: self.switch_tab("sessions"),
+            bg=t["card"],
+            fg=t["primary"],
+            hover_bg=t["secondary_hover"],
+            border=t["primary"],
+            font_size=8,
+            padx=14,
+            pady=4,
+        )
+        self.tab_sessions_btn.pack(side="left", padx=(0, 6))
+        self.tab_settings_btn = self._make_flat_button(
+            tab_bar,
+            text="SETTINGS",
+            command=lambda: self.switch_tab("settings"),
+            bg=t["bg"],
+            fg=t["muted"],
+            hover_bg=t["secondary_hover"],
+            border=t["border"],
+            font_size=8,
+            padx=14,
+            pady=4,
+        )
+        self.tab_settings_btn.pack(side="left")
+
+        self.mode_badge_btn = self._make_flat_button(
+            tab_bar,
+            text="MODE: FULL AUTO",
+            command=lambda: self.switch_tab("settings"),
+            bg=t["card"],
+            fg=t["primary"],
+            hover_bg=t["secondary_hover"],
+            border=t["border"],
+            font_size=8,
+            padx=10,
+            pady=4,
+        )
+        self.mode_badge_btn.pack(side="right")
+
+        # Tab Body Container
+        self.tab_body = tk.Frame(root, bg=t["bg"])
+        self.tab_body.pack(fill="both", expand=True)
+
+        # ---------- SESSIONS TAB ----------
+        self.sessions_tab_frame = tk.Frame(self.tab_body, bg=t["bg"])
+
         # Launch & Action Card
         launch_card = tk.Frame(
-            top_frame,
+            self.sessions_tab_frame,
             bg=t["card"],
             highlightthickness=1,
             highlightbackground=t["border"],
             padx=12,
             pady=10,
         )
-        launch_card.pack(fill="x")
+        launch_card.pack(fill="x", padx=16, pady=(2, 4))
 
         tk.Label(
             launch_card,
@@ -2255,7 +2350,7 @@ class EpicManagerApp:
         ).pack(side="left")
 
         # Status & Toggles Strip
-        status_row = tk.Frame(root, bg=t["bg"])
+        status_row = tk.Frame(self.sessions_tab_frame, bg=t["bg"])
         status_row.pack(fill="x", padx=16, pady=(6, 4))
         self.count_label = tk.Label(
             status_row,
@@ -2306,29 +2401,8 @@ class EpicManagerApp:
         self.reap_status_label.pack(side="right", padx=(0, 10))
 
         # Scrollable Dark List Area
-        try:
-            style = ttk.Style(root)
-            style.theme_use("clam")
-            style.configure(
-                "Ledger.Vertical.TScrollbar",
-                troughcolor=t["bg"],
-                background=t["border"],
-                darkcolor=t["border"],
-                lightcolor=t["border"],
-                bordercolor=t["bg"],
-                arrowcolor=t["muted"],
-                borderwidth=0,
-                relief="flat",
-            )
-            style.map(
-                "Ledger.Vertical.TScrollbar",
-                background=[("active", t["muted"])],
-            )
-        except Exception:
-            pass
-
         container = tk.Frame(
-            root,
+            self.sessions_tab_frame,
             bg=t["bg"],
             highlightthickness=1,
             highlightbackground=t["border"],
@@ -2356,11 +2430,8 @@ class EpicManagerApp:
         self.canvas.pack(side="left", fill="both", expand=True)
         self.scrollbar.pack(side="right", fill="y")
 
-        # Mousewheel scrolling
-        self.canvas.bind_all("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
-
         # Bottom Actions
-        bottom_frame = tk.Frame(root, bg=t["bg"])
+        bottom_frame = tk.Frame(self.sessions_tab_frame, bg=t["bg"])
         bottom_frame.pack(fill="x", padx=16, pady=(6, 12))
         self._make_flat_button(
             bottom_frame,
@@ -2374,6 +2445,16 @@ class EpicManagerApp:
             pady=7,
         ).pack(fill="x")
 
+        # ---------- SETTINGS TAB ----------
+        self.settings_tab_frame = tk.Frame(self.tab_body, bg=t["bg"])
+        self._build_settings_tab_ui()
+
+        # Context-aware mousewheel scrolling across active tab
+        self.root.bind_all("<MouseWheel>", self._handle_mousewheel)
+
+        self._refresh_mode_ui()
+        self.switch_tab("sessions")
+
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
 
         # Recover already-open buyer windows WITHOUT waking them all at once
@@ -2385,8 +2466,438 @@ class EpicManagerApp:
         if os.name == "nt":
             threading.Thread(target=self.window_interaction_watcher, daemon=True).start()
 
+    def _build_settings_tab_ui(self):
+        t = LEDGER_THEME
+        fnt = getattr(self, "ui_font", "Consolas")
+
+        settings_container = tk.Frame(self.settings_tab_frame, bg=t["bg"], bd=0)
+        settings_container.pack(fill="both", expand=True, padx=16, pady=(2, 12))
+
+        self.settings_canvas = tk.Canvas(settings_container, bg=t["bg"], highlightthickness=0, bd=0)
+        settings_sb = ttk.Scrollbar(
+            settings_container,
+            orient="vertical",
+            command=self.settings_canvas.yview,
+            style="Ledger.Vertical.TScrollbar",
+        )
+        settings_inner = tk.Frame(self.settings_canvas, bg=t["bg"])
+        settings_inner.bind(
+            "<Configure>",
+            lambda _e: self.settings_canvas.configure(scrollregion=self.settings_canvas.bbox("all")),
+        )
+        win_id = self.settings_canvas.create_window((0, 0), window=settings_inner, anchor="nw")
+        self.settings_canvas.bind("<Configure>", lambda e: self.settings_canvas.itemconfig(win_id, width=e.width))
+        self.settings_canvas.configure(yscrollcommand=settings_sb.set)
+        self.settings_canvas.pack(side="left", fill="both", expand=True)
+        settings_sb.pack(side="right", fill="y")
+
+        # Card 1: LOGIN MODE
+        mode_card = tk.Frame(
+            settings_inner,
+            bg=t["card"],
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            padx=14,
+            pady=12,
+        )
+        mode_card.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            mode_card,
+            text="LOGIN MODE",
+            font=(fnt, 9, "bold"),
+            bg=t["card"],
+            fg=t["fg"],
+        ).pack(anchor="w")
+        tk.Label(
+            mode_card,
+            text="Saved automatically · Applies immediately to new & active browsers.",
+            font=(fnt, 8),
+            bg=t["card"],
+            fg=t["muted"],
+        ).pack(anchor="w", pady=(2, 10))
+
+        self.mode_full_auto_card, self.mode_full_auto_badge, self.mode_full_auto_title, self.mode_full_auto_desc = (
+            self._build_mode_option_card(
+                mode_card,
+                title="FULL AUTO",
+                description=(
+                    "Auto-fills email & password from PlayerOK, switches 2FA to email, waits for & "
+                    "enters 6-digit code, bypasses popups, and confirms with Ledger in background."
+                ),
+                on_click=lambda: self.set_manual_login_mode(False),
+            )
+        )
+        self.mode_full_auto_card.pack(fill="x", pady=(0, 8))
+
+        (
+            self.mode_manual_login_card,
+            self.mode_manual_login_badge,
+            self.mode_manual_login_title,
+            self.mode_manual_login_desc,
+        ) = self._build_mode_option_card(
+            mode_card,
+            title="MANUAL EMAIL & PASSWORD",
+            description=(
+                "Opens browser on-screen so you enter email & password yourself. Automatically switches "
+                "2FA to email, requests & inputs the 6-digit code, dismisses popups, confirms with "
+                "Ledger, and sends messages as usual."
+            ),
+            on_click=lambda: self.set_manual_login_mode(True),
+        )
+        self.mode_manual_login_card.pack(fill="x")
+
+        # Card 2: AUTOMATION & WINDOW
+        auto_card = tk.Frame(
+            settings_inner,
+            bg=t["card"],
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            padx=14,
+            pady=12,
+        )
+        auto_card.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            auto_card,
+            text="AUTOMATION & WINDOW",
+            font=(fnt, 9, "bold"),
+            bg=t["card"],
+            fg=t["fg"],
+        ).pack(anchor="w", pady=(0, 8))
+
+        checkbox_items = (
+            ("AUTO-AUTH NEW ORDERS", t["primary"], self.auto_auth_var, self._toggle_auto_auth_from_ui),
+            ("AUTO-KILL COMPLETED ORDERS", t["fg"], self.auto_kill_completed_var, self._toggle_auto_kill_completed),
+            (
+                "AUTO-MINIMIZE WHEN WAITING FOR 2FA / AUTHENTICATED",
+                t["fg"],
+                self.auto_minimize_on_wait_var,
+                self._toggle_auto_minimize_on_wait,
+            ),
+            (
+                "KEEP MANAGER WINDOW ALWAYS ON TOP",
+                t["fg"],
+                self.always_on_top_var,
+                self._toggle_always_on_top,
+            ),
+        )
+        for label_text, fg_color, var, cmd in checkbox_items:
+            tk.Checkbutton(
+                auto_card,
+                text=label_text,
+                font=(fnt, 8, "bold"),
+                bg=t["card"],
+                fg=fg_color,
+                activebackground=t["card"],
+                activeforeground=fg_color,
+                selectcolor=t["secondary"],
+                highlightthickness=0,
+                bd=0,
+                anchor="w",
+                cursor="hand2",
+                variable=var,
+                command=cmd,
+            ).pack(fill="x", pady=3)
+
+        # Card 3: BRIDGE & DEFAULTS
+        info_card = tk.Frame(
+            settings_inner,
+            bg=t["card"],
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            padx=14,
+            pady=12,
+        )
+        info_card.pack(fill="x")
+        tk.Label(
+            info_card,
+            text="BRIDGE & DEFAULTS",
+            font=(fnt, 9, "bold"),
+            bg=t["card"],
+            fg=t["fg"],
+        ).pack(anchor="w", pady=(0, 6))
+
+        for line in (
+            f"LOCAL BRIDGE: http://{LOCAL_BRIDGE_HOST}:{LOCAL_BRIDGE_PORT}",
+            f"LEDGER: {LEDGER_BASE_URL}",
+            f"SETTINGS FILE: {self.settings_path}",
+        ):
+            tk.Label(
+                info_card,
+                text=line,
+                font=(fnt, 8),
+                bg=t["card"],
+                fg=t["muted"],
+                anchor="w",
+                justify="left",
+            ).pack(fill="x", pady=1)
+
+        btn_row = tk.Frame(info_card, bg=t["card"])
+        btn_row.pack(fill="x", pady=(10, 0))
+        self._make_flat_button(
+            btn_row,
+            text="RESET DEFAULTS",
+            command=self.reset_manager_settings,
+            bg=t["secondary"],
+            fg=t["fg"],
+            hover_bg=t["secondary_hover"],
+            border=t["border"],
+            font_size=8,
+            padx=12,
+            pady=4,
+        ).pack(side="left")
+
+    def _build_mode_option_card(self, parent, title, description, on_click):
+        t = LEDGER_THEME
+        fnt = getattr(self, "ui_font", "Consolas")
+        card = tk.Frame(
+            parent,
+            bg=t["card"],
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            padx=12,
+            pady=10,
+            cursor="hand2",
+        )
+        top = tk.Frame(card, bg=t["card"], cursor="hand2")
+        top.pack(fill="x")
+        title_lbl = tk.Label(
+            top,
+            text=title,
+            font=(fnt, 9, "bold"),
+            bg=t["card"],
+            fg=t["fg"],
+            anchor="w",
+            cursor="hand2",
+        )
+        title_lbl.pack(side="left")
+        badge_lbl = tk.Label(
+            top,
+            text="SELECT",
+            font=(fnt, 7, "bold"),
+            bg=t["secondary"],
+            fg=t["muted"],
+            padx=7,
+            pady=2,
+            cursor="hand2",
+        )
+        badge_lbl.pack(side="right")
+        desc_lbl = tk.Label(
+            card,
+            text=description,
+            font=(fnt, 8),
+            bg=t["card"],
+            fg=t["muted"],
+            anchor="w",
+            justify="left",
+            wraplength=670,
+            cursor="hand2",
+        )
+        desc_lbl.pack(fill="x", pady=(5, 0))
+        for widget in (card, top, title_lbl, badge_lbl, desc_lbl):
+            widget.bind("<Button-1>", lambda _e, fn=on_click: fn())
+        card._top_row = top
+        return card, badge_lbl, title_lbl, desc_lbl
+
+    def _handle_mousewheel(self, event):
+        step = int(-1 * (event.delta / 120))
+        if getattr(self, "_active_tab", "sessions") == "settings":
+            target = getattr(self, "settings_canvas", None)
+        else:
+            target = getattr(self, "canvas", None)
+        if target and target.winfo_exists():
+            target.yview_scroll(step, "units")
+
+    def switch_tab(self, tab_name):
+        t = LEDGER_THEME
+        target_tab = "settings" if tab_name == "settings" else "sessions"
+        self._active_tab = target_tab
+        sessions_frame = getattr(self, "sessions_tab_frame", None)
+        settings_frame = getattr(self, "settings_tab_frame", None)
+        if target_tab == "settings":
+            if sessions_frame:
+                sessions_frame.pack_forget()
+            if settings_frame:
+                settings_frame.pack(fill="both", expand=True)
+            self._update_flat_button(
+                getattr(self, "tab_sessions_btn", None),
+                bg=t["bg"],
+                fg=t["muted"],
+                hover_bg=t["secondary_hover"],
+                border=t["border"],
+            )
+            self._update_flat_button(
+                getattr(self, "tab_settings_btn", None),
+                bg=t["card"],
+                fg=t["primary"],
+                hover_bg=t["secondary_hover"],
+                border=t["primary"],
+            )
+        else:
+            if settings_frame:
+                settings_frame.pack_forget()
+            if sessions_frame:
+                sessions_frame.pack(fill="both", expand=True)
+            self._update_flat_button(
+                getattr(self, "tab_sessions_btn", None),
+                bg=t["card"],
+                fg=t["primary"],
+                hover_bg=t["secondary_hover"],
+                border=t["primary"],
+            )
+            self._update_flat_button(
+                getattr(self, "tab_settings_btn", None),
+                bg=t["bg"],
+                fg=t["muted"],
+                hover_bg=t["secondary_hover"],
+                border=t["border"],
+            )
+
+    def _load_manager_settings(self):
+        cfg = dict(DEFAULT_MANAGER_SETTINGS)
+        path = getattr(self, "settings_path", SETTINGS_FILE_PATH)
+        if not path or not os.path.exists(path):
+            return cfg
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                for k in DEFAULT_MANAGER_SETTINGS:
+                    if isinstance(raw.get(k), bool):
+                        cfg[k] = raw[k]
+        except Exception:
+            pass
+        return cfg
+
+    def _save_manager_settings(self):
+        path = getattr(self, "settings_path", SETTINGS_FILE_PATH)
+        if not path:
+            return
+        data = {
+            "manual_login_mode": bool(getattr(self, "manual_login_mode", False)),
+            "auto_kill_completed": bool(getattr(self, "auto_kill_completed", True)),
+            "auto_minimize_on_wait": bool(getattr(self, "auto_minimize_on_wait", True)),
+            "always_on_top": bool(getattr(self, "always_on_top", True)),
+        }
+        try:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+
+    def _refresh_mode_ui(self):
+        t = LEDGER_THEME
+        is_manual = bool(getattr(self, "manual_login_mode", False))
+        badge_btn = getattr(self, "mode_badge_btn", None)
+        if badge_btn and badge_btn.winfo_exists():
+            if is_manual:
+                self._update_flat_button(
+                    badge_btn,
+                    text="MODE: MANUAL LOGIN",
+                    bg=t["info_bg"],
+                    fg=t["info"],
+                    hover_bg=t["info_border"],
+                    border=t["info_border"],
+                )
+            else:
+                self._update_flat_button(
+                    badge_btn,
+                    text="MODE: FULL AUTO",
+                    bg=t["card"],
+                    fg=t["primary"],
+                    hover_bg=t["secondary_hover"],
+                    border=t["border"],
+                )
+
+        def style_card(card, badge, title_lbl, desc_lbl, active):
+            if not card or not card.winfo_exists():
+                return
+            bg = t["secondary"] if active else t["card"]
+            bdr = t["primary"] if active else t["border"]
+            card.config(bg=bg, highlightbackground=bdr, highlightcolor=bdr)
+            if getattr(card, "_top_row", None):
+                card._top_row.config(bg=bg)
+            title_lbl.config(bg=bg, fg=t["primary"] if active else t["fg"])
+            desc_lbl.config(bg=bg, fg=t["fg"] if active else t["muted"])
+            badge.config(
+                text="ACTIVE" if active else "SELECT",
+                bg=t["primary"] if active else t["secondary"],
+                fg=t["primary_fg"] if active else t["muted"],
+            )
+
+        style_card(
+            getattr(self, "mode_full_auto_card", None),
+            getattr(self, "mode_full_auto_badge", None),
+            getattr(self, "mode_full_auto_title", None),
+            getattr(self, "mode_full_auto_desc", None),
+            not is_manual,
+        )
+        style_card(
+            getattr(self, "mode_manual_login_card", None),
+            getattr(self, "mode_manual_login_badge", None),
+            getattr(self, "mode_manual_login_title", None),
+            getattr(self, "mode_manual_login_desc", None),
+            is_manual,
+        )
+
+    def _wake_all_sessions(self):
+        with self.sessions_lock:
+            snapshot = list(self.active_sessions.values())
+        for s in snapshot:
+            evt = s.get("wake_event")
+            if evt:
+                evt.set()
+
+    def set_manual_login_mode(self, enabled):
+        self.manual_login_mode = bool(enabled)
+        var = getattr(self, "manual_login_mode_var", None)
+        if var is not None:
+            var.set(self.manual_login_mode)
+        self._refresh_mode_ui()
+        self._save_manager_settings()
+        self._log_diag(f"[SETTINGS] manual_login_mode -> {self.manual_login_mode}")
+        self._wake_all_sessions()
+
     def _toggle_auto_kill_completed(self):
         self.auto_kill_completed = bool(self.auto_kill_completed_var.get())
+        self._save_manager_settings()
+
+    def _toggle_auto_minimize_on_wait(self):
+        self.auto_minimize_on_wait = bool(self.auto_minimize_on_wait_var.get())
+        self._save_manager_settings()
+
+    def _toggle_always_on_top(self):
+        self.always_on_top = bool(self.always_on_top_var.get())
+        try:
+            self.root.attributes("-topmost", self.always_on_top)
+        except Exception:
+            pass
+        self._save_manager_settings()
+
+    def reset_manager_settings(self):
+        self.manual_login_mode = DEFAULT_MANAGER_SETTINGS["manual_login_mode"]
+        self.auto_kill_completed = DEFAULT_MANAGER_SETTINGS["auto_kill_completed"]
+        self.auto_minimize_on_wait = DEFAULT_MANAGER_SETTINGS["auto_minimize_on_wait"]
+        self.always_on_top = DEFAULT_MANAGER_SETTINGS["always_on_top"]
+        for attr, val in (
+            ("manual_login_mode_var", self.manual_login_mode),
+            ("auto_kill_completed_var", self.auto_kill_completed),
+            ("auto_minimize_on_wait_var", self.auto_minimize_on_wait),
+            ("always_on_top_var", self.always_on_top),
+        ):
+            var = getattr(self, attr, None)
+            if var is not None:
+                var.set(val)
+        try:
+            self.root.attributes("-topmost", self.always_on_top)
+        except Exception:
+            pass
+        self._refresh_mode_ui()
+        self._save_manager_settings()
+        self._log_diag("[SETTINGS] reset defaults")
+        self._wake_all_sessions()
 
     def _toggle_auto_auth_from_ui(self):
         enabled = bool(self.auto_auth_var.get())
@@ -2778,7 +3289,7 @@ class EpicManagerApp:
             return t["amber"]
         if state in ("WAITING_CREDENTIALS", "WAITING_2FA_EMAIL"):
             return t["violet"]
-        if state in ACTIVE_AUTO_STATES and state != "STARTING":
+        if (state in ACTIVE_AUTO_STATES and state != "STARTING") or state == "MANUAL_LOGIN":
             return t["info"]
         return t["primary"]
 
@@ -3478,6 +3989,7 @@ class EpicManagerApp:
             messagebox.showerror("Error", str(exc))
             return
 
+        is_manual_login = bool(getattr(self, "manual_login_mode", False))
         session = self.add_buyer_row(
             safe_name,
             proc.pid,
@@ -3485,8 +3997,13 @@ class EpicManagerApp:
             port,
             is_sleeping=False,
             buyer_username=buyer_name,
-            initial_state="MANUAL",
+            initial_state="MANUAL_LOGIN" if is_manual_login else "MANUAL",
         )
+        if is_manual_login:
+            session["start_minimized"] = False
+            session["minimized_once"] = True
+            session["user_focused"] = True
+            self.ensure_worker_running(safe_name)
         self._save_session_meta(session)
 
     def kill_single_session(self, buyer_name, sync_kill=False):
@@ -3611,6 +4128,7 @@ class EpicManagerApp:
             "ledgerRpc": ledger_rpc_copy,
             "autoAuthEnabled": bool(getattr(self, "auto_auth_enabled", False)),
             "pendingAutoAuth": getattr(self, "auto_auth_pending", None),
+            "manualLoginMode": bool(getattr(self, "manual_login_mode", False)),
         }
 
     def ack_outbox_message(self, msg_id):
@@ -3663,6 +4181,7 @@ class EpicManagerApp:
 
         def apply_on_ui():
             try:
+                is_manual_login = bool(getattr(self, "manual_login_mode", False))
                 with self.sessions_lock:
                     existing = self.active_sessions.get(safe_name)
                     if not existing and chat_id:
@@ -3714,13 +4233,16 @@ class EpicManagerApp:
                         border=LEDGER_THEME["border"],
                     )
                     self._save_session_meta(existing)
-                    if existing.get("sleeping"):
+                    if is_manual_login:
+                        self.focus_buyer_window(existing["buyer_key"])
+                    elif existing.get("sleeping"):
                         self.set_session_sleeping(existing["buyer_key"], False, from_ui=True)
                     self.ensure_worker_running(existing["buyer_key"])
                     existing["wake_event"].set()
                     summary = existing["cred_queue"].snapshot_summary()
                     self._log_diag(
                         f"[QUEUE] reused buyer={existing.get('buyer_username')} chat={(chat_id or '')[:8]} "
+                        f"manual_login={is_manual_login} "
                         f"emails={summary['emails']} combos={summary['combos']} passwords={summary['passwords']} "
                         f"invalid={summary['invalidLogins']}"
                     )
@@ -3729,11 +4251,12 @@ class EpicManagerApp:
                         "reused": True,
                         "buyer": existing.get("buyer_username"),
                         "state": existing.get("state"),
+                        "manualLoginMode": is_manual_login,
                         **summary,
                     }
                     return
 
-                proc, profile_dir, port = self._spawn_chrome_process(safe_name, start_minimized=True)
+                proc, profile_dir, port = self._spawn_chrome_process(safe_name, start_minimized=not is_manual_login)
                 session = self.add_buyer_row(
                     safe_name,
                     proc.pid,
@@ -3743,11 +4266,11 @@ class EpicManagerApp:
                     chat_id=chat_id,
                     deal_id=deal_id,
                     buyer_username=raw_buyer or safe_name,
-                    initial_state="STARTING",
+                    initial_state="MANUAL_LOGIN" if is_manual_login else "STARTING",
                 )
-                session["start_minimized"] = True
-                session["minimized_once"] = False
-                session["user_focused"] = False
+                session["start_minimized"] = not is_manual_login
+                session["minimized_once"] = is_manual_login
+                session["user_focused"] = is_manual_login
                 session["parked_offscreen"] = False
                 session["woken_by_peek"] = False
                 session["cred_queue"].add_initial_data(
@@ -3765,6 +4288,7 @@ class EpicManagerApp:
                 summary = session["cred_queue"].snapshot_summary()
                 self._log_diag(
                     f"[QUEUE] opened buyer={session['buyer_username']} chat={(chat_id or '')[:8]} "
+                    f"manual_login={is_manual_login} "
                     f"emails={summary['emails']} combos={summary['combos']} passwords={summary['passwords']} "
                     f"invalid={summary['invalidLogins']}"
                 )
@@ -3773,6 +4297,7 @@ class EpicManagerApp:
                     "reused": False,
                     "buyer": session["buyer_username"],
                     "state": session["state"],
+                    "manualLoginMode": is_manual_login,
                     **summary,
                 }
             except Exception as exc:
@@ -3818,6 +4343,8 @@ class EpicManagerApp:
 
         state = target.get("state")
         if state not in WATCHABLE_STATES:
+            return {"ok": True, "ignored": True}
+        if state == "MANUAL_LOGIN":
             return {"ok": True, "ignored": True}
 
         wait_since = int(target.get("wait_started_at_ms") or 0)
@@ -4562,6 +5089,12 @@ class EpicManagerApp:
                         if session.get("cdp"):
                             self._sync_banner_now(session)
                             time.sleep(0.25)
+                            if (
+                                bool(getattr(self, "manual_login_mode", False))
+                                and bool(getattr(self, "auto_minimize_on_wait", True))
+                                and not session.get("parked_offscreen")
+                            ):
+                                self.minimize_buyer_window(buyer_key)
                         self.set_session_sleeping(buyer_key, True)
                         return True
                     if epic_status in ("expired", "error"):
@@ -4602,6 +5135,12 @@ class EpicManagerApp:
             if session.get("cdp"):
                 self._sync_banner_now(session)
                 time.sleep(0.35)
+                if (
+                    bool(getattr(self, "manual_login_mode", False))
+                    and bool(getattr(self, "auto_minimize_on_wait", True))
+                    and not session.get("parked_offscreen")
+                ):
+                    self.minimize_buyer_window(buyer_key)
             self.set_session_sleeping(buyer_key, True)
 
         if session.get("sleeping"):
@@ -4943,6 +5482,26 @@ class EpicManagerApp:
                                 border=LEDGER_THEME["info_border"],
                             )
                         )
+                        continue
+
+                    manual_login_active = bool(getattr(self, "manual_login_mode", False))
+                    if manual_login_active and kind in (
+                        "PROVIDER_CHOOSER",
+                        "WRONG_EMAIL_REGISTER",
+                        "EMAIL_INPUT",
+                        "COMBINED_LOGIN",
+                        "PASSWORD_INPUT",
+                    ):
+                        if kind == "PASSWORD_INPUT":
+                            detail = "Enter password in browser"
+                        elif kind == "WRONG_EMAIL_REGISTER":
+                            detail = "Email not found — enter email in browser"
+                        else:
+                            detail = "Enter email & password in browser"
+                        if session.get("state") != "MANUAL_LOGIN" or session.get("detail") != detail:
+                            self.set_session_status(buyer_key, "MANUAL_LOGIN", detail)
+                        session["wake_event"].wait(timeout=0.5)
+                        session["wake_event"].clear()
                         continue
 
                     if kind == "PROVIDER_CHOOSER":
