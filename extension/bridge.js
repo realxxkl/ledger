@@ -1158,6 +1158,10 @@
         return { label: 'Manual Login', color: '#60a5fa', bg: 'rgba(43,111,247,0.16)', border: 'rgba(43,111,247,0.34)' };
       case 'NO_LEDGER_ORDER':
         return { label: 'Sync Order', color: '#fbbf24', bg: 'rgba(251,191,36,0.14)', border: 'rgba(251,191,36,0.32)' };
+      case 'QUEUED':
+        return { label: 'Queued (Slot)', color: '#9ca3af', bg: 'rgba(255,255,255,0.06)', border: 'rgba(255,255,255,0.12)' };
+      case 'RESENDING_2FA':
+        return { label: 'Resending 2FA…', color: '#60a5fa', bg: 'rgba(43,111,247,0.16)', border: 'rgba(43,111,247,0.34)' };
       case 'PAUSED':
         return { label: 'Paused', color: '#9ca3af', bg: 'rgba(255,255,255,0.06)', border: 'rgba(255,255,255,0.12)' };
       case 'STARTING':

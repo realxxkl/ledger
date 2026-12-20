@@ -63,6 +63,8 @@ DEFAULT_MANAGER_SETTINGS = {
     "auto_kill_completed": True,
     "auto_minimize_on_wait": True,
     "always_on_top": True,
+    "max_active_browsers": 1,
+    "use_hardware_gpu": False,
 }
 COMPLETED_REAP_INTERVAL_SEC = 12.0
 MANUAL_REAP_GRACE_SEC = 60.0
@@ -70,6 +72,8 @@ MAX_AUTO_PW_ATTEMPTS_PER_WAVE = 3
 MAX_AUTO_EMAIL_ATTEMPTS_PER_WAVE = 3
 PW_RETRY_COOLDOWNS = (4.5, 8.0, 12.0)
 EMAIL_RETRY_COOLDOWN_RANGE = (3.5, 5.5)
+
+RESEND_2FA_MIN_COOLDOWN_SEC = 25.0
 
 MSG_WRONG_EMAIL = (
     "Неверная почта. Пожалуйста, проверьте и отправьте правильную почту от Epic Games."
@@ -83,12 +87,19 @@ MSG_NEED_2FA_EMAIL = (
 MSG_INVALID_2FA = (
     "Неверный или устаревший код. Пожалуйста, отправьте новый 6-значный код с почты."
 )
+MSG_INVALID_2FA_RESENT = (
+    "Неверный или устаревший код. Я отправил новый 6-значный код на вашу почту — отправьте его в чат, пожалуйста."
+)
+MSG_RESENT_2FA = (
+    "Отправил новый код подтверждения (2FA) на вашу почту — проверьте также папку «Спам» и отправьте 6-значный код сюда, пожалуйста."
+)
 
 ACTIVE_AUTO_STATES = {
     "STARTING",
     "ENTERING_EMAIL",
     "TRYING_PASSWORD",
     "SWITCHING_2FA_EMAIL",
+    "RESENDING_2FA",
     "SUBMITTING_2FA",
     "LINKING_LEDGER",
 }
@@ -105,6 +116,7 @@ SLEEPABLE_WAIT_STATES = WAIT_POLL_STATES | {"AUTHENTICATED"}
 
 WATCHABLE_STATES = {
     "STARTING",
+    "QUEUED",
     "MANUAL_LOGIN",
     "WAITING_CREDENTIALS",
     "ENTERING_EMAIL",
@@ -113,6 +125,7 @@ WATCHABLE_STATES = {
     "WRONG_PASSWORD",
     "NEEDS_CAPTCHA",
     "SWITCHING_2FA_EMAIL",
+    "RESENDING_2FA",
     "WAITING_2FA_EMAIL",
     "WAITING_2FA_APP",
     "SUBMITTING_2FA",
@@ -146,6 +159,7 @@ STATE_LABELS = {
     "MANUAL": ("Manual Browser", "#929292"),
     "MANUAL_LOGIN": ("Manual Login", "#38bdf8"),
     "STARTING": ("Starting Chrome…", "#38bdf8"),
+    "QUEUED": ("Queued (Waiting Slot)", "#929292"),
     "WAITING_CREDENTIALS": ("Waiting Credentials", "#c084fc"),
     "ENTERING_EMAIL": ("Entering Email…", "#38bdf8"),
     "WRONG_EMAIL": ("Wrong Email (Asked Buyer)", "#f75d59"),
@@ -153,6 +167,7 @@ STATE_LABELS = {
     "WRONG_PASSWORD": ("Wrong Password (Asked Buyer)", "#f75d59"),
     "NEEDS_CAPTCHA": ("NEEDS CAPTCHA — Solve Manually", "#f9ad26"),
     "SWITCHING_2FA_EMAIL": ("Switching 2FA to Email…", "#38bdf8"),
+    "RESENDING_2FA": ("Resending 2FA Code…", "#38bdf8"),
     "WAITING_2FA_EMAIL": ("Waiting Email 2FA Code", "#c084fc"),
     "WAITING_2FA_APP": ("Waiting App 2FA Code", "#f9ad26"),
     "SUBMITTING_2FA": ("Submitting 2FA Code…", "#38bdf8"),
@@ -448,6 +463,47 @@ def extract_2fa_code(text):
             return exact.group(1)
         return matches[-1]
     return None
+
+
+_RESEND_2FA_RU_RE = re.compile(
+    r"(?:код\s+)?не\s+(?:приш[её]л|приходит|пришло|дош[её]л|получил[аи]?|вижу)"
+    r"|ничего\s+не\s+пришл[оа]"
+    r"|нет\s+кода|кода\s+нет"
+    r"|пусто\s+(?:на\s+почте|в\s+почте)"
+    r"|(?:отправ(?:ь|ьте)?|вышл(?:и|ите)|скин(?:ь|ьте)|пришл(?:и|ите)|пошл(?:и|ите))\s+(?:код\s+)?(?:ещ[её]\s+раз|повторно|заново|снова|новый(?:\s+код)?)"
+    r"|переотправ"
+    r"|перешл(?:и|ите)\s+код"
+    r"|повтор(?:и|ите)(?:\s+отправку|\s+код)?"
+    r"|(?:можно\s+)?(?:новый|другой)\s+код"
+    r"|(?:можно\s+|давай\s+)?ещ[её]\s+раз(?:\s+код)?"
+    r"|повторно(?:\s+код)?",
+    re.IGNORECASE,
+)
+_RESEND_2FA_EN_RE = re.compile(
+    r"\bresend\b"
+    r"|send\s+(?:it\s+|the\s+code\s+|a\s+code\s+|code\s+)?(?:again|another|new)"
+    r"|new\s+code"
+    r"|didn'?t\s+(?:receive|get)"
+    r"|did\s+not\s+(?:receive|get)"
+    r"|not\s+received"
+    r"|never\s+(?:came|arrived|got)"
+    r"|nothing\s+(?:came|arrived)"
+    r"|no\s+code",
+    re.IGNORECASE,
+)
+
+
+def is_2fa_resend_request(text):
+    if not isinstance(text, str):
+        return False
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    if extract_2fa_code(cleaned) is not None:
+        return False
+    if EMAIL_REGEX.search(cleaned):
+        return False
+    return bool(_RESEND_2FA_RU_RE.search(cleaned) or _RESEND_2FA_EN_RE.search(cleaned))
 
 
 def _is_usable_labeled_password(cand, ignored_tokens=None):
@@ -1768,6 +1824,10 @@ const hasSignInWithEpic = !emailInput && !passwordInput && buttons.some(b => {
 });
 
 const tryAnotherWayRe = /try another way|choose another method|use another method|другой способ|выбрать другой способ|использовать другой способ/i;
+const maybeLaterRe = /maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить/i;
+const confirmBtnExactRe = /^(?:confirm|подтвердить)$/i;
+const doneLinkingRe = /^(?:done linking|skip linking|continue without linking|завершить привязку|привязка завершена|готово|пропустить)$/i;
+const resendCodeExactRe = /^(?:resend(?:\s+(?:security\s+)?(?:code|email|request))?|send\s+(?:a\s+)?new\s+code|отправить\s+(?:код\s+)?(?:повторно|ещ[её]\s+раз|заново|снова)|отправить\s+новый\s+код|выслать\s+(?:код\s+)?(?:повторно|ещ[её]\s+раз)|повторить\s+отправку)$/i;
 const isInteractiveDisabled = (el) => {
   if (!el) return true;
   if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
@@ -1775,31 +1835,37 @@ const isInteractiveDisabled = (el) => {
   if (parentBtn && (parentBtn.disabled || (typeof parentBtn.getAttribute === 'function' && parentBtn.getAttribute('aria-disabled') === 'true'))) return true;
   return false;
 };
-const tryAnotherWayCandidates = Array.from(
-  document.querySelectorAll('button, a, [role="button"], [tabindex], span')
-).filter(el => isVisible(el, 8, 8) && !isInteractiveDisabled(el));
-const hasTryAnotherWay = tryAnotherWayCandidates.some(b => {
+let hasTryAnotherWay = false;
+let hasMaybeLater = false;
+let hasConfirmBtn = false;
+let hasDoneLinking = false;
+let hasResendCode = false;
+const rawInteractive = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex], span'));
+for (const b of rawInteractive) {
+  if (hasTryAnotherWay && hasMaybeLater && hasConfirmBtn && hasDoneLinking && hasResendCode) break;
   const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
-  return txt.length > 0 && txt.length < 80 && tryAnotherWayRe.test(txt);
-});
-const postLoginBtnCandidates = Array.from(
-  document.querySelectorAll('button, a, [role="button"], [tabindex], span')
-).filter(el => isVisible(el, 8, 8, true) && !isInteractiveDisabled(el));
-const maybeLaterRe = /maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить/i;
-const hasMaybeLater = postLoginBtnCandidates.some(b => {
-  const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
-  return txt.length > 0 && txt.length < 60 && maybeLaterRe.test(txt) && !/set up|настро/i.test(txt);
-});
-const confirmBtnExactRe = /^(?:confirm|подтвердить)$/i;
-const hasConfirmBtn = postLoginBtnCandidates.some(b => {
-  const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
-  return txt.length > 0 && txt.length < 40 && confirmBtnExactRe.test(txt);
-});
-const doneLinkingRe = /^(?:done linking|skip linking|continue without linking|завершить привязку|привязка завершена|готово|пропустить)$/i;
-const hasDoneLinking = postLoginBtnCandidates.some(b => {
-  const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
-  return txt.length > 0 && txt.length < 60 && doneLinkingRe.test(txt);
-});
+  if (!txt || txt.length >= 80) continue;
+  const matchTry = !hasTryAnotherWay && tryAnotherWayRe.test(txt);
+  const matchMaybe = !hasMaybeLater && txt.length < 60 && maybeLaterRe.test(txt) && !/set up|настро/i.test(txt);
+  const matchConfirm = !hasConfirmBtn && txt.length < 40 && confirmBtnExactRe.test(txt);
+  const matchDone = !hasDoneLinking && txt.length < 60 && doneLinkingRe.test(txt);
+  const matchResend = !hasResendCode && txt.length < 70 && resendCodeExactRe.test(txt) && !/\b(?:in|через)\s+\d+|\d+\s*(?:s|sec|с|сек)\b/i.test(txt) && !/try another way|choose another|другой способ/i.test(txt);
+  if (!matchTry && !matchMaybe && !matchConfirm && !matchDone && !matchResend) continue;
+  if (isInteractiveDisabled(b)) continue;
+  if (matchTry && isVisible(b, 8, 8)) hasTryAnotherWay = true;
+  if ((matchMaybe || matchConfirm || matchDone || matchResend) && isVisible(b, 8, 8, true)) {
+    if (matchMaybe) hasMaybeLater = true;
+    if (matchConfirm) hasConfirmBtn = true;
+    if (matchDone) hasDoneLinking = true;
+    if (matchResend) hasResendCode = true;
+  }
+}
+const resendCountdownMatch = bodyLower.match(/(?:resend(?:\s+(?:security\s+)?(?:code|request|email))?|отправить\s+(?:код\s+)?повторно|повторить\s+отправку|повторная\s+отправка)\s+(?:in|через)\s+(\d{1,3})\s*(?:s|sec|с|сек)?/i);
+const resendCountdownSec = resendCountdownMatch ? parseInt(resendCountdownMatch[1], 10) : null;
+const hasInvalidCodeError = Boolean(
+  /(?:security\s+code|verification\s+code|\bcode\b|код(?:\s+безопасности|\s+подтверждения)?).{0,45}(?:invalid|expired|incorrect|wrong|not\s+valid|неверн|истек|устарев|недействител)|(?:invalid|expired|incorrect|wrong|неверн|истек|устарев|недействител).{0,30}(?:security\s+code|verification\s+code|\bcode\b|код)/i.test(bodyLower) ||
+  /invalid|expired|incorrect|неверн|истек|устарев/i.test(errorText.toLowerCase())
+);
 
 const hasMfaSetupCopy = /protect your account|set up two-factor authentication|set up email 2fa|set up other 2fa|защитите свою уч[её]тную запись|защита уч[её]тной записи|настройте двухфакторн/i.test(bodyLower);
 const hasConfirm2faMethodsCopy = /confirm your two-factor authentication methods|we recommend setting up at least 2 authentication methods|update authentication methods|подтвердите.*двухфакторн|рекомендуем настроить.*2.*способ|обновить способы аутентификации/i.test(bodyLower);
@@ -1938,6 +2004,9 @@ return {
   hasMaybeLater,
   hasConfirmBtn,
   hasDoneLinking,
+  hasResendCode,
+  resendCountdownSec,
+  hasInvalidCodeError,
   hasAppPushMfa,
   hasReadyOtpInput,
   hasCaptcha,
@@ -2126,6 +2195,8 @@ class EpicManagerApp:
         self.auto_kill_completed = loaded_cfg["auto_kill_completed"]
         self.auto_minimize_on_wait = loaded_cfg["auto_minimize_on_wait"]
         self.always_on_top = loaded_cfg["always_on_top"]
+        self.max_active_browsers = loaded_cfg["max_active_browsers"]
+        self.use_hardware_gpu = loaded_cfg["use_hardware_gpu"]
 
         self.root.attributes("-topmost", self.always_on_top)
         self._apply_dark_titlebar(self.root)
@@ -2144,6 +2215,9 @@ class EpicManagerApp:
 
         self.active_sessions = {}
         self.sessions_lock = threading.RLock()
+        self._active_slot_lock = threading.Lock()
+        self._active_slot_cond = threading.Condition(self._active_slot_lock)
+        self._active_slot_holders = set()
         self.outbox_lock = threading.Lock()
         self.extension_outbox = []
         self.ledger_rpc_lock = threading.Lock()
@@ -2157,6 +2231,7 @@ class EpicManagerApp:
         self.auto_kill_completed_var = tk.BooleanVar(value=self.auto_kill_completed)
         self.auto_minimize_on_wait_var = tk.BooleanVar(value=self.auto_minimize_on_wait)
         self.always_on_top_var = tk.BooleanVar(value=self.always_on_top)
+        self.use_hardware_gpu_var = tk.BooleanVar(value=self.use_hardware_gpu)
         self.auto_auth_enabled = False
         self.auto_auth_pending = None
         self.auto_auth_var = tk.BooleanVar(value=False)
@@ -2598,7 +2673,77 @@ class EpicManagerApp:
                 command=cmd,
             ).pack(fill="x", pady=3)
 
-        # Card 3: BRIDGE & DEFAULTS
+        # Card 3: PERFORMANCE
+        perf_card = tk.Frame(
+            settings_inner,
+            bg=t["card"],
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            padx=14,
+            pady=12,
+        )
+        perf_card.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            perf_card,
+            text="PERFORMANCE",
+            font=(fnt, 9, "bold"),
+            bg=t["card"],
+            fg=t["fg"],
+        ).pack(anchor="w")
+        tk.Label(
+            perf_card,
+            text="Extra orders queue at 0 MB RAM / 0% CPU until the active browser sleeps (waiting for 2FA) or finishes.",
+            font=(fnt, 8),
+            bg=t["card"],
+            fg=t["muted"],
+            wraplength=670,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 8))
+
+        tk.Label(
+            perf_card,
+            text="MAX ACTIVE BROWSERS AT ONCE",
+            font=(fnt, 8, "bold"),
+            bg=t["card"],
+            fg=t["muted"],
+        ).pack(anchor="w", pady=(0, 4))
+        slot_row = tk.Frame(perf_card, bg=t["card"])
+        slot_row.pack(fill="x", pady=(0, 8))
+        self.max_browser_btns = {}
+        for n, label in ((1, "1 (LIGHTEST)"), (2, "2"), (3, "3")):
+            b = self._make_flat_button(
+                slot_row,
+                text=label,
+                command=lambda val=n: self.set_max_active_browsers(val),
+                bg=t["secondary"],
+                fg=t["fg"],
+                hover_bg=t["secondary_hover"],
+                border=t["border"],
+                font_size=8,
+                padx=12,
+                pady=4,
+            )
+            b.pack(side="left", padx=(0, 6))
+            self.max_browser_btns[n] = b
+
+        tk.Checkbutton(
+            perf_card,
+            text="USE HARDWARE GPU (LESS CPU, MORE VRAM)",
+            font=(fnt, 8, "bold"),
+            bg=t["card"],
+            fg=t["fg"],
+            activebackground=t["card"],
+            activeforeground=t["fg"],
+            selectcolor=t["secondary"],
+            highlightthickness=0,
+            bd=0,
+            anchor="w",
+            cursor="hand2",
+            variable=self.use_hardware_gpu_var,
+            command=self._toggle_use_hardware_gpu,
+        ).pack(fill="x", pady=(2, 0))
+
+        # Card 4: BRIDGE & DEFAULTS
         info_card = tk.Frame(
             settings_inner,
             bg=t["card"],
@@ -2761,9 +2906,11 @@ class EpicManagerApp:
             with open(path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             if isinstance(raw, dict):
-                for k in DEFAULT_MANAGER_SETTINGS:
+                for k in ("manual_login_mode", "auto_kill_completed", "auto_minimize_on_wait", "always_on_top", "use_hardware_gpu"):
                     if isinstance(raw.get(k), bool):
                         cfg[k] = raw[k]
+                if isinstance(raw.get("max_active_browsers"), (int, float)) and not isinstance(raw.get("max_active_browsers"), bool):
+                    cfg["max_active_browsers"] = max(1, min(3, int(raw["max_active_browsers"])))
         except Exception:
             pass
         return cfg
@@ -2777,6 +2924,8 @@ class EpicManagerApp:
             "auto_kill_completed": bool(getattr(self, "auto_kill_completed", True)),
             "auto_minimize_on_wait": bool(getattr(self, "auto_minimize_on_wait", True)),
             "always_on_top": bool(getattr(self, "always_on_top", True)),
+            "max_active_browsers": max(1, min(3, int(getattr(self, "max_active_browsers", 1)))),
+            "use_hardware_gpu": bool(getattr(self, "use_hardware_gpu", False)),
         }
         try:
             parent = os.path.dirname(path)
@@ -2841,6 +2990,18 @@ class EpicManagerApp:
             getattr(self, "mode_manual_login_desc", None),
             is_manual,
         )
+        cur_max = max(1, min(3, int(getattr(self, "max_active_browsers", 1))))
+        for n, btn in (getattr(self, "max_browser_btns", None) or {}).items():
+            if not btn or not btn.winfo_exists():
+                continue
+            active = n == cur_max
+            self._update_flat_button(
+                btn,
+                bg=t["primary"] if active else t["secondary"],
+                fg=t["primary_fg"] if active else t["fg"],
+                hover_bg=t["primary_hover"] if active else t["secondary_hover"],
+                border=t["primary"] if active else t["border"],
+            )
 
     def _wake_all_sessions(self):
         with self.sessions_lock:
@@ -2876,16 +3037,34 @@ class EpicManagerApp:
             pass
         self._save_manager_settings()
 
+    def set_max_active_browsers(self, n):
+        self.max_active_browsers = max(1, min(3, int(n)))
+        self._refresh_mode_ui()
+        self._save_manager_settings()
+        self._ensure_slot_sync()
+        with self._active_slot_cond:
+            self._active_slot_cond.notify_all()
+        self._log_diag(f"[SETTINGS] max_active_browsers -> {self.max_active_browsers}")
+        self._wake_all_sessions()
+
+    def _toggle_use_hardware_gpu(self):
+        self.use_hardware_gpu = bool(self.use_hardware_gpu_var.get())
+        self._save_manager_settings()
+        self._log_diag(f"[SETTINGS] use_hardware_gpu -> {self.use_hardware_gpu}")
+
     def reset_manager_settings(self):
         self.manual_login_mode = DEFAULT_MANAGER_SETTINGS["manual_login_mode"]
         self.auto_kill_completed = DEFAULT_MANAGER_SETTINGS["auto_kill_completed"]
         self.auto_minimize_on_wait = DEFAULT_MANAGER_SETTINGS["auto_minimize_on_wait"]
         self.always_on_top = DEFAULT_MANAGER_SETTINGS["always_on_top"]
+        self.max_active_browsers = DEFAULT_MANAGER_SETTINGS["max_active_browsers"]
+        self.use_hardware_gpu = DEFAULT_MANAGER_SETTINGS["use_hardware_gpu"]
         for attr, val in (
             ("manual_login_mode_var", self.manual_login_mode),
             ("auto_kill_completed_var", self.auto_kill_completed),
             ("auto_minimize_on_wait_var", self.auto_minimize_on_wait),
             ("always_on_top_var", self.always_on_top),
+            ("use_hardware_gpu_var", self.use_hardware_gpu),
         ):
             var = getattr(self, attr, None)
             if var is not None:
@@ -2896,6 +3075,9 @@ class EpicManagerApp:
             pass
         self._refresh_mode_ui()
         self._save_manager_settings()
+        self._ensure_slot_sync()
+        with self._active_slot_cond:
+            self._active_slot_cond.notify_all()
         self._log_diag("[SETTINGS] reset defaults")
         self._wake_all_sessions()
 
@@ -3067,7 +3249,7 @@ class EpicManagerApp:
         return (vx + vw + 400, max(vy, 0) + 100)
 
     def _get_session_hwnd(self, session):
-        if os.name != "nt" or not session:
+        if os.name != "nt" or not session or not session.get("pid"):
             return None
         hwnd = session.get("hwnd")
         try:
@@ -3075,6 +3257,11 @@ class EpicManagerApp:
                 return hwnd
         except Exception:
             pass
+        now = time.time()
+        last_lookup = float(session.get("_last_hwnd_lookup_at") or 0.0)
+        if last_lookup and (now - last_lookup) < 3.0:
+            return None
+        session["_last_hwnd_lookup_at"] = now
         hwnds = self._find_session_window_hwnds(session)
         if hwnds:
             session["hwnd"] = hwnds[0]
@@ -3182,6 +3369,12 @@ class EpicManagerApp:
         session["minimized_once"] = True
         session["parked_offscreen"] = False
         session["woken_by_peek"] = False
+        if session.get("pid") is None:
+            threading.Thread(
+                target=lambda bk=buyer_name: self._materialize_queued_session(bk, force_visible=True),
+                daemon=True,
+            ).start()
+            return
         if session.get("sleeping"):
             self.set_session_sleeping(buyer_name, False, from_ui=True)
         cdp = session.get("cdp")
@@ -3252,9 +3445,11 @@ class EpicManagerApp:
                 prev_fg_hwnd = self._poll_window_interactions_once(prev_fg_hwnd)
             except Exception:
                 pass
-            time.sleep(0.15)
+            time.sleep(0.40)
 
     def trim_process_tree_ram(self, pid):
+        if not pid:
+            return
         try:
             parent = psutil.Process(pid)
             for p in [parent] + parent.children(recursive=True):
@@ -3267,19 +3462,32 @@ class EpicManagerApp:
 
     def auto_ram_trimmer(self):
         while True:
-            time.sleep(8)
+            time.sleep(30)
             with self.sessions_lock:
                 items = list(self.active_sessions.items())
+            now = time.time()
             for _, data in items:
-                if data.get("state") in ACTIVE_AUTO_STATES and not data.get("sleeping"):
+                pid = data.get("pid")
+                if not pid:
                     continue
-                self.trim_process_tree_ram(data["pid"])
+                state = data.get("state")
+                if (state in ACTIVE_AUTO_STATES or state == "MANUAL_LOGIN") and not data.get("sleeping"):
+                    continue
+                if data.get("sleeping") and (now - float(data.get("_last_ram_trim_at") or 0.0)) < 180.0:
+                    continue
+                self.trim_process_tree_ram(pid)
+                data["_last_ram_trim_at"] = now
 
     def flush_all_ram(self):
         with self.sessions_lock:
             items = list(self.active_sessions.items())
+        now = time.time()
         for _, data in items:
-            self.trim_process_tree_ram(data["pid"])
+            pid = data.get("pid")
+            if not pid:
+                continue
+            self.trim_process_tree_ram(pid)
+            data["_last_ram_trim_at"] = now
 
     def _banner_accent_for_state(self, state):
         t = LEDGER_THEME
@@ -3357,8 +3565,11 @@ class EpicManagerApp:
             if currently_sleeping == target_sleep:
                 return True
 
+            pid = session.get("pid")
+            if not pid:
+                return False
             try:
-                parent = psutil.Process(session["pid"])
+                parent = psutil.Process(pid)
                 children = parent.children(recursive=True)
             except Exception:
                 return False
@@ -3366,17 +3577,30 @@ class EpicManagerApp:
             t = LEDGER_THEME
             if target_sleep:
                 self._push_banner_once(session)
-                try:
-                    session["cdp"].close()
-                except Exception:
-                    pass
+                cdp = session.get("cdp")
+                if cdp:
+                    try:
+                        cdp.call("Page.setWebLifecycleState", {"state": "frozen"})
+                    except Exception:
+                        pass
+                    try:
+                        cdp.close()
+                    except Exception:
+                        pass
                 for p in children:
                     try:
                         p.suspend()
                     except Exception:
                         pass
-                self.trim_process_tree_ram(session["pid"])
+                if os.name == "nt":
+                    try:
+                        parent.nice(psutil.IDLE_PRIORITY_CLASS)
+                    except Exception:
+                        pass
+                self.trim_process_tree_ram(pid)
+                session["_last_ram_trim_at"] = time.time()
                 session["sleeping"] = True
+                self._release_browser_slot(buyer_name)
 
                 def mark_ui_sleeping():
                     btn = session.get("sleep_btn")
@@ -3394,6 +3618,11 @@ class EpicManagerApp:
                 self._log_diag(f"[RAM] Paused/slept browser for buyer={session.get('buyer_username') or buyer_name}")
                 return True
 
+            if os.name == "nt":
+                try:
+                    parent.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+                except Exception:
+                    pass
             for p in [parent] + children:
                 for _ in range(6):
                     try:
@@ -3425,7 +3654,7 @@ class EpicManagerApp:
         """Wakes or sleeps a SINGLE buyer safely."""
         with self.sessions_lock:
             session = self.active_sessions.get(buyer_name)
-        if not session:
+        if not session or not session.get("pid"):
             return
         session["woken_by_peek"] = False
         self.set_session_sleeping(buyer_name, not session.get("sleeping"), from_ui=True)
@@ -3438,6 +3667,7 @@ class EpicManagerApp:
         t = LEDGER_THEME
         session["auto_paused"] = not session.get("auto_paused", False)
         if session["auto_paused"]:
+            self._release_browser_slot(buyer_name)
             self._update_flat_button(
                 session["pause_btn"],
                 text="Auto",
@@ -3490,7 +3720,10 @@ class EpicManagerApp:
             if not session:
                 break
             pid = session.get("pid")
-            if pid and not psutil.pid_exists(pid):
+            if not pid:
+                time.sleep(3.0)
+                continue
+            if not psutil.pid_exists(pid):
                 self._log_diag(f"[EPIC] Chrome exited for buyer={session.get('buyer_username') or buyer_name}")
                 self.set_session_status(buyer_name, "PAUSED", "Browser closed — Re-Auth or Kill")
                 session["wake_event"].set()
@@ -3502,11 +3735,13 @@ class EpicManagerApp:
                     accent = self._banner_accent_for_state(session.get("state"))
                     sig = (banner_text, accent)
                     now = time.time()
-                    if sig != last_pushed_sig or (now - last_push_at) >= 5.0:
+                    if sig != last_pushed_sig or (now - last_push_at) >= 15.0:
                         if cdp.eval_js_if_idle(js_code) is not None:
                             last_pushed_sig = sig
                             last_push_at = now
-            time.sleep(1.5)
+                time.sleep(3.0)
+            else:
+                time.sleep(4.0)
 
     def _sync_banner_now(self, session):
         if not session or session.get("sleeping"):
@@ -3530,7 +3765,7 @@ class EpicManagerApp:
         fnt = getattr(self, "ui_font", "Consolas")
         modal = tk.Toplevel(self.root)
         modal.title(f"MANUAL INPUT · {session.get('buyer_username') or buyer_name}")
-        modal.geometry("430x295")
+        modal.geometry("480x295")
         modal.configure(bg=t["bg"])
         modal.attributes("-topmost", True)
         self._apply_dark_titlebar(modal)
@@ -3640,6 +3875,28 @@ class EpicManagerApp:
 
             _resume_and_wake_async(finish_wake)
 
+        def trigger_resend_2fa_now():
+            session["pending_2fa_resend"] = True
+            session["auto_paused"] = False
+            session["auto_slept_state"] = None
+            self._update_flat_button(
+                session["pause_btn"],
+                text="Pause",
+                bg=t["secondary"],
+                fg=t["fg"],
+                hover_bg=t["secondary_hover"],
+                border=t["border"],
+            )
+            modal.destroy()
+
+            def finish_wake():
+                if session.get("sleeping"):
+                    self.set_session_sleeping(buyer_name, False)
+                self.ensure_worker_running(buyer_name)
+                session["wake_event"].set()
+
+            _resume_and_wake_async(finish_wake)
+
         btn_row = tk.Frame(modal, bg=t["bg"])
         btn_row.pack(fill="x", padx=14, pady=6)
         self._make_flat_button(
@@ -3652,6 +3909,18 @@ class EpicManagerApp:
             border=t["primary"],
             font_size=9,
             padx=12,
+            pady=5,
+        ).pack(side="left", padx=(0, 8))
+        self._make_flat_button(
+            btn_row,
+            text="RESEND 2FA",
+            command=trigger_resend_2fa_now,
+            bg=t["amber_bg"],
+            fg=t["amber"],
+            hover_bg=t["amber_border"],
+            border=t["amber_border"],
+            font_size=9,
+            padx=10,
             pady=5,
         ).pack(side="left", padx=(0, 8))
         self._make_flat_button(
@@ -3820,13 +4089,18 @@ class EpicManagerApp:
             "manual_launch": (initial_state == "MANUAL" and not recovered),
             "recovered": bool(recovered),
             "cred_queue": CredentialQueue(),
-            "cdp": CDPClient(port),
+            "cdp": CDPClient(port) if port else None,
             "wake_event": threading.Event(),
             "input_lock": threading.Lock(),
             "sleep_lock": threading.Lock(),
             "seen_message_ids": set(),
             "wait_started_at_ms": int(time.time() * 1000),
             "pending_2fa_code": None,
+            "pending_2fa_resend": False,
+            "last_2fa_resend_at": 0.0,
+            "pending_wake_for_slot": False,
+            "_last_hwnd_lookup_at": 0.0,
+            "_last_ram_trim_at": 0.0,
             "current_email": None,
             "auto_paused": False,
             "auto_slept_state": None,
@@ -3845,8 +4119,112 @@ class EpicManagerApp:
         with self.sessions_lock:
             self.active_sessions[buyer_name] = session_obj
         self.update_counter()
-        threading.Thread(target=self.inject_label_loop, args=(buyer_name, port), daemon=True).start()
+        if pid and port:
+            threading.Thread(target=self.inject_label_loop, args=(buyer_name, port), daemon=True).start()
         return session_obj
+
+    def _ensure_slot_sync(self):
+        if not hasattr(self, "_active_slot_lock"):
+            self._active_slot_lock = threading.Lock()
+            self._active_slot_cond = threading.Condition(self._active_slot_lock)
+            self._active_slot_holders = set()
+
+    def _max_active_browsers(self):
+        try:
+            return max(1, min(3, int(getattr(self, "max_active_browsers", 1))))
+        except Exception:
+            return 1
+
+    def _try_acquire_browser_slot_now(self, buyer_key):
+        self._ensure_slot_sync()
+        with self._active_slot_cond:
+            if buyer_key in self._active_slot_holders:
+                return True
+            if len(self._active_slot_holders) < self._max_active_browsers():
+                self._active_slot_holders.add(buyer_key)
+                return True
+            return False
+
+    def _acquire_browser_slot(self, buyer_key):
+        self._ensure_slot_sync()
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_key)
+        if not session:
+            return False
+        announced_wait = False
+        while self._session_alive(buyer_key) and not session.get("auto_paused"):
+            with self._active_slot_cond:
+                if buyer_key in self._active_slot_holders:
+                    return True
+                if len(self._active_slot_holders) < self._max_active_browsers():
+                    self._active_slot_holders.add(buyer_key)
+                    return True
+                if not announced_wait and session.get("pid") is None:
+                    announced_wait = True
+                    self.set_session_status(buyer_key, "QUEUED", "Waiting for active browser slot")
+                self._active_slot_cond.wait(timeout=0.5)
+        return False
+
+    def _release_browser_slot(self, buyer_key):
+        self._ensure_slot_sync()
+        with self._active_slot_cond:
+            if buyer_key in self._active_slot_holders:
+                self._active_slot_holders.discard(buyer_key)
+                self._active_slot_cond.notify_all()
+
+    def _materialize_queued_session(self, buyer_key, force_visible=False):
+        with self.sessions_lock:
+            session = self.active_sessions.get(buyer_key)
+        if not session:
+            return False
+        if session.get("pid") is not None and session.get("cdp") is not None:
+            return True
+
+        done_evt = threading.Event()
+        ok_box = {"ok": False}
+
+        def spawn_on_ui():
+            try:
+                if not self._session_alive(buyer_key):
+                    return
+                if session.get("pid") is not None and session.get("cdp") is not None:
+                    ok_box["ok"] = True
+                    return
+                is_manual_login = bool(getattr(self, "manual_login_mode", False)) or bool(force_visible)
+                proc, profile_dir, port = self._spawn_chrome_process(
+                    buyer_key,
+                    start_minimized=not is_manual_login,
+                )
+                session["pid"] = proc.pid
+                session["dir"] = profile_dir
+                session["port"] = port
+                session["cdp"] = CDPClient(port)
+                session["start_minimized"] = not is_manual_login
+                session["minimized_once"] = is_manual_login
+                session["user_focused"] = is_manual_login
+                session["parked_offscreen"] = False
+                session["hwnd"] = None
+                session["_last_hwnd_lookup_at"] = 0.0
+                self._save_session_meta(session)
+                self.set_session_status(
+                    buyer_key,
+                    "MANUAL_LOGIN" if is_manual_login else "STARTING",
+                )
+                threading.Thread(target=self.inject_label_loop, args=(buyer_key, port), daemon=True).start()
+                self._log_diag(
+                    f"[SLOT] Spawned queued Chrome for buyer={session.get('buyer_username') or buyer_key} "
+                    f"pid={proc.pid} visible={is_manual_login}"
+                )
+                ok_box["ok"] = True
+            except Exception as exc:
+                self.set_session_status(buyer_key, "PAUSED", f"Spawn failed: {str(exc)[:36]}")
+                self._log_diag(f"[SLOT] Spawn failed for buyer={buyer_key}: {exc}")
+            finally:
+                done_evt.set()
+
+        self.run_on_ui(spawn_on_ui)
+        done_evt.wait(timeout=15.0)
+        return ok_box["ok"]
 
     def ensure_worker_running(self, buyer_name):
         with self.sessions_lock:
@@ -3935,41 +4313,52 @@ class EpicManagerApp:
         port = self.get_free_port()
 
         popen_kwargs = {}
-        if start_minimized and os.name == "nt":
-            si = subprocess.STARTUPINFO()
-            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
-            popen_kwargs["startupinfo"] = si
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+            if start_minimized:
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+                popen_kwargs["startupinfo"] = si
 
-        proc = subprocess.Popen(
-            [
-                chrome_path,
-                f"--user-data-dir={profile_dir}",
-                f"--remote-debugging-port={port}",
-                "--remote-allow-origins=*",
-                "--new-window",
-                "--window-size=1100,820",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--enable-low-end-device-mode",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
-                "--disable-sync",
-                "--disable-background-networking",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-renderer-backgrounding",
-                "--disable-background-timer-throttling",
-                "--disable-ipc-flooding-protection",
-                "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,BackForwardCache",
-                "--disable-default-apps",
-                "--disable-component-update",
-                "--disable-domain-reliability",
-                "--renderer-process-limit=1",
-                "--js-flags=--max-old-space-size=128",
-                "https://www.epicgames.com/id/login",
-            ],
-            **popen_kwargs,
-        )
+        args = [
+            chrome_path,
+            f"--user-data-dir={profile_dir}",
+            f"--remote-debugging-port={port}",
+            "--remote-allow-origins=*",
+            "--new-window",
+            "--window-size=1100,820",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--enable-low-end-device-mode",
+            "--disable-dev-shm-usage",
+            "--disable-sync",
+            "--disable-background-networking",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling",
+            "--disable-ipc-flooding-protection",
+            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,BackForwardCache,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AudioServiceOutOfProcess",
+            "--disable-default-apps",
+            "--disable-component-update",
+            "--disable-domain-reliability",
+            "--disable-extensions",
+            "--mute-audio",
+            "--disable-breakpad",
+            "--no-pings",
+            "--disable-client-side-phishing-detection",
+            "--disable-translate",
+            "--disable-hang-monitor",
+            "--disk-cache-size=10485760",
+            "--media-cache-size=1048576",
+            "--renderer-process-limit=1",
+            "--js-flags=--max-old-space-size=128",
+            "https://www.epicgames.com/id/login",
+        ]
+        if not bool(getattr(self, "use_hardware_gpu", False)):
+            args.insert(-1, "--disable-gpu")
+
+        proc = subprocess.Popen(args, **popen_kwargs)
         return proc, profile_dir, port
 
     def launch_chrome(self):
@@ -4012,18 +4401,23 @@ class EpicManagerApp:
         if not session:
             return
 
+        self._release_browser_slot(buyer_name)
         session["wake_event"].set()
         session["cred_queue"].clear()
-        try:
-            session["cdp"].close()
-        except Exception:
-            pass
+        cdp = session.get("cdp")
+        if cdp:
+            try:
+                cdp.close()
+            except Exception:
+                pass
         self.update_counter()
         if session["row"].winfo_exists():
             session["row"].destroy()
 
-        pid = session["pid"]
-        profile_dir = session["dir"]
+        pid = session.get("pid")
+        profile_dir = session.get("dir")
+        if not pid:
+            return
         taskkill_kwargs = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
@@ -4256,21 +4650,39 @@ class EpicManagerApp:
                     }
                     return
 
-                proc, profile_dir, port = self._spawn_chrome_process(safe_name, start_minimized=not is_manual_login)
-                session = self.add_buyer_row(
-                    safe_name,
-                    proc.pid,
-                    profile_dir,
-                    port,
-                    is_sleeping=False,
-                    chat_id=chat_id,
-                    deal_id=deal_id,
-                    buyer_username=raw_buyer or safe_name,
-                    initial_state="MANUAL_LOGIN" if is_manual_login else "STARTING",
-                )
-                session["start_minimized"] = not is_manual_login
-                session["minimized_once"] = is_manual_login
-                session["user_focused"] = is_manual_login
+                slot_ready = self._try_acquire_browser_slot_now(safe_name)
+                if slot_ready:
+                    proc, profile_dir, port = self._spawn_chrome_process(safe_name, start_minimized=not is_manual_login)
+                    session = self.add_buyer_row(
+                        safe_name,
+                        proc.pid,
+                        profile_dir,
+                        port,
+                        is_sleeping=False,
+                        chat_id=chat_id,
+                        deal_id=deal_id,
+                        buyer_username=raw_buyer or safe_name,
+                        initial_state="MANUAL_LOGIN" if is_manual_login else "STARTING",
+                    )
+                    session["start_minimized"] = not is_manual_login
+                    session["minimized_once"] = is_manual_login
+                    session["user_focused"] = is_manual_login
+                else:
+                    session = self.add_buyer_row(
+                        safe_name,
+                        None,
+                        None,
+                        None,
+                        is_sleeping=False,
+                        chat_id=chat_id,
+                        deal_id=deal_id,
+                        buyer_username=raw_buyer or safe_name,
+                        initial_state="QUEUED",
+                    )
+                    session["start_minimized"] = not is_manual_login
+                    session["minimized_once"] = is_manual_login
+                    session["user_focused"] = is_manual_login
+                    self.set_session_status(safe_name, "QUEUED", "Waiting for active browser slot")
                 session["parked_offscreen"] = False
                 session["woken_by_peek"] = False
                 session["cred_queue"].add_initial_data(
@@ -4287,14 +4699,15 @@ class EpicManagerApp:
                 self.ensure_worker_running(safe_name)
                 summary = session["cred_queue"].snapshot_summary()
                 self._log_diag(
-                    f"[QUEUE] opened buyer={session['buyer_username']} chat={(chat_id or '')[:8]} "
-                    f"manual_login={is_manual_login} "
+                    f"[QUEUE] {'opened' if slot_ready else 'deferred'} buyer={session['buyer_username']} "
+                    f"chat={(chat_id or '')[:8]} manual_login={is_manual_login} "
                     f"emails={summary['emails']} combos={summary['combos']} passwords={summary['passwords']} "
                     f"invalid={summary['invalidLogins']}"
                 )
                 result_box["data"] = {
                     "ok": True,
                     "reused": False,
+                    "queued": not slot_ready,
                     "buyer": session["buyer_username"],
                     "state": session["state"],
                     "manualLoginMode": is_manual_login,
@@ -4358,7 +4771,17 @@ class EpicManagerApp:
             if code:
                 with target["input_lock"]:
                     target["pending_2fa_code"] = code
+                    target["pending_2fa_resend"] = False
                 handled_kind = "2fa"
+            elif is_2fa_resend_request(text):
+                since_last = time.time() - float(target.get("last_2fa_resend_at") or 0.0)
+                if since_last >= RESEND_2FA_MIN_COOLDOWN_SEC and not target.get("pending_2fa_resend"):
+                    with target["input_lock"]:
+                        target["pending_2fa_resend"] = True
+                    handled_kind = "2fa_resend"
+                    self._log_diag(
+                        f"[CHAT] buyer={target.get('buyer_username')} requested 2FA resend"
+                    )
 
         if not handled_kind:
             ignored = {target.get("buyer_username"), target.get("buyer_key")}
@@ -4403,7 +4826,15 @@ class EpicManagerApp:
             target["auto_slept_state"] = None
             target["woken_by_peek"] = False
             if target.get("sleeping"):
-                self.set_session_sleeping(target["buyer_key"], False)
+                if self._try_acquire_browser_slot_now(target["buyer_key"]) or not target.get("worker_started"):
+                    self.set_session_sleeping(target["buyer_key"], False)
+                else:
+                    target["pending_wake_for_slot"] = True
+                    self.set_session_status(
+                        target["buyer_key"],
+                        target.get("state"),
+                        "Queued to wake (slot busy)",
+                    )
             self.ensure_worker_running(target["buyer_key"])
             target["wake_event"].set()
             return {"ok": True, "handled": handled_kind}
@@ -4671,9 +5102,25 @@ class EpicManagerApp:
 
     def _wait_if_paused_or_sleeping(self, session):
         buyer_key = session["buyer_key"]
-        while self._session_alive(buyer_key) and (session.get("sleeping") or session.get("auto_paused")):
-            session["wake_event"].wait(timeout=1.0)
-            session["wake_event"].clear()
+        while self._session_alive(buyer_key):
+            sleeping = bool(session.get("sleeping"))
+            paused = bool(session.get("auto_paused"))
+            pending_wake = bool(session.get("pending_wake_for_slot"))
+            if paused or (sleeping and not pending_wake):
+                self._release_browser_slot(buyer_key)
+                session["wake_event"].wait(timeout=1.0)
+                session["wake_event"].clear()
+                continue
+            break
+        if not self._session_alive(buyer_key):
+            self._release_browser_slot(buyer_key)
+            return False
+        if not self._acquire_browser_slot(buyer_key):
+            return False
+        if session.get("pending_wake_for_slot"):
+            session["pending_wake_for_slot"] = False
+            if session.get("sleeping"):
+                self.set_session_sleeping(buyer_key, False)
         return self._session_alive(buyer_key)
 
     def _detect_state_safe(self, session):
@@ -4952,6 +5399,144 @@ class EpicManagerApp:
             f"[POST_LOGIN_PROMPT] buyer={session.get('buyer_username')} kind={kind} clicked={clicked}"
         )
         return bool(clicked)
+
+    @staticmethod
+    def _build_resend_2fa_click_js():
+        """Return JS expression locating the clickable Resend Code button on Epic's 2FA page."""
+        return f"""
+        (() => {{
+          {SHARED_VISIBILITY_JS}
+          const re = /resend(?:\\s+(?:security\\s+)?(?:code|email|request))?|send\\s+(?:a\\s+)?new\\s+code|отправить\\s+(?:код\\s+)?(?:повторно|ещ[её]\\s+раз|заново|снова)|отправить\\s+новый\\s+код|выслать\\s+(?:код\\s+)?(?:повторно|ещ[её]\\s+раз)|повторить\\s+отправку/i;
+          const exactRe = /^(?:resend(?:\\s+(?:security\\s+)?(?:code|email|request))?|send\\s+(?:a\\s+)?new\\s+code|отправить\\s+(?:код\\s+)?(?:повторно|ещ[её]\\s+раз|заново|снова)|отправить\\s+новый\\s+код|выслать\\s+(?:код\\s+)?(?:повторно|ещ[её]\\s+раз)|повторить\\s+отправку)$/i;
+          const excludeRe = /\\b(?:in|через)\\s+\\d+|\\d+\\s*(?:s|sec|с|сек)\\b|try another way|choose another|другой способ/i;
+          const norm = (el) => (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\\s+/g, ' ').trim();
+          const isDisabled = (el) => {{
+            if (!el) return true;
+            if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
+            const p = typeof el.closest === 'function' ? el.closest('button, a, [role="button"]') : null;
+            return Boolean(p && (p.disabled || (typeof p.getAttribute === 'function' && p.getAttribute('aria-disabled') === 'true')));
+          }};
+          const matches = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex], span'))
+            .filter(el => !isDisabled(el))
+            .filter(el => {{
+              const t = norm(el);
+              return t.length > 0 && t.length < 70 && !excludeRe.test(t) && re.test(t) && isVisible(el, 8, 8, true);
+            }});
+          if (!matches.length) return null;
+          matches.sort((a, b) => {{
+            const aExact = exactRe.test(norm(a)) ? 0 : 1;
+            const bExact = exactRe.test(norm(b)) ? 0 : 1;
+            if (aExact !== bExact) return aExact - bExact;
+            const aHasChild = matches.some(o => o !== a && typeof a.contains === 'function' && a.contains(o)) ? 1 : 0;
+            const bHasChild = matches.some(o => o !== b && typeof b.contains === 'function' && b.contains(o)) ? 1 : 0;
+            if (aHasChild !== bHasChild) return aHasChild - bHasChild;
+            return norm(a).length - norm(b).length;
+          }});
+          const best = matches[0];
+          if (best && best.tagName === 'SPAN' && typeof best.closest === 'function') {{
+            const interactive = best.closest('button, a, [role="button"]');
+            if (interactive && isVisible(interactive, 8, 8, true) && !isDisabled(interactive)) {{
+              const pTxt = norm(interactive);
+              if (pTxt.length > 0 && pTxt.length < 70 && !excludeRe.test(pTxt) && exactRe.test(pTxt)) return interactive;
+            }}
+          }}
+          return best;
+        }})()
+        """.strip()
+
+    def _clear_2fa_inputs(self, cdp):
+        if not cdp:
+            return
+        try:
+            cdp.eval_js(
+                f"""
+                {SHARED_VISIBILITY_JS}
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                const inputs = Array.from(document.querySelectorAll('input')).filter(
+                  el => !el.disabled && !el.readOnly && isVisible(el, 16, 16) &&
+                  (Number(el.maxLength) === 1 || /code|otp|digit|pin|totp|mfa|token|one-time-code|код/i.test(getInputMeta(el)))
+                );
+                for (const el of inputs) {{
+                  const tracker = el._valueTracker;
+                  if (tracker) tracker.setValue('__clear__');
+                  if (setter) setter.call(el, '');
+                  else el.value = '';
+                  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                }}
+                return inputs.length;
+                """
+            )
+        except Exception:
+            pass
+
+    def _try_resend_2fa_code(self, session, wait_cooldown_sec=35.0):
+        buyer_key = session["buyer_key"]
+        cdp = session.get("cdp")
+        if not cdp:
+            return False
+
+        self.set_session_status(buyer_key, "RESENDING_2FA", "Clicking Resend Code…")
+        self._clear_2fa_inputs(cdp)
+
+        started_at = time.time()
+        deadline = started_at + max(1.0, float(wait_cooldown_sec))
+        last_seen_countdown = None
+        saw_resend_ui = False
+
+        while time.time() < deadline and self._session_alive(buyer_key):
+            if session.get("auto_paused"):
+                return False
+            with session["input_lock"]:
+                if session.get("pending_2fa_code"):
+                    return False
+
+            st = self._detect_state_safe(session)
+            kind = st.get("kind")
+            if kind == "CAPTCHA":
+                self._wait_while_captcha(session, "RESENDING_2FA")
+                continue
+            if kind in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
+                return False
+            if kind != "MFA_PROMPT":
+                return False
+
+            if st.get("hasResendCode"):
+                saw_resend_ui = True
+                clicked = cdp.click_by_js(self._build_resend_2fa_click_js())
+                if clicked:
+                    time.sleep(0.8)
+                    post_st = self._detect_state_safe(session)
+                    if post_st.get("kind") == "CAPTCHA":
+                        self._wait_while_captcha(session, "RESENDING_2FA")
+                    session["last_2fa_resend_at"] = time.time()
+                    self._log_diag(
+                        f"[2FA_RESEND] buyer={session.get('buyer_username')} resent=True"
+                    )
+                    return True
+                time.sleep(0.5)
+                continue
+
+            cd_sec = st.get("resendCountdownSec")
+            if cd_sec is not None:
+                saw_resend_ui = True
+                if cd_sec != last_seen_countdown:
+                    last_seen_countdown = cd_sec
+                    self.set_session_status(buyer_key, "RESENDING_2FA", f"Waiting {cd_sec}s cooldown")
+                time.sleep(0.6)
+                continue
+
+            if not saw_resend_ui and (time.time() - started_at) >= 3.0:
+                self._log_diag(
+                    f"[2FA_RESEND] buyer={session.get('buyer_username')} unavailable"
+                )
+                return False
+            time.sleep(0.45)
+
+        self._log_diag(
+            f"[2FA_RESEND] buyer={session.get('buyer_username')} timed_out=True"
+        )
+        return False
 
     def _run_ledger_auth(self, session):
         buyer_key = session["buyer_key"]
@@ -5335,6 +5920,15 @@ class EpicManagerApp:
         soft_wake_sent = False
 
         try:
+            if not self._acquire_browser_slot(buyer_key):
+                return
+            if session.get("state") == "QUEUED" or session.get("cdp") is None:
+                if not self._materialize_queued_session(buyer_key):
+                    return
+                cdp = session.get("cdp")
+            if not cdp:
+                return
+
             # Give newly spawned Chrome a moment to open its debugging port
             for _ in range(25):
                 if not self._session_alive(buyer_key):
@@ -5366,6 +5960,13 @@ class EpicManagerApp:
                     if not self._wait_if_paused_or_sleeping(session):
                         return
 
+                    if session.get("state") == "QUEUED" or session.get("cdp") is None:
+                        if not self._materialize_queued_session(buyer_key):
+                            return
+                        cdp = session.get("cdp")
+                    if not cdp:
+                        return
+
                     pid = session.get("pid")
                     if pid and not psutil.pid_exists(pid):
                         self._log_diag(
@@ -5374,7 +5975,11 @@ class EpicManagerApp:
                         self.set_session_status(buyer_key, "PAUSED", "Browser closed — Re-Auth or Kill")
                         return
 
-                    if session.get("state") in ACTIVE_AUTO_STATES or session.get("pending_2fa_code"):
+                    if (
+                        session.get("state") in ACTIVE_AUTO_STATES
+                        or session.get("pending_2fa_code")
+                        or session.get("pending_2fa_resend")
+                    ):
                         if self._is_session_window_minimized(session):
                             self.park_buyer_window_offscreen(buyer_key)
 
@@ -5500,7 +6105,7 @@ class EpicManagerApp:
                             detail = "Enter email & password in browser"
                         if session.get("state") != "MANUAL_LOGIN" or session.get("detail") != detail:
                             self.set_session_status(buyer_key, "MANUAL_LOGIN", detail)
-                        session["wake_event"].wait(timeout=0.5)
+                        session["wake_event"].wait(timeout=0.85)
                         session["wake_event"].clear()
                         continue
 
@@ -5575,10 +6180,28 @@ class EpicManagerApp:
                             continue
 
                         code = None
+                        resend_requested = False
                         with session["input_lock"]:
                             code = session.get("pending_2fa_code")
                             if code:
                                 session["pending_2fa_code"] = None
+                                session["pending_2fa_resend"] = False
+                            elif session.get("pending_2fa_resend"):
+                                resend_requested = True
+                                session["pending_2fa_resend"] = False
+
+                        if not code and resend_requested:
+                            resent = self._try_resend_2fa_code(session, wait_cooldown_sec=35.0)
+                            with session["input_lock"]:
+                                has_fresh_code = bool(session.get("pending_2fa_code"))
+                            if has_fresh_code:
+                                continue
+                            if resent:
+                                session["notified_2fa"] = True
+                                session["wait_started_at_ms"] = int(time.time() * 1000)
+                                self.send_playerok_message_for_session(session, MSG_RESENT_2FA)
+                            session["auto_slept_state"] = None
+                            continue
 
                         if not code:
                             target_state = (
@@ -5639,13 +6262,28 @@ class EpicManagerApp:
                             if after_st.get("kind") in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
                                 break
                             err_low = (after_st.get("errorText") or "").lower()
-                            if re.search(r"invalid|expired|incorrect|неверн|истек|ошибк", err_low):
+                            is_invalid = bool(
+                                after_st.get("hasInvalidCodeError")
+                                or re.search(r"invalid|expired|incorrect|неверн|истек|устарев|ошибк", err_low)
+                            )
+                            if is_invalid:
                                 session["auto_slept_state"] = None
                                 session["notified_2fa"] = True
+                                self._clear_2fa_inputs(cdp)
+                                resent = False
+                                if time.time() - float(session.get("last_2fa_resend_at") or 0.0) >= 10.0:
+                                    resent = self._try_resend_2fa_code(session, wait_cooldown_sec=35.0)
+                                with session["input_lock"]:
+                                    has_fresh_code = bool(session.get("pending_2fa_code"))
+                                if has_fresh_code:
+                                    break
                                 session["wait_started_at_ms"] = int(time.time() * 1000)
-                                self.send_playerok_message_for_session(session, MSG_INVALID_2FA)
+                                self.send_playerok_message_for_session(
+                                    session,
+                                    MSG_INVALID_2FA_RESENT if resent else MSG_INVALID_2FA,
+                                )
                                 break
-                            time.sleep(0.35)
+                            time.sleep(0.5)
                         continue
 
                     if kind == "EMAIL_INPUT":
@@ -5731,7 +6369,7 @@ class EpicManagerApp:
                             nxt_err = (nxt.get("errorText") or "").lower()
                             if nxt.get("kind") != "EMAIL_INPUT" or (nxt_err and not re.search(r"\brequired\b|обязательн", nxt_err)):
                                 break
-                            time.sleep(0.25)
+                            time.sleep(0.45)
                         continue
 
                     if kind == "COMBINED_LOGIN":
@@ -5742,7 +6380,7 @@ class EpicManagerApp:
                         self._submit_password_step(session, st, include_email=False)
                         continue
 
-                    time.sleep(0.3)
+                    time.sleep(0.65)
                 except Exception as exc:
                     consecutive_loop_errors += 1
                     self._log_diag(
@@ -5754,6 +6392,7 @@ class EpicManagerApp:
                         pass
                     time.sleep(min(5.0, 0.75 * consecutive_loop_errors))
         finally:
+            self._release_browser_slot(buyer_key)
             session["worker_started"] = False
 
 
