@@ -16,12 +16,16 @@ let cookieChangeDebounceTimer = null;
 const watchedChatsById = new Map();
 const forwardedLiveMessageIds = new Set();
 const inFlightOutboxIds = new Set();
+const deliveredOutboxIds = new Set();
+const DELIVERED_OUTBOX_MAX = 500;
 const inFlightLedgerRpcIds = new Set();
 let activeEpicBuyersCount = 0;
 let hasPendingEpicWork = false;
 let lastEpicChatPollAt = 0;
 let epicWatchTimer = null;
 let epicWatchBusy = false;
+let epicChatPollBusy = false;
+let epicOutboxBusy = false;
 let cachedChatMessagesQuery = null;
 let cachedSellerIdentity = { id: null, username: null };
 
@@ -1483,6 +1487,122 @@ async function forwardLiveChatMessageToEpicManager(msg) {
   return res?.data || { ok: false };
 }
 
+async function processOutboxQueue(outbox) {
+  if (epicOutboxBusy || !Array.isArray(outbox) || outbox.length === 0) return;
+  epicOutboxBusy = true;
+  try {
+    for (const outItem of outbox) {
+      if (!outItem?.id || !outItem?.chatId || !outItem?.text) continue;
+      if (inFlightOutboxIds.has(outItem.id) || deliveredOutboxIds.has(outItem.id)) continue;
+      inFlightOutboxIds.add(outItem.id);
+      try {
+        const claimRes = await callEpicManager('/api/outbox-claim', {
+          method: 'POST',
+          timeoutMs: 2500,
+          body: { id: outItem.id }
+        }).catch(() => null);
+        if (!claimRes?.ok || !claimRes?.data?.claimed) {
+          continue;
+        }
+
+        const tabs = await getCandidatePlayerokTabs();
+        let delivered = false;
+        let ambiguousTimeout = false;
+        for (const tab of tabs) {
+          try {
+            const sendRes = await chrome.tabs.sendMessage(tab.id, {
+              type: 'SEND_SINGLE_PLAYEROK_MESSAGE',
+              requestId: crypto.randomUUID(),
+              chatId: outItem.chatId,
+              text: outItem.text
+            });
+            if (sendRes?.success) {
+              delivered = true;
+              break;
+            }
+            const errMsg = String(sendRes?.error || '').toLowerCase();
+            if (errMsg.includes('timed out')) {
+              ambiguousTimeout = true;
+              break;
+            }
+          } catch {}
+        }
+        if (!delivered && !ambiguousTimeout) {
+          const directRes = await sendPlayerokMessageDirectlyFromBg(outItem.chatId, outItem.text);
+          if (directRes?.success) delivered = true;
+        }
+        if (delivered) {
+          deliveredOutboxIds.add(outItem.id);
+          if (deliveredOutboxIds.size > DELIVERED_OUTBOX_MAX) {
+            const oldest = deliveredOutboxIds.values().next().value;
+            if (oldest !== undefined) deliveredOutboxIds.delete(oldest);
+          }
+          await callEpicManager('/api/outbox-ack', {
+            method: 'POST',
+            body: { id: outItem.id }
+          }).catch(() => {});
+        } else if (!ambiguousTimeout) {
+          await callEpicManager('/api/outbox-fail', {
+            method: 'POST',
+            body: { id: outItem.id }
+          }).catch(() => {});
+        }
+      } finally {
+        inFlightOutboxIds.delete(outItem.id);
+      }
+    }
+  } finally {
+    epicOutboxBusy = false;
+  }
+}
+
+async function pollWatchedChatsQueue(watchedSnapshot) {
+  if (epicChatPollBusy || !Array.isArray(watchedSnapshot) || watchedSnapshot.length === 0) return;
+  epicChatPollBusy = true;
+  try {
+    const tabs = await getCandidatePlayerokTabs();
+    const primaryTab = tabs[0] || null;
+    for (const watch of watchedSnapshot) {
+      if (watch.isWaiting === false) continue;
+      try {
+        let pollRes = null;
+        if (primaryTab?.id !== undefined) {
+          pollRes = await chrome.tabs.sendMessage(primaryTab.id, {
+            type: 'POLL_PLAYEROK_CHAT_MESSAGES',
+            requestId: crypto.randomUUID(),
+            chatId: watch.chatId
+          }).catch(() => null);
+        }
+        if (!pollRes?.ok || !Array.isArray(pollRes.messages)) {
+          pollRes = await pollPlayerokChatMessagesDirectlyFromBg(watch.chatId);
+        }
+        const messages = Array.isArray(pollRes?.messages) ? pollRes.messages : [];
+        const waitSince = Number(watch.waitingSinceMs || 0);
+        for (const m of messages) {
+          if (!m?.isFromBuyer || !m?.text) continue;
+          if (waitSince > 0 && Number(m.createdAtMs || 0) < waitSince - 5000) continue;
+          const dedupKey = `${String(watch.chatId).toLowerCase()}:${m.id || m.text}`;
+          if (forwardedLiveMessageIds.has(dedupKey)) continue;
+          forwardedLiveMessageIds.add(dedupKey);
+          await callEpicManager('/api/chat-message', {
+            method: 'POST',
+            body: {
+              chatId: watch.chatId,
+              buyer: m.senderUsername || watch.buyer,
+              messageId: m.id,
+              text: m.text,
+              createdAtMs: m.createdAtMs,
+              isFromBuyer: true
+            }
+          }).catch(() => {});
+        }
+      } catch {}
+    }
+  } finally {
+    epicChatPollBusy = false;
+  }
+}
+
 async function syncEpicWatchAndPoll(skipMessagePoll = false) {
   if (epicWatchBusy) return;
   epicWatchBusy = true;
@@ -1541,92 +1661,28 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
       return;
     }
 
-    const tabs = await getCandidatePlayerokTabs();
-    const primaryTab = tabs[0] || null;
+    if (outbox.length > 0) {
+      processOutboxQueue(outbox).catch(() => {});
+    }
 
     if (shouldPollRecentDeals) {
       lastAutoAuthOrderPollAt = nowMs;
-      if (primaryTab?.id !== undefined) {
-        chrome.tabs.sendMessage(primaryTab.id, {
-          type: 'POLL_RECENT_PLAYEROK_DEALS',
-          requestId: crypto.randomUUID()
-        }).catch(() => {});
-      }
-    }
-
-    for (const outItem of outbox) {
-      if (!outItem?.id || !outItem?.chatId || !outItem?.text) continue;
-      if (inFlightOutboxIds.has(outItem.id)) continue;
-      inFlightOutboxIds.add(outItem.id);
-      try {
-        let delivered = false;
-        for (const tab of tabs) {
-          try {
-            const sendRes = await chrome.tabs.sendMessage(tab.id, {
-              type: 'SEND_SINGLE_PLAYEROK_MESSAGE',
-              requestId: crypto.randomUUID(),
-              chatId: outItem.chatId,
-              text: outItem.text
-            });
-            if (sendRes?.success) {
-              delivered = true;
-              break;
-            }
-          } catch {}
-        }
-        if (!delivered) {
-          const directRes = await sendPlayerokMessageDirectlyFromBg(outItem.chatId, outItem.text);
-          if (directRes?.success) delivered = true;
-        }
-        if (delivered) {
-          await callEpicManager('/api/outbox-ack', {
-            method: 'POST',
-            body: { id: outItem.id }
-          }).catch(() => {});
-        }
-      } finally {
-        inFlightOutboxIds.delete(outItem.id);
-      }
-    }
-
-    if (shouldPollChats) {
-      lastEpicChatPollAt = nowMs;
-      for (const watch of watchedChatsById.values()) {
-        if (watch.isWaiting === false) continue;
-        try {
-          let pollRes = null;
+      getCandidatePlayerokTabs()
+        .then((tabs) => {
+          const primaryTab = tabs[0] || null;
           if (primaryTab?.id !== undefined) {
-            pollRes = await chrome.tabs.sendMessage(primaryTab.id, {
-              type: 'POLL_PLAYEROK_CHAT_MESSAGES',
-              requestId: crypto.randomUUID(),
-              chatId: watch.chatId
-            }).catch(() => null);
-          }
-          if (!pollRes?.ok || !Array.isArray(pollRes.messages)) {
-            pollRes = await pollPlayerokChatMessagesDirectlyFromBg(watch.chatId);
-          }
-          const messages = Array.isArray(pollRes?.messages) ? pollRes.messages : [];
-          const waitSince = Number(watch.waitingSinceMs || 0);
-          for (const m of messages) {
-            if (!m?.isFromBuyer || !m?.text) continue;
-            if (waitSince > 0 && Number(m.createdAtMs || 0) < waitSince - 5000) continue;
-            const dedupKey = `${String(watch.chatId).toLowerCase()}:${m.id || m.text}`;
-            if (forwardedLiveMessageIds.has(dedupKey)) continue;
-            forwardedLiveMessageIds.add(dedupKey);
-            await callEpicManager('/api/chat-message', {
-              method: 'POST',
-              body: {
-                chatId: watch.chatId,
-                buyer: m.senderUsername || watch.buyer,
-                messageId: m.id,
-                text: m.text,
-                createdAtMs: m.createdAtMs,
-                isFromBuyer: true
-              }
+            chrome.tabs.sendMessage(primaryTab.id, {
+              type: 'POLL_RECENT_PLAYEROK_DEALS',
+              requestId: crypto.randomUUID()
             }).catch(() => {});
           }
-        } catch {}
-      }
+        })
+        .catch(() => {});
+    }
+
+    if (shouldPollChats && !epicChatPollBusy) {
+      lastEpicChatPollAt = nowMs;
+      pollWatchedChatsQueue(Array.from(watchedChatsById.values())).catch(() => {});
     }
   } finally {
     epicWatchBusy = false;

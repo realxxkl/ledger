@@ -243,7 +243,33 @@ POST_LOGIN_PROMPT_KINDS = (
     "MFA_SETUP_PROMPT",
     "MFA_CONFIRM_METHODS_PROMPT",
     "LINK_CONSOLE_PROMPT",
+    "CONTACT_INFO_PROMPT",
 )
+
+SESSION_EXPIRED_ERROR_RE = re.compile(
+    r"sign-in\s+session\s+has\s+expired|session\s+has\s+expired|session\s+expired|please\s+sign\s+in\s+again|"
+    r"сеанс\s+входа\s+ист[её]к|сессия\s+истекла|войдите\s+снова|войдите\s+повторно",
+    re.IGNORECASE,
+)
+
+TRANSIENT_EPIC_ERROR_RE = re.compile(
+    r"service\s+is\s+temporarily\s+unavailable|temporarily\s+unavailable|try\s+back\s+later|try\s+again\s+later|"
+    r"timed\s+out|request\s+timeout|time-out|something\s+went\s+wrong|unexpected\s+error|network\s+error|"
+    r"connection\s+error|failed\s+to\s+fetch|too\s+many\s+requests|rate\s+limit|internal\s+server\s+error|"
+    r"bad\s+gateway|gateway\s+timeout|service\s+unavailable|\b50[234]\b|"
+    r"сервис\s+временно\s+недоступен|временно\s+недоступ|повторите\s+попытку\s+позже|попробуйте\s+позже|"
+    r"время\s+ожидания\s+истекло|превышено\s+время\s+ожидания|что-то\s+пошло\s+не\s+так|"
+    r"произошла\s+непредвиденная\s+ошибка|ошибка\s+сети|слишком\s+много\s+запросов",
+    re.IGNORECASE,
+)
+
+
+def is_session_expired_error(text):
+    return bool(text and SESSION_EXPIRED_ERROR_RE.search(str(text)))
+
+
+def is_transient_epic_error(text):
+    return bool(text and TRANSIENT_EPIC_ERROR_RE.search(str(text)))
 
 KNOWN_EMAIL_DOMAINS = {
     "gmail.com", "mail.ru", "yandex.ru", "ya.ru", "icloud.com", "outlook.com",
@@ -1166,6 +1192,11 @@ class CredentialQueue:
             if email and password:
                 self.tried_combos.add((email.lower(), password))
 
+    def unmark_combo_tried(self, email, password):
+        with self.lock:
+            if email and password:
+                self.tried_combos.discard((email.lower(), password))
+
     def latest_invalid_login(self):
         with self.lock:
             for tok in self.invalid_logins:
@@ -1827,6 +1858,7 @@ const tryAnotherWayRe = /try another way|choose another method|use another metho
 const maybeLaterRe = /maybe later|not now|remind me later|skip for now|возможно,?\s*позже|может быть,?\s*позже|не сейчас|напомнить позже|позже|пропустить/i;
 const confirmBtnExactRe = /^(?:confirm|подтвердить)$/i;
 const doneLinkingRe = /^(?:done linking|skip linking|continue without linking|завершить привязку|привязка завершена|готово|пропустить)$/i;
+const confirmContactBtnRe = /^(?:yes,?\s*that['’]?s\s+correct|yes,?\s*that\s+is\s+correct|да,?\s*(?:это\s+|вс[её]\s+)?верно)$/i;
 const resendCodeExactRe = /^(?:resend(?:\s+(?:security\s+)?(?:code|email|request))?|send\s+(?:a\s+)?new\s+code|отправить\s+(?:код\s+)?(?:повторно|ещ[её]\s+раз|заново|снова)|отправить\s+новый\s+код|выслать\s+(?:код\s+)?(?:повторно|ещ[её]\s+раз)|повторить\s+отправку)$/i;
 const isInteractiveDisabled = (el) => {
   if (!el) return true;
@@ -1839,30 +1871,36 @@ let hasTryAnotherWay = false;
 let hasMaybeLater = false;
 let hasConfirmBtn = false;
 let hasDoneLinking = false;
+let hasConfirmContactBtn = false;
 let hasResendCode = false;
 const rawInteractive = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex], span'));
 for (const b of rawInteractive) {
-  if (hasTryAnotherWay && hasMaybeLater && hasConfirmBtn && hasDoneLinking && hasResendCode) break;
+  if (hasTryAnotherWay && hasMaybeLater && hasConfirmBtn && hasDoneLinking && hasConfirmContactBtn && hasResendCode) break;
   const txt = (b.innerText || (typeof b.getAttribute === 'function' ? b.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
   if (!txt || txt.length >= 80) continue;
   const matchTry = !hasTryAnotherWay && tryAnotherWayRe.test(txt);
   const matchMaybe = !hasMaybeLater && txt.length < 60 && maybeLaterRe.test(txt) && !/set up|настро/i.test(txt);
   const matchConfirm = !hasConfirmBtn && txt.length < 40 && confirmBtnExactRe.test(txt);
   const matchDone = !hasDoneLinking && txt.length < 60 && doneLinkingRe.test(txt);
+  const matchConfirmContact = !hasConfirmContactBtn && txt.length < 60 && confirmContactBtnRe.test(txt) && !/no,|update|обнов|измен|нет/i.test(txt);
   const matchResend = !hasResendCode && txt.length < 70 && resendCodeExactRe.test(txt) && !/\b(?:in|через)\s+\d+|\d+\s*(?:s|sec|с|сек)\b/i.test(txt) && !/try another way|choose another|другой способ/i.test(txt);
-  if (!matchTry && !matchMaybe && !matchConfirm && !matchDone && !matchResend) continue;
+  if (!matchTry && !matchMaybe && !matchConfirm && !matchDone && !matchConfirmContact && !matchResend) continue;
   if (isInteractiveDisabled(b)) continue;
   if (matchTry && isVisible(b, 8, 8)) hasTryAnotherWay = true;
-  if ((matchMaybe || matchConfirm || matchDone || matchResend) && isVisible(b, 8, 8, true)) {
+  if ((matchMaybe || matchConfirm || matchDone || matchConfirmContact || matchResend) && isVisible(b, 8, 8, true)) {
     if (matchMaybe) hasMaybeLater = true;
     if (matchConfirm) hasConfirmBtn = true;
     if (matchDone) hasDoneLinking = true;
+    if (matchConfirmContact) hasConfirmContactBtn = true;
     if (matchResend) hasResendCode = true;
   }
 }
 const resendCountdownMatch = bodyLower.match(/(?:resend(?:\s+(?:security\s+)?(?:code|request|email))?|отправить\s+(?:код\s+)?повторно|повторить\s+отправку|повторная\s+отправка)\s+(?:in|через)\s+(\d{1,3})\s*(?:s|sec|с|сек)?/i);
 const resendCountdownSec = resendCountdownMatch ? parseInt(resendCountdownMatch[1], 10) : null;
-const hasInvalidCodeError = Boolean(
+const combinedErrText = (errorText + ' ' + bodyLower).trim();
+const isSessionExpiredError = /sign-in\s+session\s+has\s+expired|session\s+has\s+expired|session\s+expired|please\s+sign\s+in\s+again|сеанс\s+входа\s+ист[её]к|сессия\s+истекла|войдите\s+снова|войдите\s+повторно/i.test(combinedErrText);
+const isTransientError = /service\s+is\s+temporarily\s+unavailable|temporarily\s+unavailable|try\s+back\s+later|try\s+again\s+later|timed\s+out|request\s+timeout|time-out|something\s+went\s+wrong|unexpected\s+error|network\s+error|connection\s+error|failed\s+to\s+fetch|too\s+many\s+requests|rate\s+limit|internal\s+server\s+error|bad\s+gateway|gateway\s+timeout|service\s+unavailable|сервис\s+временно\s+недоступен|временно\s+недоступ|повторите\s+попытку\s+позже|попробуйте\s+позже|время\s+ожидания\s+истекло|превышено\s+время\s+ожидания|что-то\s+пошло\s+не\s+так|произошла\s+непредвиденная\s+ошибка|ошибка\s+сети|слишком\s+много\s+запросов/i.test(combinedErrText) || /\b50[234]\b/.test(errorText);
+const hasInvalidCodeError = !isSessionExpiredError && !isTransientError && Boolean(
   /(?:security\s+code|verification\s+code|\bcode\b|код(?:\s+безопасности|\s+подтверждения)?).{0,45}(?:invalid|expired|incorrect|wrong|not\s+valid|неверн|истек|устарев|недействител)|(?:invalid|expired|incorrect|wrong|неверн|истек|устарев|недействител).{0,30}(?:security\s+code|verification\s+code|\bcode\b|код)/i.test(bodyLower) ||
   /invalid|expired|incorrect|неверн|истек|устарев/i.test(errorText.toLowerCase())
 );
@@ -1870,6 +1908,7 @@ const hasInvalidCodeError = Boolean(
 const hasMfaSetupCopy = /protect your account|set up two-factor authentication|set up email 2fa|set up other 2fa|защитите свою уч[её]тную запись|защита уч[её]тной записи|настройте двухфакторн/i.test(bodyLower);
 const hasConfirm2faMethodsCopy = /confirm your two-factor authentication methods|we recommend setting up at least 2 authentication methods|update authentication methods|подтвердите.*двухфакторн|рекомендуем настроить.*2.*способ|обновить способы аутентификации/i.test(bodyLower);
 const hasLinkConsoleCopy = /link all your console accounts|access your progress and purchases wherever you play|done linking|привяжите.*консол|привязка.*консол|завершить привязку/i.test(bodyLower);
+const hasContactInfoCopy = /is your contact information correct|please check your contact information|check your contact information to help protect|no,\s*update info|верна ли ваша контактная информация|проверьте свою контактную информацию|проверьте контактную информацию/i.test(bodyLower);
 
 const hasEmailChoice = /email|e-?mail|почт|эл\.\s*почт/i.test(bodyLower) &&
   /authenticator|epic games app|sms|аутентификатор|приложен|телефон|sms-сообщен|другой способ|choose.*method|select.*method|choose another|try another way/i.test(bodyLower) &&
@@ -1877,6 +1916,7 @@ const hasEmailChoice = /email|e-?mail|почт|эл\.\s*почт/i.test(bodyLowe
   !hasConfirm2faMethodsCopy &&
   !hasMfaSetupCopy &&
   !hasLinkConsoleCopy &&
+  !hasContactInfoCopy &&
   !emailInput && !anyVisiblePasswordInput && readyOtpBoxInputs.length < 4 && !namedCodeInput;
 
 const hasMaskedOrPlainEmail = /[a-z0-9*._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/i.test(bodyLower);
@@ -1942,6 +1982,16 @@ const isLinkConsolePrompt = Boolean(
     /\/id\/(?:login\/)?link\b/i.test(lowerHref)
   )
 );
+const isContactInfoPrompt = Boolean(
+  !anyVisiblePasswordInput &&
+  !emailInput &&
+  !hasReadyOtpInput &&
+  hasConfirmContactBtn &&
+  (
+    hasContactInfoCopy ||
+    /\/id\/(?:login\/)?(?:contact|verify-contact|confirm-contact)/i.test(lowerHref)
+  )
+);
 const hasAppPushMfa = Boolean(
   !anyVisiblePasswordInput &&
   !emailInput &&
@@ -1949,7 +1999,9 @@ const hasAppPushMfa = Boolean(
   !isMfaSetupPrompt &&
   !isConfirm2faMethodsPrompt &&
   !isLinkConsolePrompt &&
+  !isContactInfoPrompt &&
   !hasConfirm2faMethodsCopy &&
+  !hasContactInfoCopy &&
   /\/id\/login\/mfa\b/i.test(lowerHref) &&
   (
     /check the epic games app|open the app and select|select the matching number|matching number to confirm|проверьте приложение epic games|приложение epic games|откройте приложение|совпадающ.*(?:числ|номер)/i.test(bodyLower) ||
@@ -1964,20 +2016,22 @@ const isLoadingTransition = Boolean(
   !isMfaSetupPrompt &&
   !isConfirm2faMethodsPrompt &&
   !isLinkConsolePrompt &&
+  !isContactInfoPrompt &&
   !hasEmailChoice &&
   !isMfaPrompt &&
   (
     (anyVisiblePasswordInput && !passwordInput) ||
     (/\/id\/login\/mfa\b/i.test(lowerHref) && !hasReadyOtpInput && !hasAppPushMfa) ||
     (/\/id\/(?:login\/)?link\b/i.test(lowerHref) && !isLinkConsolePrompt) ||
-    ((hasConfirm2faMethodsCopy || hasLinkConsoleCopy || hasMfaSetupCopy) && /epicgames\.com/i.test(lowerHref))
+    ((hasConfirm2faMethodsCopy || hasLinkConsoleCopy || hasMfaSetupCopy || hasContactInfoCopy) && /epicgames\.com/i.test(lowerHref))
   )
 );
 const isLoggedOutOfId = /epicgames\.com/i.test(lowerHref) &&
   !/\/id\/login\b|\/id\/register\b|\/id\/reset-password\b|\/id\/logout\b|\/id\/link\b|\/activate\b/i.test(lowerHref) &&
   !hasMfaSetupCopy &&
   !hasConfirm2faMethodsCopy &&
-  !hasLinkConsoleCopy;
+  !hasLinkConsoleCopy &&
+  !hasContactInfoCopy;
 
 let kind = 'UNKNOWN';
 if (hasCaptcha) kind = 'CAPTCHA';
@@ -1986,6 +2040,7 @@ else if (isRegisterOrCreate) kind = 'WRONG_EMAIL_REGISTER';
 else if (isMfaSetupPrompt) kind = 'MFA_SETUP_PROMPT';
 else if (isConfirm2faMethodsPrompt) kind = 'MFA_CONFIRM_METHODS_PROMPT';
 else if (isLinkConsolePrompt) kind = 'LINK_CONSOLE_PROMPT';
+else if (isContactInfoPrompt) kind = 'CONTACT_INFO_PROMPT';
 else if (hasEmailChoice) kind = 'MFA_METHOD_CHOOSER';
 else if (isMfaPrompt) kind = 'MFA_PROMPT';
 else if (isLoadingTransition) kind = 'LOADING';
@@ -2004,9 +2059,12 @@ return {
   hasMaybeLater,
   hasConfirmBtn,
   hasDoneLinking,
+  hasConfirmContactBtn,
   hasResendCode,
   resendCountdownSec,
   hasInvalidCodeError,
+  isTransientError,
+  isSessionExpiredError,
   hasAppPushMfa,
   hasReadyOtpInput,
   hasCaptcha,
@@ -2075,6 +2133,16 @@ def build_local_handler(app_ref):
             if self.path == "/api/chat-message":
                 result = app_ref.ingest_chat_message_from_bridge(body)
                 self._send_json(200, result)
+                return
+            if self.path == "/api/outbox-claim":
+                msg_id = str(body.get("id") or "")
+                claimed = app_ref.claim_outbox_message(msg_id)
+                self._send_json(200, {"ok": True, "claimed": bool(claimed)})
+                return
+            if self.path == "/api/outbox-fail":
+                msg_id = str(body.get("id") or "")
+                app_ref.fail_outbox_message(msg_id)
+                self._send_json(200, {"ok": True})
                 return
             if self.path == "/api/outbox-ack":
                 msg_id = str(body.get("id") or "")
@@ -3600,7 +3668,7 @@ class EpicManagerApp:
                 self.trim_process_tree_ram(pid)
                 session["_last_ram_trim_at"] = time.time()
                 session["sleeping"] = True
-                self._release_browser_slot(buyer_name)
+                self._release_browser_slot(buyer_name, clear_waiter=True)
 
                 def mark_ui_sleeping():
                     btn = session.get("sleep_btn")
@@ -3667,7 +3735,7 @@ class EpicManagerApp:
         t = LEDGER_THEME
         session["auto_paused"] = not session.get("auto_paused", False)
         if session["auto_paused"]:
-            self._release_browser_slot(buyer_name)
+            self._release_browser_slot(buyer_name, clear_waiter=True)
             self._update_flat_button(
                 session["pause_btn"],
                 text="Auto",
@@ -4128,6 +4196,46 @@ class EpicManagerApp:
             self._active_slot_lock = threading.Lock()
             self._active_slot_cond = threading.Condition(self._active_slot_lock)
             self._active_slot_holders = set()
+        if not hasattr(self, "_slot_waiters"):
+            self._slot_waiters = {}
+        if not hasattr(self, "_slot_wait_seq"):
+            self._slot_wait_seq = 0
+
+    def _slot_priority_for_session(self, session):
+        if not session:
+            return 2
+        if (
+            bool(session.get("pending_2fa_code"))
+            or session.get("state") in ("SUBMITTING_2FA", "LINKING_LEDGER")
+            or bool(session.get("force_ledger_auth"))
+        ):
+            return 0
+        if bool(session.get("pending_2fa_resend")) or session.get("pid") is not None:
+            return 1
+        return 2
+
+    def _prune_dead_slot_waiters_locked(self):
+        sessions_map = getattr(self, "active_sessions", None)
+        if not isinstance(sessions_map, dict):
+            return
+        for wk in list(self._slot_waiters.keys()):
+            ws = sessions_map.get(wk)
+            if not ws or ws.get("auto_paused"):
+                self._slot_waiters.pop(wk, None)
+
+    def _register_slot_waiter(self, buyer_key, priority):
+        self._ensure_slot_sync()
+        with self._active_slot_cond:
+            if buyer_key in self._active_slot_holders:
+                return
+            prio = int(priority)
+            if buyer_key in self._slot_waiters:
+                old_prio, seq = self._slot_waiters[buyer_key]
+                self._slot_waiters[buyer_key] = (min(old_prio, prio), seq)
+            else:
+                self._slot_wait_seq += 1
+                self._slot_waiters[buyer_key] = (prio, self._slot_wait_seq)
+            self._active_slot_cond.notify_all()
 
     def _max_active_browsers(self):
         try:
@@ -4135,12 +4243,25 @@ class EpicManagerApp:
         except Exception:
             return 1
 
-    def _try_acquire_browser_slot_now(self, buyer_key):
+    def _try_acquire_browser_slot_now(self, buyer_key, priority=None):
         self._ensure_slot_sync()
+        if priority is None:
+            sessions_map = getattr(self, "active_sessions", None)
+            session = sessions_map.get(buyer_key) if isinstance(sessions_map, dict) else None
+            prio = self._slot_priority_for_session(session)
+        else:
+            prio = int(priority)
         with self._active_slot_cond:
             if buyer_key in self._active_slot_holders:
+                self._slot_waiters.pop(buyer_key, None)
                 return True
-            if len(self._active_slot_holders) < self._max_active_browsers():
+            self._prune_dead_slot_waiters_locked()
+            free_slots = self._max_active_browsers() - len(self._active_slot_holders)
+            higher_waiters = sum(
+                1 for k, (p, _) in self._slot_waiters.items() if k != buyer_key and p < prio
+            )
+            if free_slots > higher_waiters:
+                self._slot_waiters.pop(buyer_key, None)
                 self._active_slot_holders.add(buyer_key)
                 return True
             return False
@@ -4152,24 +4273,57 @@ class EpicManagerApp:
         if not session:
             return False
         announced_wait = False
-        while self._session_alive(buyer_key) and not session.get("auto_paused"):
-            with self._active_slot_cond:
-                if buyer_key in self._active_slot_holders:
-                    return True
-                if len(self._active_slot_holders) < self._max_active_browsers():
-                    self._active_slot_holders.add(buyer_key)
-                    return True
-                if not announced_wait and session.get("pid") is None:
-                    announced_wait = True
+        try:
+            while self._session_alive(buyer_key) and not session.get("auto_paused"):
+                prio = self._slot_priority_for_session(session)
+                need_announce = False
+                with self._active_slot_cond:
+                    if buyer_key in self._active_slot_holders:
+                        self._slot_waiters.pop(buyer_key, None)
+                        return True
+                    if buyer_key in self._slot_waiters:
+                        _, seq = self._slot_waiters[buyer_key]
+                        self._slot_waiters[buyer_key] = (prio, seq)
+                    else:
+                        self._slot_wait_seq += 1
+                        self._slot_waiters[buyer_key] = (prio, self._slot_wait_seq)
+                    self._prune_dead_slot_waiters_locked()
+                    free_slots = self._max_active_browsers() - len(self._active_slot_holders)
+                    if free_slots > 0:
+                        ordered = sorted(
+                            self._slot_waiters.items(),
+                            key=lambda kv: (kv[1][0], kv[1][1]),
+                        )
+                        top_keys = {k for k, _ in ordered[:free_slots]}
+                        if buyer_key in top_keys:
+                            self._slot_waiters.pop(buyer_key, None)
+                            self._active_slot_holders.add(buyer_key)
+                            return True
+                    if not announced_wait and session.get("pid") is None:
+                        announced_wait = True
+                        need_announce = True
+                    else:
+                        self._active_slot_cond.wait(timeout=0.35)
+                if need_announce:
                     self.set_session_status(buyer_key, "QUEUED", "Waiting for active browser slot")
-                self._active_slot_cond.wait(timeout=0.5)
-        return False
+            return False
+        finally:
+            with self._active_slot_cond:
+                removed = self._slot_waiters.pop(buyer_key, None)
+                if removed is not None:
+                    self._active_slot_cond.notify_all()
 
-    def _release_browser_slot(self, buyer_key):
+    def _release_browser_slot(self, buyer_key, clear_waiter=False):
         self._ensure_slot_sync()
         with self._active_slot_cond:
+            changed = False
             if buyer_key in self._active_slot_holders:
                 self._active_slot_holders.discard(buyer_key)
+                changed = True
+            if clear_waiter and buyer_key in self._slot_waiters:
+                self._slot_waiters.pop(buyer_key, None)
+                changed = True
+            if changed:
                 self._active_slot_cond.notify_all()
 
     def _materialize_queued_session(self, buyer_key, force_visible=False):
@@ -4401,7 +4555,7 @@ class EpicManagerApp:
         if not session:
             return
 
-        self._release_browser_slot(buyer_name)
+        self._release_browser_slot(buyer_name, clear_waiter=True)
         session["wake_event"].set()
         session["cred_queue"].clear()
         cdp = session.get("cdp")
@@ -4507,8 +4661,18 @@ class EpicManagerApp:
                         "waitingSinceMs": s.get("wait_started_at_ms") or 0,
                     }
                 )
+        self._ensure_outbox_sync()
         with self.outbox_lock:
-            outbox_copy = list(self.extension_outbox)
+            outbox_copy = [
+                {
+                    "id": m["id"],
+                    "chatId": m["chatId"],
+                    "buyerUsername": m["buyerUsername"],
+                    "text": m["text"],
+                }
+                for m in self.extension_outbox
+                if m.get("state", "pending") == "pending"
+            ]
         with self.ledger_rpc_lock:
             ledger_rpc_copy = [
                 {"id": r["id"], "path": r["path"], "payload": r["payload"]}
@@ -4525,11 +4689,48 @@ class EpicManagerApp:
             "manualLoginMode": bool(getattr(self, "manual_login_mode", False)),
         }
 
+    def _ensure_outbox_sync(self):
+        if not hasattr(self, "_outbox_events"):
+            self._outbox_events = {}
+        if not hasattr(self, "_recent_sent_messages"):
+            self._recent_sent_messages = {}
+
+    def claim_outbox_message(self, msg_id):
+        if not msg_id:
+            return False
+        self._ensure_outbox_sync()
+        with self.outbox_lock:
+            for m in self.extension_outbox:
+                if m.get("id") == msg_id:
+                    if m.get("state", "pending") == "pending":
+                        m["state"] = "claimed"
+                        m["claimed_at"] = time.time()
+                        return True
+                    return False
+        return False
+
+    def fail_outbox_message(self, msg_id):
+        if not msg_id:
+            return
+        self._ensure_outbox_sync()
+        with self.outbox_lock:
+            for m in self.extension_outbox:
+                if m.get("id") == msg_id:
+                    m["state"] = "failed"
+                    break
+            evt = self._outbox_events.get(msg_id)
+            if evt is not None:
+                evt.set()
+
     def ack_outbox_message(self, msg_id):
         if not msg_id:
             return
+        self._ensure_outbox_sync()
         with self.outbox_lock:
             self.extension_outbox = [m for m in self.extension_outbox if m.get("id") != msg_id]
+            evt = self._outbox_events.pop(msg_id, None)
+            if evt is not None:
+                evt.set()
 
     def resolve_ledger_rpc_result(self, body):
         rpc_id = str(body.get("id") or "").strip()
@@ -4650,7 +4851,7 @@ class EpicManagerApp:
                     }
                     return
 
-                slot_ready = self._try_acquire_browser_slot_now(safe_name)
+                slot_ready = self._try_acquire_browser_slot_now(safe_name, priority=2)
                 if slot_ready:
                     proc, profile_dir, port = self._spawn_chrome_process(safe_name, start_minimized=not is_manual_login)
                     session = self.add_buyer_row(
@@ -4805,36 +5006,50 @@ class EpicManagerApp:
                     preferred_email=target.get("current_email"),
                     force_retry=False,
                 )
-                if combos or passwords:
+                _, next_pw_after = target["cred_queue"].get_next_combo(
+                    preferred_email=target.get("current_email")
+                )
+                has_untried_email = bool(target["cred_queue"].get_next_email())
+                if (combos or passwords) and next_pw_after:
                     target["pw_wave_attempts"] = 0
                     target["consecutive_required_errors"] = 0
                     target["notified_wrong_password"] = False
-                if combos or emails:
+                if (combos or emails) and has_untried_email:
                     target["email_wave_attempts"] = 0
                     target["consecutive_required_errors"] = 0
                     target["notified_wrong_email"] = False
-                if not combos and not emails and has_new_invalid_login and not target["cred_queue"].get_next_email():
+                if not combos and not emails and has_new_invalid_login and not has_untried_email:
                     target["notified_wrong_email"] = False
-                self._log_diag(
-                    f"[CHAT] buyer={target.get('buyer_username')} state={state} "
-                    f"added combos={len(combos)} emails={len(emails)} passwords={len(passwords)} "
-                    f"invalid={len(invalid_logins)}"
-                )
-                handled_kind = "credentials"
+                if state == "WRONG_PASSWORD" and not next_pw_after and not (combos or emails) and not has_new_invalid_login:
+                    self._log_diag(
+                        f"[CHAT] buyer={target.get('buyer_username')} state={state} "
+                        f"ignored already-tried password echo (passwords={len(passwords)})"
+                    )
+                else:
+                    self._log_diag(
+                        f"[CHAT] buyer={target.get('buyer_username')} state={state} "
+                        f"added combos={len(combos)} emails={len(emails)} passwords={len(passwords)} "
+                        f"invalid={len(invalid_logins)}"
+                    )
+                    handled_kind = "credentials"
 
         if handled_kind:
             target["auto_slept_state"] = None
             target["woken_by_peek"] = False
+            wake_prio = 0 if handled_kind == "2fa" else 1
             if target.get("sleeping"):
-                if self._try_acquire_browser_slot_now(target["buyer_key"]) or not target.get("worker_started"):
+                if self._try_acquire_browser_slot_now(target["buyer_key"], priority=wake_prio) or not target.get("worker_started"):
                     self.set_session_sleeping(target["buyer_key"], False)
                 else:
                     target["pending_wake_for_slot"] = True
+                    self._register_slot_waiter(target["buyer_key"], wake_prio)
                     self.set_session_status(
                         target["buyer_key"],
                         target.get("state"),
-                        "Queued to wake (slot busy)",
+                        "2FA Priority — waiting for slot" if handled_kind == "2fa" else "Queued to wake (slot busy)",
                     )
+            elif handled_kind == "2fa":
+                self._register_slot_waiter(target["buyer_key"], 0)
             self.ensure_worker_running(target["buyer_key"])
             target["wake_event"].set()
             return {"ok": True, "handled": handled_kind}
@@ -5034,13 +5249,60 @@ class EpicManagerApp:
                 return ext_status, ext_data
         return status, data
 
-    def _fallback_ledger_send_if_unacked(self, msg_id, recipient, text, delay_sec=4.0):
-        time.sleep(delay_sec)
+    def _fallback_ledger_send_if_unacked(
+        self, msg_id, recipient, text, delay_sec=12.0, claim_lease_sec=25.0
+    ):
         if msg_id:
-            with self.outbox_lock:
-                still_pending = any(m.get("id") == msg_id for m in self.extension_outbox)
-            if not still_pending:
+            self._ensure_outbox_sync()
+            should_send = False
+            while True:
+                with self.outbox_lock:
+                    item = next(
+                        (m for m in self.extension_outbox if m.get("id") == msg_id),
+                        None,
+                    )
+                    if item is None:
+                        self._outbox_events.pop(msg_id, None)
+                        return
+                    state = item.get("state", "pending")
+                    now = time.time()
+                    if state == "failed":
+                        self.extension_outbox = [
+                            m for m in self.extension_outbox if m.get("id") != msg_id
+                        ]
+                        self._outbox_events.pop(msg_id, None)
+                        should_send = True
+                        break
+                    if state == "claimed":
+                        elapsed = now - float(item.get("claimed_at") or now)
+                        if elapsed >= claim_lease_sec:
+                            self.extension_outbox = [
+                                m for m in self.extension_outbox if m.get("id") != msg_id
+                            ]
+                            self._outbox_events.pop(msg_id, None)
+                            should_send = True
+                            break
+                        wait_timeout = min(0.5, max(0.05, claim_lease_sec - elapsed))
+                    else:
+                        elapsed = now - float(item.get("created_at") or now)
+                        if elapsed >= delay_sec:
+                            self.extension_outbox = [
+                                m for m in self.extension_outbox if m.get("id") != msg_id
+                            ]
+                            self._outbox_events.pop(msg_id, None)
+                            should_send = True
+                            break
+                        wait_timeout = min(0.5, max(0.05, delay_sec - elapsed))
+                    evt = self._outbox_events.get(msg_id)
+                if evt is not None:
+                    evt.wait(timeout=wait_timeout)
+                    evt.clear()
+                else:
+                    time.sleep(wait_timeout)
+            if not should_send:
                 return
+        elif delay_sec > 0:
+            time.sleep(delay_sec)
 
         status_code, data = self._ledger_post(
             "/api/playerok/messages",
@@ -5049,18 +5311,51 @@ class EpicManagerApp:
         if status_code == 200 and isinstance(data, dict):
             results = data.get("results") or []
             if results and results[0].get("status") == "sent":
-                if msg_id:
-                    self.ack_outbox_message(msg_id)
                 self._log_diag(
                     f"[MSG] fallback ledger sent buyer={recipient.get('buyerUsername')}"
                 )
 
-    def send_playerok_message_for_session(self, session, text):
+    def send_playerok_message_for_session(self, session, text, dedup_window_sec=20.0):
         buyer_username = session.get("buyer_username") or session.get("buyer_key")
         chat_id = session.get("chat_id")
         deal_id = session.get("deal_id")
         if not chat_id and not buyer_username:
             return False
+
+        self._ensure_outbox_sync()
+        dedup_key = (
+            str(chat_id or buyer_username).strip().lower(),
+            str(text or "").strip(),
+        )
+        msg_id = None
+        now = time.time()
+        with self.outbox_lock:
+            stale_keys = [
+                k for k, ts in self._recent_sent_messages.items() if now - ts > 120.0
+            ]
+            for k in stale_keys:
+                self._recent_sent_messages.pop(k, None)
+            prev_ts = self._recent_sent_messages.get(dedup_key)
+            if prev_ts is not None and (now - prev_ts) < dedup_window_sec:
+                self._log_diag(
+                    f"[MSG] suppressed duplicate buyer={buyer_username} chat={str(chat_id or '')[:8]}"
+                )
+                return False
+            self._recent_sent_messages[dedup_key] = now
+            if chat_id:
+                msg_id = uuid.uuid4().hex
+                self._outbox_events[msg_id] = threading.Event()
+                self.extension_outbox.append(
+                    {
+                        "id": msg_id,
+                        "chatId": chat_id,
+                        "buyerUsername": buyer_username,
+                        "text": text,
+                        "state": "pending",
+                        "created_at": now,
+                        "claimed_at": 0.0,
+                    }
+                )
 
         recipient = {"buyerUsername": buyer_username}
         if chat_id:
@@ -5069,20 +5364,10 @@ class EpicManagerApp:
             recipient["orderId"] = deal_id
 
         if chat_id:
-            msg_id = uuid.uuid4().hex
-            with self.outbox_lock:
-                self.extension_outbox.append(
-                    {
-                        "id": msg_id,
-                        "chatId": chat_id,
-                        "buyerUsername": buyer_username,
-                        "text": text,
-                    }
-                )
             self._log_diag(f"[MSG] queued outbox buyer={buyer_username} chat={str(chat_id)[:8]}")
             threading.Thread(
                 target=self._fallback_ledger_send_if_unacked,
-                args=(msg_id, recipient, text, 4.0),
+                args=(msg_id, recipient, text, 12.0),
                 daemon=True,
             ).start()
             return True
@@ -5142,6 +5427,104 @@ class EpicManagerApp:
             return res
         except Exception:
             return {"kind": "UNKNOWN", "url": ""}
+
+    @staticmethod
+    def _is_state_transient_error(st):
+        if not isinstance(st, dict):
+            return False
+        return bool(
+            st.get("isTransientError")
+            or is_transient_epic_error(st.get("errorText") or "")
+        )
+
+    @staticmethod
+    def _is_state_session_expired(st):
+        if not isinstance(st, dict):
+            return False
+        return bool(
+            st.get("isSessionExpiredError")
+            or is_session_expired_error(st.get("errorText") or "")
+        )
+
+    def _recover_from_session_expired(self, session, current_kind=None):
+        buyer_key = session["buyer_key"]
+        cdp = session.get("cdp")
+        count = int(session.get("session_expired_recoveries") or 0) + 1
+        session["session_expired_recoveries"] = count
+        if count > 2:
+            self._log_diag(
+                f"[RECOVERY] buyer={session.get('buyer_username')} session expired recovery exhausted"
+            )
+            return False
+        last_combo = session.get("last_tried_combo")
+        if isinstance(last_combo, tuple) and len(last_combo) == 2:
+            session["cred_queue"].unmark_combo_tried(last_combo[0], last_combo[1])
+        session["pw_wave_attempts"] = 0
+        session["email_wave_attempts"] = 0
+        session["mfa_email_switch_attempted"] = False
+        session["notified_wrong_password"] = False
+        session["notified_2fa"] = False
+        session["transient_2fa_retries"] = 0
+        session["transient_pw_retries"] = 0
+        session["transient_email_retries"] = 0
+        session["transient_page_retries"] = 0
+        session["auto_slept_state"] = None
+        self._log_diag(
+            f"[RECOVERY] buyer={session.get('buyer_username')} session expired — restarting sign-in ({count}/2)"
+        )
+        self.set_session_status(buyer_key, "ENTERING_EMAIL", f"Session expired — restarting ({count}/2)")
+        if current_kind not in ("EMAIL_INPUT", "COMBINED_LOGIN") and cdp:
+            try:
+                cdp.navigate("https://www.epicgames.com/id/login")
+            except Exception:
+                pass
+            time.sleep(1.5)
+        return True
+
+    def _handle_transient_epic_error(self, session, context_label, retry_key):
+        buyer_key = session["buyer_key"]
+        cdp = session.get("cdp")
+        count = int(session.get(retry_key) or 0) + 1
+        session[retry_key] = count
+        session["auto_slept_state"] = None
+        if count == 1:
+            self._log_diag(
+                f"[RETRY] buyer={session.get('buyer_username')} transient error in {context_label} (1/3) — retrying in place"
+            )
+            self.set_session_status(
+                buyer_key,
+                session.get("state") or "STARTING",
+                "Epic temporary error — retrying…",
+            )
+            time.sleep(2.5)
+            return "retry"
+        if count in (2, 3):
+            reload_num = count - 1
+            sleep_before = 1.5 if count == 2 else 3.0
+            self._log_diag(
+                f"[RETRY] buyer={session.get('buyer_username')} transient error in {context_label} ({count}/3) — refreshing page"
+            )
+            self.set_session_status(
+                buyer_key,
+                session.get("state") or "STARTING",
+                f"Epic temporary error — refreshing ({reload_num}/2)…",
+            )
+            time.sleep(sleep_before)
+            if cdp:
+                try:
+                    cdp.call("Page.reload", {"ignoreCache": False})
+                except Exception:
+                    try:
+                        cdp.navigate("https://www.epicgames.com/id/login")
+                    except Exception:
+                        pass
+            time.sleep(2.5)
+            return "reloaded"
+        session[retry_key] = 0
+        self._log_diag(
+            f"[RETRY] buyer={session.get('buyer_username')} transient error in {context_label} exhausted"
+        )
+        return "exhausted"
 
     def _wait_while_captcha(self, session, prev_state):
         buyer_key = session["buyer_key"]
@@ -5340,6 +5723,12 @@ class EpicManagerApp:
                 "/^(?:link|привязать)$/i",
                 60,
             ),
+            "CONTACT_INFO_PROMPT": (
+                "/yes,?\\s*that['’]?s\\s+correct|yes,?\\s*that\\s+is\\s+correct|да,?\\s*(?:это\\s+|вс[её]\\s+)?верно/i",
+                "/^(?:yes,?\\s*that['’]?s\\s+correct|yes,?\\s*that\\s+is\\s+correct|да,?\\s*(?:это\\s+|вс[её]\\s+)?верно)$/i",
+                "/no,|update|обнов|измен|нет/i",
+                60,
+            ),
         }
         spec = specs.get(kind)
         if not spec:
@@ -5509,6 +5898,14 @@ class EpicManagerApp:
                     post_st = self._detect_state_safe(session)
                     if post_st.get("kind") == "CAPTCHA":
                         self._wait_while_captcha(session, "RESENDING_2FA")
+                    elif self._is_state_transient_error(post_st):
+                        action = self._handle_transient_epic_error(
+                            session, "RESEND_2FA", "transient_resend_retries"
+                        )
+                        if action in ("retry", "reloaded"):
+                            continue
+                        return False
+                    session["transient_resend_retries"] = 0
                     session["last_2fa_resend_at"] = time.time()
                     self._log_diag(
                         f"[2FA_RESEND] buyer={session.get('buyer_username')} resent=True"
@@ -5756,6 +6153,35 @@ class EpicManagerApp:
         cdp = session["cdp"]
         q = session["cred_queue"]
         err_low = (st.get("errorText") or "").lower()
+        is_sess_expired = self._is_state_session_expired(st)
+        if is_sess_expired:
+            if not self._recover_from_session_expired(session, current_kind=st.get("kind")):
+                self._enter_wait_and_sleep(
+                    session,
+                    "WAITING_CREDENTIALS",
+                    detail="Session expired — retry manually",
+                )
+            return
+
+        is_transient = self._is_state_transient_error(st)
+        if is_transient:
+            last_combo = session.get("last_tried_combo")
+            if isinstance(last_combo, tuple) and len(last_combo) == 2:
+                q.unmark_combo_tried(last_combo[0], last_combo[1])
+            pw_wave_cur = int(session.get("pw_wave_attempts") or 0)
+            if pw_wave_cur > 0:
+                session["pw_wave_attempts"] = pw_wave_cur - 1
+            action = self._handle_transient_epic_error(
+                session, "PASSWORD", "transient_pw_retries"
+            )
+            if action == "exhausted":
+                self._enter_wait_and_sleep(
+                    session,
+                    "WAITING_CREDENTIALS",
+                    detail="Epic temporarily unavailable",
+                )
+            return
+
         is_required_err = bool(re.search(r"\brequired\b|обязательн", err_low))
         if is_required_err:
             req_count = int(session.get("consecutive_required_errors") or 0) + 1
@@ -5780,7 +6206,7 @@ class EpicManagerApp:
             session["consecutive_required_errors"] = 0
 
         cur_em = session.get("current_email") or q.get_next_email()
-        if cur_em and not is_required_err and re.search(
+        if cur_em and not is_required_err and not is_transient and not is_sess_expired and re.search(
             r"not found|invalid email|doesn't exist|не найден|учетная запись не найдена",
             err_low,
         ):
@@ -5813,12 +6239,14 @@ class EpicManagerApp:
                 if existing_val != cur_em.lower():
                     cdp.fill_input_by_js(EMAIL_INPUT_EXPR, cur_em)
             tried_for_cur = len([1 for e, _ in q.tried_combos if cur_em and e == cur_em.lower()])
-            has_pw_error = (not is_required_err) and bool(
+            has_pw_error = (not is_required_err and not is_transient and not is_sess_expired) and bool(
                 re.search(
                     r"incorrect|invalid credentials|sorry, the credentials|wrong password|неверн|данные для входа|ошибк",
                     err_low,
                 )
             )
+            if has_pw_error:
+                session["transient_pw_retries"] = 0
             if tried_for_cur == 0 and not has_pw_error:
                 self._enter_wait_and_sleep(session, "WAITING_CREDENTIALS", detail="Waiting for Password")
             else:
@@ -5841,6 +6269,7 @@ class EpicManagerApp:
 
         pw_wave = int(session.get("pw_wave_attempts") or 0)
         if pw_wave >= MAX_AUTO_PW_ATTEMPTS_PER_WAVE:
+            session["transient_pw_retries"] = 0
             self._enter_wait_and_sleep(
                 session,
                 "WRONG_PASSWORD",
@@ -5871,6 +6300,7 @@ class EpicManagerApp:
             return
 
         session["current_email"] = next_em
+        session["last_tried_combo"] = (next_em, next_pw)
         session["notified_wrong_password"] = False
         session["auto_slept_state"] = None
         session["pw_wave_attempts"] = pw_wave + 1
@@ -5892,6 +6322,8 @@ class EpicManagerApp:
             nxt_kind = nxt.get("kind")
             nxt_err = (nxt.get("errorText") or "").lower()
             if nxt_kind not in ("PASSWORD_INPUT", "COMBINED_LOGIN", "LOADING"):
+                break
+            if self._is_state_transient_error(nxt) or self._is_state_session_expired(nxt):
                 break
             if re.search(r"\brequired\b|обязательн", nxt_err):
                 time.sleep(0.25)
@@ -6032,6 +6464,12 @@ class EpicManagerApp:
                         continue
 
                     if kind in ("LOADING", "UNKNOWN"):
+                        if self._is_state_transient_error(st):
+                            action = self._handle_transient_epic_error(
+                                session, kind, "transient_page_retries"
+                            )
+                            if action in ("retry", "reloaded"):
+                                continue
                         now = time.time()
                         if kind != stuck_kind:
                             stuck_kind = kind
@@ -6065,6 +6503,9 @@ class EpicManagerApp:
                         stuck_kind = None
                         stuck_since = 0.0
                         soft_wake_sent = False
+                        session["transient_page_retries"] = 0
+                        if kind != "EMAIL_INPUT":
+                            session["_recovered_expired_on_email"] = False
 
                     if kind == "CAPTCHA":
                         self._wait_while_captcha(session, session.get("state"))
@@ -6073,6 +6514,11 @@ class EpicManagerApp:
 
                     if kind == "LOGGED_IN":
                         session["auto_slept_state"] = None
+                        session["transient_pw_retries"] = 0
+                        session["transient_email_retries"] = 0
+                        session["transient_2fa_retries"] = 0
+                        session["transient_page_retries"] = 0
+                        session["session_expired_recoveries"] = 0
                         if self._run_ledger_auth(session):
                             return
                         # Wait for user Retry Auth or kill
@@ -6151,6 +6597,16 @@ class EpicManagerApp:
                         continue
 
                     if kind in ("MFA_METHOD_CHOOSER", "MFA_PROMPT"):
+                        session["transient_pw_retries"] = 0
+                        session["transient_email_retries"] = 0
+                        if self._is_state_session_expired(st):
+                            if not self._recover_from_session_expired(session, current_kind=kind):
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_CREDENTIALS",
+                                    detail="Session expired — retry manually",
+                                )
+                            continue
                         channel = st.get("mfaChannel")
                         should_switch_to_email = (
                             not session.get("mfa_email_switch_attempted")
@@ -6255,18 +6711,59 @@ class EpicManagerApp:
                             self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
 
                         deadline = time.time() + 10.0
+                        saw_terminal = False
+                        last_after_st = check_st
                         while time.time() < deadline and self._session_alive(buyer_key):
                             after_st = self._detect_state_safe(session)
+                            last_after_st = after_st
                             if after_st.get("kind") == "CAPTCHA":
                                 after_st = self._wait_while_captcha(session, "SUBMITTING_2FA")
+                                last_after_st = after_st
                             if after_st.get("kind") in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
+                                session["transient_2fa_retries"] = 0
+                                session["session_expired_recoveries"] = 0
+                                saw_terminal = True
+                                break
+                            if self._is_state_session_expired(after_st):
+                                if not self._recover_from_session_expired(
+                                    session, current_kind=after_st.get("kind")
+                                ):
+                                    self.set_session_status(
+                                        buyer_key,
+                                        "WAITING_CREDENTIALS",
+                                        "Session expired — retry manually",
+                                    )
+                                saw_terminal = True
+                                break
+                            if self._is_state_transient_error(after_st):
+                                action = self._handle_transient_epic_error(
+                                    session, "2FA", "transient_2fa_retries"
+                                )
+                                if action in ("retry", "reloaded"):
+                                    if action == "retry":
+                                        self._clear_2fa_inputs(cdp)
+                                    with session["input_lock"]:
+                                        if not session.get("pending_2fa_code"):
+                                            session["pending_2fa_code"] = code
+                                else:
+                                    self.set_session_status(
+                                        buyer_key,
+                                        "WAITING_2FA_EMAIL",
+                                        "Epic temporarily unavailable — retry",
+                                    )
+                                saw_terminal = True
                                 break
                             err_low = (after_st.get("errorText") or "").lower()
-                            is_invalid = bool(
-                                after_st.get("hasInvalidCodeError")
-                                or re.search(r"invalid|expired|incorrect|неверн|истек|устарев|ошибк", err_low)
+                            is_invalid = (
+                                not self._is_state_transient_error(after_st)
+                                and not self._is_state_session_expired(after_st)
+                                and bool(
+                                    after_st.get("hasInvalidCodeError")
+                                    or re.search(r"invalid|expired|incorrect|неверн|истек|устарев|ошибк", err_low)
+                                )
                             )
                             if is_invalid:
+                                session["transient_2fa_retries"] = 0
                                 session["auto_slept_state"] = None
                                 session["notified_2fa"] = True
                                 self._clear_2fa_inputs(cdp)
@@ -6276,18 +6773,67 @@ class EpicManagerApp:
                                 with session["input_lock"]:
                                     has_fresh_code = bool(session.get("pending_2fa_code"))
                                 if has_fresh_code:
+                                    saw_terminal = True
                                     break
                                 session["wait_started_at_ms"] = int(time.time() * 1000)
                                 self.send_playerok_message_for_session(
                                     session,
                                     MSG_INVALID_2FA_RESENT if resent else MSG_INVALID_2FA,
                                 )
+                                saw_terminal = True
                                 break
                             time.sleep(0.5)
+                        if (
+                            not saw_terminal
+                            and last_after_st.get("kind") == "MFA_PROMPT"
+                            and last_after_st.get("hasReadyOtpInput")
+                        ):
+                            action = self._handle_transient_epic_error(
+                                session, "2FA_TIMEOUT", "transient_2fa_retries"
+                            )
+                            if action in ("retry", "reloaded"):
+                                if action == "retry":
+                                    self._clear_2fa_inputs(cdp)
+                                with session["input_lock"]:
+                                    if not session.get("pending_2fa_code"):
+                                        session["pending_2fa_code"] = code
+                            else:
+                                self.set_session_status(
+                                    buyer_key,
+                                    "WAITING_2FA_EMAIL",
+                                    "Epic temporarily unavailable — retry",
+                                )
                         continue
 
                     if kind == "EMAIL_INPUT":
                         err_low = (st.get("errorText") or "").lower()
+                        is_sess_expired = self._is_state_session_expired(st)
+                        if is_sess_expired and not session.get("_recovered_expired_on_email"):
+                            session["_recovered_expired_on_email"] = True
+                            if not self._recover_from_session_expired(
+                                session, current_kind="EMAIL_INPUT"
+                            ):
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_CREDENTIALS",
+                                    detail="Session expired — retry manually",
+                                )
+                                continue
+                        is_transient = self._is_state_transient_error(st)
+                        if is_transient:
+                            email_wave_cur = int(session.get("email_wave_attempts") or 0)
+                            if email_wave_cur > 0:
+                                session["email_wave_attempts"] = email_wave_cur - 1
+                            action = self._handle_transient_epic_error(
+                                session, "EMAIL", "transient_email_retries"
+                            )
+                            if action == "exhausted":
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_CREDENTIALS",
+                                    detail="Epic temporarily unavailable",
+                                )
+                            continue
                         is_required_err = bool(re.search(r"\brequired\b|обязательн", err_low))
                         if is_required_err:
                             req_count = int(session.get("consecutive_required_errors") or 0) + 1
@@ -6311,7 +6857,7 @@ class EpicManagerApp:
                         else:
                             session["consecutive_required_errors"] = 0
 
-                        if session.get("current_email") and not is_required_err and re.search(
+                        if session.get("current_email") and not is_required_err and not is_transient and not is_sess_expired and re.search(
                             r"not found|invalid email|valid email|doesn't exist|не найден|некорректн|неверный адрес|не удалось найти",
                             err_low,
                         ):
@@ -6367,7 +6913,12 @@ class EpicManagerApp:
                         while time.time() < deadline and self._session_alive(buyer_key):
                             nxt = self._detect_state_safe(session)
                             nxt_err = (nxt.get("errorText") or "").lower()
-                            if nxt.get("kind") != "EMAIL_INPUT" or (nxt_err and not re.search(r"\brequired\b|обязательн", nxt_err)):
+                            if (
+                                nxt.get("kind") != "EMAIL_INPUT"
+                                or self._is_state_transient_error(nxt)
+                                or self._is_state_session_expired(nxt)
+                                or (nxt_err and not re.search(r"\brequired\b|обязательн", nxt_err))
+                            ):
                                 break
                             time.sleep(0.45)
                         continue
