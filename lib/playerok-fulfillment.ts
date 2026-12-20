@@ -32,7 +32,7 @@ export function isPlayerokOrderRecord(
   return normalizedPlatform === "po" || normalizedPlatform === "playerok"
 }
 
-export const PLAYEROK_COMPLETION_MESSAGE = "Готово ✅"
+export const PLAYEROK_COMPLETION_MESSAGE = "Готово ✅ Из аккаунта уже вышел, сессия очищена."
 export const PLAYEROK_AUTH_MESSAGE =
   "Пожалуйста, подождите немного — я обрабатываю ваше пополнение ⌛\n\nПримечание: из-за высокой нагрузки на систему процесс пополнения может занять до 1 часа."
 

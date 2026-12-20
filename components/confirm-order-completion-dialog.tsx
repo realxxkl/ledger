@@ -3,7 +3,7 @@
 import { ImagePlus, LoaderCircle, Trash2 } from "lucide-react"
 import { type ChangeEvent, type ClipboardEvent, type DragEvent, useCallback, useEffect, useRef, useState } from "react"
 
-export const DEFAULT_PLAYEROK_COMPLETION_MESSAGE = "Готово ✅"
+export const DEFAULT_PLAYEROK_COMPLETION_MESSAGE = "Готово ✅ Из аккаунта уже вышел, сессия очищена."
 
 export type OrderCompletionSubmission = {
   proofFile: File | null
