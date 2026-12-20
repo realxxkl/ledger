@@ -3,7 +3,8 @@
 import { ImagePlus, LoaderCircle, Trash2 } from "lucide-react"
 import { type ChangeEvent, type ClipboardEvent, type DragEvent, useCallback, useEffect, useRef, useState } from "react"
 
-export const DEFAULT_PLAYEROK_COMPLETION_MESSAGE = "Готово ✅ Из аккаунта уже вышел, сессия очищена."
+export const DEFAULT_PLAYEROK_COMPLETION_MESSAGE =
+  "Готово ✅\nМы вышли из вашей учетной записи и удалили ваши данные со своей стороны 😊👍"
 
 export type OrderCompletionSubmission = {
   proofFile: File | null
@@ -347,14 +348,14 @@ export function ConfirmOrderCompletionDialog({
                 <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                   PlayerOK completion message
                 </span>
-                <input
-                  type="text"
+                <textarea
+                  rows={2}
                   value={completionMessage}
                   disabled={submitting}
                   maxLength={500}
                   onChange={(event) => setCompletionMessage(event.target.value)}
                   placeholder={DEFAULT_PLAYEROK_COMPLETION_MESSAGE}
-                  className="mt-1.5 block h-9 w-full border-2 border-border bg-card px-3 text-sm font-bold text-foreground outline-none focus:border-primary disabled:opacity-60"
+                  className="mt-1.5 block w-full resize-none border-2 border-border bg-card px-3 py-2 text-sm font-bold text-foreground outline-none focus:border-primary disabled:opacity-60"
                 />
               </label>
             )}
