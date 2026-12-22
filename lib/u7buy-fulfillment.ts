@@ -176,16 +176,13 @@ export async function sendU7buyAuthMessage(orderId: number): Promise<PlayerokAut
           buyerMemberId = detail.data.memberId ? String(detail.data.memberId).trim() : ""
           orderNo = detail.data.orderNo || null
           productName = detail.data.productName || productName
-          if (buyerMemberId || detail.data.memberName) {
-            await db
-              .update(entries)
-              .set({
-                ...(buyerMemberId ? { buyerExternalId: buyerMemberId } : {}),
-                ...(detail.data.memberName && !order.buyerUsername?.trim()
-                  ? { buyerUsername: detail.data.memberName.trim() }
-                  : {}),
-              })
-              .where(eq(entries.id, orderId))
+          const authMetaPatch: Partial<typeof entries.$inferInsert> = {}
+          if (buyerMemberId) authMetaPatch.buyerExternalId = buyerMemberId
+          if (detail.data.memberName && !order.buyerUsername?.trim()) {
+            authMetaPatch.buyerUsername = detail.data.memberName.trim()
+          }
+          if (Object.keys(authMetaPatch).length > 0) {
+            await db.update(entries).set(authMetaPatch).where(eq(entries.id, orderId))
           }
         }
       }
@@ -334,15 +331,18 @@ export async function fulfillOrderOnU7buy(input: {
       }
     }
 
-    if (buyerMemberId || buyerName || chatId) {
-      await db
-        .update(entries)
-        .set({
-          ...(buyerMemberId && !order.buyerExternalId?.trim() ? { buyerExternalId: buyerMemberId } : {}),
-          ...(buyerName && !order.buyerUsername?.trim() ? { buyerUsername: buyerName } : {}),
-          ...(chatId && !sanitizePlatformChatId(order.chatId) ? { chatId } : {}),
-        })
-        .where(eq(entries.id, orderId))
+    const metaPatch: Partial<typeof entries.$inferInsert> = {}
+    if (buyerMemberId && !order.buyerExternalId?.trim()) {
+      metaPatch.buyerExternalId = buyerMemberId
+    }
+    if (buyerName && !order.buyerUsername?.trim()) {
+      metaPatch.buyerUsername = buyerName
+    }
+    if (chatId && !sanitizePlatformChatId(order.chatId)) {
+      metaPatch.chatId = chatId
+    }
+    if (Object.keys(metaPatch).length > 0) {
+      await db.update(entries).set(metaPatch).where(eq(entries.id, orderId))
     }
 
     // Resolve proof image buffer
