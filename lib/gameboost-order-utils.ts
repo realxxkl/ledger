@@ -119,43 +119,41 @@ export function extractGameboostOrderFinancials(
       ? fallbackEurToUsd
       : 1
 
-  const displayPrice = readGameboostMoneyValue(order.display_price)
-  const basePrice = readGameboostMoneyValue(order.price)
   const displayEarnings = readGameboostMoneyValue(order.display_seller_earnings)
   const baseEarnings = readGameboostMoneyValue(order.seller_earnings)
+  const displayPrice = readGameboostMoneyValue(order.display_price)
+  const basePrice = readGameboostMoneyValue(order.price)
 
-  let gross = displayPrice.value
-  let currency = displayPrice.currency || "USD"
-  if (gross <= 0 && basePrice.value > 0) {
-    if (basePrice.currency === "EUR" && rate !== 1) {
-      gross = basePrice.value * rate
+  let chosen = displayEarnings.value
+  let currency = displayEarnings.currency || "USD"
+
+  if (chosen <= 0 && baseEarnings.value > 0) {
+    if (baseEarnings.currency === "EUR" && rate !== 1) {
+      chosen = baseEarnings.value * rate
       currency = "USD"
     } else {
-      gross = basePrice.value
+      chosen = baseEarnings.value
+      currency = baseEarnings.currency || "USD"
+    }
+  }
+
+  if (chosen <= 0 && displayPrice.value > 0) {
+    chosen = displayPrice.value
+    currency = displayPrice.currency || "USD"
+  }
+
+  if (chosen <= 0 && basePrice.value > 0) {
+    if (basePrice.currency === "EUR" && rate !== 1) {
+      chosen = basePrice.value * rate
+      currency = "USD"
+    } else {
+      chosen = basePrice.value
       currency = basePrice.currency || "USD"
     }
   }
 
-  let net = displayEarnings.value
-  if (net <= 0 && baseEarnings.value > 0) {
-    if (baseEarnings.currency === "EUR" && rate !== 1) {
-      net = baseEarnings.value * rate
-    } else {
-      net = baseEarnings.value
-    }
-  }
-
-  const amountUsd = Number(Math.max(0, gross).toFixed(2))
-  const feeUsd =
-    net > 0 && amountUsd >= net
-      ? Number((amountUsd - net).toFixed(2))
-      : 0
-  const feePercent =
-    amountUsd > 0 && feeUsd > 0
-      ? Number(((feeUsd / amountUsd) * 100).toFixed(2))
-      : 0
-
-  return { amountUsd, feeUsd, feePercent, currency }
+  const amountUsd = Number(Math.max(0, chosen).toFixed(2))
+  return { amountUsd, feeUsd: 0, feePercent: 0, currency }
 }
 
 export function parseGameboostTimestamp(value: unknown): Date {
@@ -283,7 +281,7 @@ export function mergeGameboostOrderUpdate(params: {
       : 0
   const resolvedOrderCostNum = existingOrderCost > 0 ? existingOrderCost : presetCostNum
   const resolvedOrderFeeNum =
-    incomingFeeValid && (params.incomingFeeUsd! > 0 || existingOrderFee === 0)
+    incomingFeeValid && (incomingAmountValid || params.incomingFeeUsd! > 0 || existingOrderFee === 0)
       ? params.incomingFeeUsd!
       : existingOrderFee
 

@@ -3193,8 +3193,15 @@ async function processGameboostOrdersPayload(orders, tabId, forceSync, eurToUsdR
     const status = String(order?.status ?? '');
     const hasChat = Boolean(order?.conversation_id || order?.chatId);
     const hasBuyer = Boolean(order?.buyer?.username || order?.buyerUsername);
-    const priceKey = order?.price?.value ?? order?.price?.amount ?? order?.price ?? '';
-    const stateKey = `${status}:${hasChat ? 'chat' : 'nochat'}:${hasBuyer ? 'buyer' : 'nobuyer'}:${priceKey}`;
+    const priceKey =
+      order?.display_seller_earnings?.value ??
+      order?.seller_earnings?.value ??
+      order?.display_price?.value ??
+      order?.price?.value ??
+      order?.price?.amount ??
+      order?.price ??
+      '';
+    const stateKey = `${status}:${hasChat ? 'chat' : 'nochat'}:${hasBuyer ? 'buyer' : 'nobuyer'}:${priceKey}:net`;
     if (!forceSync && (loggedGameboostOrders[orderId] === stateKey || inFlightGameboostOrderIds.has(orderId))) {
       skipped += 1;
       continue;
