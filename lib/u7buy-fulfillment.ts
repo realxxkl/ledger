@@ -219,7 +219,7 @@ export async function sendU7buyAuthMessage(orderId: number): Promise<PlayerokAut
 
     await db
       .update(entries)
-      .set({ playerokAuthMessageSent: true })
+      .set({ playerokAuthMessageSent: true, greetingMessageSent: true })
       .where(eq(entries.id, orderId))
 
     return { attempted: true, sent: true, alreadySent: false, chatId, error: null }
@@ -402,7 +402,10 @@ export async function fulfillOrderOnU7buy(input: {
           errors.push(`Chat message failed: ${txtRes.error}`)
         } else {
           messageSent = true
-          await db.update(entries).set({ playerokMessageSent: true }).where(eq(entries.id, orderId))
+          await db
+            .update(entries)
+            .set({ playerokMessageSent: true, greetingMessageSent: true })
+            .where(eq(entries.id, orderId))
         }
       }
     }

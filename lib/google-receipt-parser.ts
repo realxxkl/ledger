@@ -10,6 +10,7 @@ export type ParsedGooglePlayReceipt = {
   messageId: string | null
   items: Array<{ name: string; price: string }>
   tax: string | null
+  taxLabel?: "VAT" | "Tax"
   total: string | null
   paymentMethod: string | null
   rawFallbackLines: string[]
@@ -247,17 +248,36 @@ export function parseGooglePlayReceipt(
   }
 
   let merchant = "Google Play"
-  const epicMatch = combinedText.match(/(?:from|purchased .*? from)\s+(Epic Games(?:,?\s*Inc\.?)?|Fortnite)/i)
-  if (epicMatch?.[1]) {
+  const purchaseFromMatch = combinedText.match(
+    /You['’]?ve made a purchase from\s+(.+?)\s+on Google Play/i,
+  )
+  const epicMatch = combinedText.match(
+    /(?:from|purchased .*? from)\s+(Epic Games(?:,?\s*Inc\.?)?|Fortnite)/i,
+  )
+  if (purchaseFromMatch?.[1]) {
+    merchant = (cleanValue(purchaseFromMatch[1]) || "").slice(0, 80) || "Google Play"
+  } else if (epicMatch?.[1]) {
     merchant = epicMatch[1].trim()
   } else if (/fortnite/i.test(combinedText)) {
-    merchant = "Epic Games (Fortnite)"
+    merchant = "Epic Games"
   }
 
   const items: Array<{ name: string; price: string }> = []
   let tax: string | null = null
+  let taxLabel: "VAT" | "Tax" | undefined = undefined
   let total: string | null = null
   let paymentMethod: string | null = null
+
+  const includesTaxMatch = combinedText.match(
+    /\(\s*Includes\s+(VAT|Tax)\s+of\s+([^)\r\n]+?)\s*\)/i,
+  )
+  if (includesTaxMatch?.[1] && includesTaxMatch?.[2]) {
+    taxLabel = /^vat$/i.test(includesTaxMatch[1]) ? "VAT" : "Tax"
+    const extracted = cleanValue(includesTaxMatch[2])
+    if (extracted && PRICE_VALUE_RE.test(extracted)) {
+      tax = extracted
+    }
+  }
 
   const seenItems = new Set<string>()
   const handlePair = (leftRaw: string, rightRaw: string) => {
@@ -278,11 +298,15 @@ export function parseGooglePlayReceipt(
     if (/^(account|аккаунт)/i.test(leftLower)) return
     if (/^(item|description|product|товар|price|цена)$/i.test(leftLower)) return
 
-    if (/^(total|итого|всего)\b/i.test(leftLower) && PRICE_VALUE_RE.test(right)) {
-      total = right
-      return
+    if (/^(total|итого|всего)\b/i.test(leftLower)) {
+      const strippedTotal = right.replace(/\(\s*Includes\s+(?:VAT|Tax)\s+of\s+[^)]+\)/i, "").trim()
+      if (PRICE_VALUE_RE.test(strippedTotal)) {
+        total = strippedTotal
+        return
+      }
     }
     if (/^(tax|vat|налог|ндс)\b/i.test(leftLower) && PRICE_VALUE_RE.test(right)) {
+      if (!taxLabel) taxLabel = /^vat\b/i.test(leftLower) ? "VAT" : "Tax"
       tax = right
       return
     }
@@ -326,12 +350,18 @@ export function parseGooglePlayReceipt(
         continue
       }
       const totMatch = line.match(/^(?:Total|Итого|Всего)(?:\s*\([^)]*\))?\s*[:\-]?\s*(.+)$/i)
-      if (totMatch?.[1] && PRICE_VALUE_RE.test(totMatch[1]) && !total) {
-        total = cleanValue(totMatch[1])
-        continue
+      if (totMatch?.[1] && !total) {
+        const cleanedTot = cleanValue(
+          totMatch[1].replace(/\(\s*Includes\s+(?:VAT|Tax)\s+of\s+[^)]+\)/i, ""),
+        )
+        if (cleanedTot && PRICE_VALUE_RE.test(cleanedTot)) {
+          total = cleanedTot
+          continue
+        }
       }
       const taxMatch = line.match(/^(?:Tax|VAT|Налог|НДС)(?:\s*\([^)]*\))?\s*[:\-]?\s*(.+)$/i)
       if (taxMatch?.[1] && PRICE_VALUE_RE.test(taxMatch[1]) && !tax) {
+        if (!taxLabel) taxLabel = /^vat\b/i.test(line) ? "VAT" : "Tax"
         tax = cleanValue(taxMatch[1])
         continue
       }
@@ -379,6 +409,7 @@ export function parseGooglePlayReceipt(
     messageId,
     items,
     tax,
+    ...(taxLabel ? { taxLabel } : {}),
     total,
     paymentMethod,
     rawFallbackLines,

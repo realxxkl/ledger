@@ -5,6 +5,13 @@ import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { entries, feeConfig, presets } from "@/lib/db/schema"
 import { resolveOrderPlatformFee } from "@/lib/platform-fees"
+import {
+  fetchGameboostV2Conversations,
+  fetchGameboostV2CurrencyOrder,
+  fetchGameboostV2CurrencySalePayments,
+  getGameboostApiKey,
+  normalizeGameboostV2OrderForLedger,
+} from "@/lib/gameboost-api"
 import { fetchGameboostOrderDetail } from "@/lib/gameboost-fulfillment"
 import {
   extractGameboostOrderFinancials,
@@ -14,6 +21,7 @@ import {
   parseGameboostTimestamp,
 } from "@/lib/gameboost-order-utils"
 import { getLatestGameboostSession } from "@/lib/gameboost-session"
+import { maybeSendGameboostGreeting } from "@/lib/marketplace-greeting"
 import { sanitizePlatformChatId } from "@/lib/u7buy-order-utils"
 
 export const runtime = "nodejs"
@@ -64,10 +72,19 @@ export async function POST(
       order?: unknown
       eurToUsdRate?: number | string | null
     } | null
-    const gbSession = await getLatestGameboostSession()
+    const [gbSession, apiKeyInfo, savedPresets, savedFees] = await Promise.all([
+      getLatestGameboostSession(),
+      getGameboostApiKey(),
+      db.select({ name: presets.name, cost: presets.cost }).from(presets),
+      db.select().from(feeConfig),
+    ])
 
-    let ord: Record<string, unknown>
     let eurToUsdRate: number | null = gbSession?.eurToUsdRate ?? null
+    const cleanNumericId = normalizeGameboostOrderId(extId)
+
+    let mergeInput: Parameters<typeof mergeGameboostOrderUpdate>[0] | null = null
+    let rawStatusForGreeting: string | null = null
+    let sellerIdForGreeting: string | null = null
 
     if (body?.order && typeof body.order === "object" && !Array.isArray(body.order)) {
       const providedOrder = body.order as Record<string, unknown>
@@ -77,23 +94,103 @@ export async function POST(
         String(providedOrder.id).trim() !== ""
       ) {
         const providedId = normalizeGameboostOrderId(String(providedOrder.id))
-        const expectedId = normalizeGameboostOrderId(extId)
-        if (providedId !== expectedId) {
+        if (providedId !== cleanNumericId) {
           return NextResponse.json(
-            { error: `GameBoost order ID mismatch (expected ${expectedId}, got ${providedId}).` },
+            { error: `GameBoost order ID mismatch (expected ${cleanNumericId}, got ${providedId}).` },
             { status: 400 },
           )
         }
       }
-      ord = providedOrder
       const bodyRate = Number(body.eurToUsdRate)
       if (Number.isFinite(bodyRate) && bodyRate > 0) {
         eurToUsdRate = bodyRate
       }
+      const buyerObj =
+        providedOrder.buyer && typeof providedOrder.buyer === "object"
+          ? (providedOrder.buyer as Record<string, unknown>)
+          : null
+      const financials = extractGameboostOrderFinancials(providedOrder, eurToUsdRate)
+      const resolvedFee = resolveOrderPlatformFee("gameboost", financials.amountUsd, savedFees, financials)
+      const ts = parseGameboostTimestamp(providedOrder.sold_at ?? providedOrder.created_at)
+      const waitingSince = ts.toISOString()
+      rawStatusForGreeting = typeof providedOrder.status === "string" ? providedOrder.status : null
+
+      mergeInput = {
+        existing,
+        incomingTitle: typeof providedOrder.title === "string" ? providedOrder.title : null,
+        incomingAmountUsd: financials.amountUsd,
+        incomingFeeUsd: resolvedFee.feeUsd,
+        incomingFeePercent: resolvedFee.feePercent,
+        incomingBuyerUsername: typeof buyerObj?.username === "string" ? buyerObj.username : null,
+        incomingBuyerExternalId:
+          buyerObj?.id !== undefined && buyerObj?.id !== null ? String(buyerObj.id) : null,
+        incomingChatId: sanitizePlatformChatId(
+          providedOrder.conversation_id !== undefined && providedOrder.conversation_id !== null
+            ? String(providedOrder.conversation_id)
+            : null,
+        ),
+        incomingDate: waitingSince.slice(0, 10),
+        incomingWaitingSince: waitingSince,
+        incomingCurrency: financials.currency,
+        incomingStatus: rawStatusForGreeting,
+        savedPresets,
+      }
+    } else if (apiKeyInfo) {
+      const [orderRes, paymentsRes, convsRes] = await Promise.all([
+        fetchGameboostV2CurrencyOrder(apiKeyInfo.key, cleanNumericId),
+        fetchGameboostV2CurrencySalePayments(apiKeyInfo.key, { perPage: 50 }),
+        !sanitizePlatformChatId(existing.chatId)
+          ? fetchGameboostV2Conversations(apiKeyInfo.key, { limit: 50 })
+          : Promise.resolve(null),
+      ])
+
+      if (!orderRes.ok) {
+        return NextResponse.json(
+          { error: orderRes.error || "Could not load GameBoost v2 order detail." },
+          { status: orderRes.status === 401 || orderRes.status === 403 || orderRes.status === 404 ? orderRes.status : 502 },
+        )
+      }
+
+      const v2Normalized = normalizeGameboostV2OrderForLedger(orderRes.order, {
+        payment: paymentsRes.ok ? paymentsRes.paymentsByOrderId.get(cleanNumericId) ?? null : null,
+        conversationId: convsRes?.ok ? convsRes.conversationsByOrderId.get(cleanNumericId) ?? null : existing.chatId,
+        eurToUsdRate,
+      })
+
+      if (!v2Normalized) {
+        return NextResponse.json({ error: "GameBoost order data is invalid." }, { status: 502 })
+      }
+
+      const resolvedFee = resolveOrderPlatformFee("gameboost", v2Normalized.amountUsd, savedFees, {
+        feeUsd: 0,
+        feePercent: 0,
+      })
+      rawStatusForGreeting = v2Normalized.statusRaw
+      sellerIdForGreeting = v2Normalized.sellerId
+
+      mergeInput = {
+        existing,
+        incomingTitle: v2Normalized.title,
+        incomingAmountUsd: v2Normalized.amountUsd,
+        incomingFeeUsd: resolvedFee.feeUsd,
+        incomingFeePercent: resolvedFee.feePercent,
+        incomingBuyerUsername: v2Normalized.buyerUsername,
+        incomingBuyerExternalId: v2Normalized.buyerExternalId,
+        incomingChatId: v2Normalized.chatId,
+        incomingDate: v2Normalized.date,
+        incomingWaitingSince: v2Normalized.waitingSince,
+        incomingCurrency: v2Normalized.currency,
+        incomingStatus: v2Normalized.statusRaw,
+        preserveExistingAmount: v2Normalized.amountIsGrossOnly,
+        savedPresets,
+      }
     } else {
       if (!gbSession) {
         return NextResponse.json(
-          { error: "No GameBoost session saved on Ledger. Click [Sync GameBoost] in the extension first." },
+          {
+            error:
+              "No GameBoost v2 API key or extension session saved on Ledger. Add an API key in Settings or click [Sync GameBoost] in the extension.",
+          },
           { status: 400 },
         )
       }
@@ -106,43 +203,59 @@ export async function POST(
         )
       }
 
-      ord = detail.order as Record<string, unknown>
+      const ord = detail.order as Record<string, unknown>
       eurToUsdRate = detail.eurToUsdRate
+      const buyerObj =
+        ord.buyer && typeof ord.buyer === "object" ? (ord.buyer as Record<string, unknown>) : null
+      const financials = extractGameboostOrderFinancials(ord, eurToUsdRate)
+      const resolvedFee = resolveOrderPlatformFee("gameboost", financials.amountUsd, savedFees, financials)
+      const ts = parseGameboostTimestamp(ord.sold_at ?? ord.created_at)
+      const waitingSince = ts.toISOString()
+      rawStatusForGreeting = typeof ord.status === "string" ? ord.status : null
+
+      mergeInput = {
+        existing,
+        incomingTitle: typeof ord.title === "string" ? ord.title : null,
+        incomingAmountUsd: financials.amountUsd,
+        incomingFeeUsd: resolvedFee.feeUsd,
+        incomingFeePercent: resolvedFee.feePercent,
+        incomingBuyerUsername: typeof buyerObj?.username === "string" ? buyerObj.username : null,
+        incomingBuyerExternalId:
+          buyerObj?.id !== undefined && buyerObj?.id !== null ? String(buyerObj.id) : null,
+        incomingChatId: sanitizePlatformChatId(
+          ord.conversation_id !== undefined && ord.conversation_id !== null
+            ? String(ord.conversation_id)
+            : null,
+        ),
+        incomingDate: waitingSince.slice(0, 10),
+        incomingWaitingSince: waitingSince,
+        incomingCurrency: financials.currency,
+        incomingStatus: rawStatusForGreeting,
+        savedPresets,
+      }
     }
 
-    const buyerObj =
-      ord.buyer && typeof ord.buyer === "object" ? (ord.buyer as Record<string, unknown>) : null
-    const [savedPresets, savedFees] = await Promise.all([
-      db.select({ name: presets.name, cost: presets.cost }).from(presets),
-      db.select().from(feeConfig),
-    ])
-    const financials = extractGameboostOrderFinancials(ord, eurToUsdRate)
-    const resolvedFee = resolveOrderPlatformFee("gameboost", financials.amountUsd, savedFees, financials)
-    const ts = parseGameboostTimestamp(ord.sold_at ?? ord.created_at)
-    const waitingSince = ts.toISOString()
-
-    const { updates } = mergeGameboostOrderUpdate({
-      existing,
-      incomingTitle: typeof ord.title === "string" ? ord.title : null,
-      incomingAmountUsd: financials.amountUsd,
-      incomingFeeUsd: resolvedFee.feeUsd,
-      incomingFeePercent: resolvedFee.feePercent,
-      incomingBuyerUsername: typeof buyerObj?.username === "string" ? buyerObj.username : null,
-      incomingBuyerExternalId:
-        buyerObj?.id !== undefined && buyerObj?.id !== null ? String(buyerObj.id) : null,
-      incomingChatId: sanitizePlatformChatId(
-        ord.conversation_id !== undefined && ord.conversation_id !== null
-          ? String(ord.conversation_id)
-          : null,
-      ),
-      incomingDate: waitingSince.slice(0, 10),
-      incomingWaitingSince: waitingSince,
-      incomingCurrency: financials.currency,
-      incomingStatus: typeof ord.status === "string" ? ord.status : null,
-      savedPresets,
-    })
+    const { updates } = mergeGameboostOrderUpdate(mergeInput)
 
     await db.update(entries).set(updates).where(eq(entries.id, orderId))
+
+    await maybeSendGameboostGreeting({
+      entryId: orderId,
+      numericOrderId: cleanNumericId,
+      chatId: updates.chatId ?? existing.chatId,
+      orderStatus: updates.orderStatus ?? existing.orderStatus,
+      statusRaw: rawStatusForGreeting,
+      waitingSince: updates.waitingSince ?? existing.waitingSince,
+      date: updates.date ?? existing.date,
+      buyerExternalId: updates.buyerExternalId ?? existing.buyerExternalId,
+      sellerId: sellerIdForGreeting,
+      greetingMessageSent: existing.greetingMessageSent,
+      playerokAuthMessageSent: existing.playerokAuthMessageSent,
+      playerokMessageSent: existing.playerokMessageSent,
+      playerokDealCompleted: existing.playerokDealCompleted,
+      gbSession,
+      apiKey: apiKeyInfo?.key ?? null,
+    }).catch(() => {})
 
     return NextResponse.json({
       ok: true,

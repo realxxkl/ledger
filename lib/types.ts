@@ -12,8 +12,12 @@ export type GoogleReceiptAccountInfo = {
 export type LedgerSettings = {
   nextOrderSort: OrderSortOption
   autoReceiptEnabled?: boolean
+  autoGreetingEnabled?: boolean
   activeReceiptEmail?: string | null
   receiptAccounts?: GoogleReceiptAccountInfo[]
+  gameboostApiConfigured?: boolean
+  gameboostApiKeyHint?: string | null
+  gameboostApiSource?: "settings" | "env" | null
 }
 
 export type Entry = {
@@ -48,6 +52,7 @@ export type Entry = {
   errorImageUrl?: string
   errorReason?: string
   playerokMessageSent?: boolean
+  greetingMessageSent?: boolean
   playerokDealCompleted?: boolean
   playerokDeliveryError?: string
   orderAmount?: number

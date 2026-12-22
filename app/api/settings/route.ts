@@ -21,6 +21,7 @@ export async function GET(request: NextRequest) {
       .select({
         nextOrderSort: botSettings.nextOrderSort,
         autoReceiptEnabled: botSettings.autoReceiptEnabled,
+        autoGreetingEnabled: botSettings.autoGreetingEnabled,
       })
       .from(botSettings)
       .where(eq(botSettings.id, 1))
@@ -29,6 +30,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       nextOrderSort: normalizeOrderSort(rows[0]?.nextOrderSort),
       autoReceiptEnabled: rows[0]?.autoReceiptEnabled ?? true,
+      autoGreetingEnabled: rows[0]?.autoGreetingEnabled ?? true,
     })
   } catch (err) {
     console.error("[Ledger] GET /api/settings failed:", err)
@@ -57,10 +59,11 @@ export async function PATCH(request: NextRequest) {
     const record = body as Record<string, unknown>
     const hasNextOrderSort = Object.prototype.hasOwnProperty.call(record, "nextOrderSort")
     const hasAutoReceiptEnabled = Object.prototype.hasOwnProperty.call(record, "autoReceiptEnabled")
+    const hasAutoGreetingEnabled = Object.prototype.hasOwnProperty.call(record, "autoGreetingEnabled")
 
-    if (!hasNextOrderSort && !hasAutoReceiptEnabled) {
+    if (!hasNextOrderSort && !hasAutoReceiptEnabled && !hasAutoGreetingEnabled) {
       return NextResponse.json(
-        { error: "Provide nextOrderSort and/or autoReceiptEnabled to update." },
+        { error: "Provide nextOrderSort, autoReceiptEnabled, and/or autoGreetingEnabled to update." },
         { status: 400 },
       )
     }
@@ -87,6 +90,17 @@ export async function PATCH(request: NextRequest) {
       autoReceiptEnabled = record.autoReceiptEnabled
     }
 
+    let autoGreetingEnabled: boolean | undefined
+    if (hasAutoGreetingEnabled) {
+      if (typeof record.autoGreetingEnabled !== "boolean") {
+        return NextResponse.json(
+          { error: "autoGreetingEnabled must be a boolean." },
+          { status: 400 },
+        )
+      }
+      autoGreetingEnabled = record.autoGreetingEnabled
+    }
+
     await ensureBotSchema()
     const now = new Date()
     const [saved] = await db
@@ -95,6 +109,7 @@ export async function PATCH(request: NextRequest) {
         id: 1,
         ...(nextOrderSort !== undefined ? { nextOrderSort } : {}),
         ...(autoReceiptEnabled !== undefined ? { autoReceiptEnabled } : {}),
+        ...(autoGreetingEnabled !== undefined ? { autoGreetingEnabled } : {}),
         updatedAt: now,
       })
       .onConflictDoUpdate({
@@ -102,17 +117,20 @@ export async function PATCH(request: NextRequest) {
         set: {
           ...(nextOrderSort !== undefined ? { nextOrderSort } : {}),
           ...(autoReceiptEnabled !== undefined ? { autoReceiptEnabled } : {}),
+          ...(autoGreetingEnabled !== undefined ? { autoGreetingEnabled } : {}),
           updatedAt: now,
         },
       })
       .returning({
         nextOrderSort: botSettings.nextOrderSort,
         autoReceiptEnabled: botSettings.autoReceiptEnabled,
+        autoGreetingEnabled: botSettings.autoGreetingEnabled,
       })
 
     return NextResponse.json({
       nextOrderSort: normalizeOrderSort(saved?.nextOrderSort),
       autoReceiptEnabled: saved?.autoReceiptEnabled ?? true,
+      autoGreetingEnabled: saved?.autoGreetingEnabled ?? true,
     })
   } catch (err) {
     console.error("[Ledger] PATCH /api/settings failed:", err)

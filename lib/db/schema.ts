@@ -112,6 +112,7 @@ export const entries = pgTable("entries", {
   errorReason: text("error_reason"),
   playerokMessageSent: boolean("playerok_message_sent").notNull().default(false),
   playerokAuthMessageSent: boolean("playerok_auth_message_sent").notNull().default(false),
+  greetingMessageSent: boolean("greeting_message_sent").notNull().default(false),
   playerokDealCompleted: boolean("playerok_deal_completed").notNull().default(false),
   playerokDeliveryError: text("playerok_delivery_error"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -215,6 +216,9 @@ export const botSettings = pgTable("bot_settings", {
   botLockOrderId: integer("bot_lock_order_id"),
   nextOrderSort: text("next_order_sort").notNull().default("newest"),
   autoReceiptEnabled: boolean("auto_receipt_enabled").notNull().default(true),
+  autoGreetingEnabled: boolean("auto_greeting_enabled").notNull().default(true),
+  gameboostApiKeyEnc: text("gameboost_api_key_enc"),
+  gameboostApiKeyHint: text("gameboost_api_key_hint"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 

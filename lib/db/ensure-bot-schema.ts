@@ -15,6 +15,7 @@ export async function ensureBotSchema() {
       ALTER TABLE entries ADD COLUMN IF NOT EXISTS error_reason text;
       ALTER TABLE entries ADD COLUMN IF NOT EXISTS playerok_message_sent boolean NOT NULL DEFAULT false;
       ALTER TABLE entries ADD COLUMN IF NOT EXISTS playerok_auth_message_sent boolean NOT NULL DEFAULT false;
+      ALTER TABLE entries ADD COLUMN IF NOT EXISTS greeting_message_sent boolean NOT NULL DEFAULT false;
       ALTER TABLE entries ADD COLUMN IF NOT EXISTS playerok_deal_completed boolean NOT NULL DEFAULT false;
       ALTER TABLE entries ADD COLUMN IF NOT EXISTS playerok_delivery_error text;
       CREATE INDEX IF NOT EXISTS entries_bot_queue_idx
@@ -32,6 +33,9 @@ export async function ensureBotSchema() {
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS bot_lock_order_id integer;
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS next_order_sort text NOT NULL DEFAULT 'newest';
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS auto_receipt_enabled boolean NOT NULL DEFAULT true;
+      ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS auto_greeting_enabled boolean NOT NULL DEFAULT true;
+      ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS gameboost_api_key_enc text;
+      ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS gameboost_api_key_hint text;
       INSERT INTO bot_settings (id, bot_queue_locked)
       VALUES (1, false)
       ON CONFLICT (id) DO NOTHING;

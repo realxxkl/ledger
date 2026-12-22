@@ -161,7 +161,7 @@ export function OrderDetail({ orderId }: { orderId: string }) {
     setSyncError("")
     try {
       let extErr: string | undefined
-      if (isGb && hasGameboostOrderRelay() && order.u7buyOrderId) {
+      if (isGb && !data?.settings?.gameboostApiConfigured && hasGameboostOrderRelay() && order.u7buyOrderId) {
         const extRes = await requestGameboostOrderDetail(order.u7buyOrderId)
         if (extRes.ok && extRes.order) {
           const relayRes = await fetch(endpoint, {

@@ -120,6 +120,7 @@ export function ConfirmOrderCompletionDialog({
   existingReceiptUrl,
   autoReceiptEnabled = false,
   activeReceiptEmail = null,
+  gameboostApiConfigured = false,
   submitting = false,
   submitError = "",
   onCancel,
@@ -133,6 +134,7 @@ export function ConfirmOrderCompletionDialog({
   existingReceiptUrl?: string
   autoReceiptEnabled?: boolean
   activeReceiptEmail?: string | null
+  gameboostApiConfigured?: boolean
   submitting?: boolean
   submitError?: string
   onCancel: () => void
@@ -529,7 +531,9 @@ export function ConfirmOrderCompletionDialog({
             )}
             {isGameboost && syncPlayerok && !willHaveProof && (
               <p role="note" className="mt-2 text-[11px] font-bold text-fee">
-                GameBoost requires a proof screenshot to mark an order as delivered (Done message can still be sent without one).
+                {gameboostApiConfigured
+                  ? "GameBoost v2 API can mark this order delivered without a screenshot (add one to also send proof in buyer chat if TalkJS is connected)."
+                  : "GameBoost extension fallback requires a proof screenshot to mark an order as delivered (or add a GameBoost v2 API key in Settings)."}
               </p>
             )}
           </div>

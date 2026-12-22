@@ -6,9 +6,15 @@ import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema
 import { entries } from "@/lib/db/schema"
 import { fetchGameboostOrderDetail } from "@/lib/gameboost-fulfillment"
 import {
+  fetchGameboostV2Conversations,
+  getGameboostApiKey,
+  sendGameboostV2CurrencyOrderMessage,
+} from "@/lib/gameboost-api"
+import {
   formatGameboostExternalOrderId,
   GAMEBOOST_PLATFORM,
   GAMEBOOST_SOURCE,
+  normalizeGameboostOrderId,
 } from "@/lib/gameboost-order-utils"
 import {
   getLatestGameboostSession,
@@ -62,19 +68,27 @@ export async function POST(request: NextRequest) {
     }
 
     await ensureOrderTrackingSchema()
-    let gbSession = await getLatestGameboostSession()
-    if (!gbSession) {
+    let [gbSession, apiKeyInfo] = await Promise.all([
+      getLatestGameboostSession(),
+      getGameboostApiKey(),
+    ])
+    const talkjsUsableInitial = Boolean(gbSession && isGameboostTalkjsTokenUsable(gbSession))
+    if (!gbSession && !apiKeyInfo) {
       return NextResponse.json(
-        { error: "No GameBoost session saved on Ledger. Click [Sync GameBoost] in the extension first." },
+        { error: "No GameBoost v2 API key or session saved on Ledger. Add your API key in Settings or click [Sync GameBoost] in the extension." },
         { status: 400 },
       )
     }
-    if (!isGameboostTalkjsTokenUsable(gbSession)) {
+    if (!talkjsUsableInitial && !apiKeyInfo) {
       return NextResponse.json(
-        { error: "No valid GameBoost TalkJS token saved. Open partner.gameboost.com and click [Sync GameBoost]." },
+        { error: "No valid GameBoost TalkJS token or v2 API key saved. Open partner.gameboost.com and click [Sync GameBoost], or add a v2 API key in Settings." },
         { status: 401 },
       )
     }
+
+    const v2Convs = apiKeyInfo
+      ? await fetchGameboostV2Conversations(apiKeyInfo.key, { limit: 50 }).catch(() => null)
+      : null
 
     const results: MessageResult[] = []
     let stopped = false
@@ -83,6 +97,7 @@ export async function POST(request: NextRequest) {
       const buyerUsername = (recipient.buyerUsername || "").trim()
       let chatId = sanitizePlatformChatId(recipient.chatId)
       const extOrderId = formatGameboostExternalOrderId(recipient.orderId)
+      let cleanNumericOrderId = normalizeGameboostOrderId(recipient.orderId)
       let matchedEntryId: number | null = null
 
       if (!chatId && extOrderId) {
@@ -100,9 +115,14 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      if (!chatId && buyerUsername) {
+      if ((!chatId || !cleanNumericOrderId) && buyerUsername) {
         const userRows = await db
-          .select({ id: entries.id, chatId: entries.chatId })
+          .select({
+            id: entries.id,
+            chatId: entries.chatId,
+            externalOrderId: entries.externalOrderId,
+            u7buyOrderId: entries.u7buyOrderId,
+          })
           .from(entries)
           .where(
             and(
@@ -115,11 +135,21 @@ export async function POST(request: NextRequest) {
         const row = userRows[0]
         if (row) {
           if (!matchedEntryId) matchedEntryId = row.id
-          chatId = sanitizePlatformChatId(row.chatId)
+          if (!chatId) chatId = sanitizePlatformChatId(row.chatId)
+          if (!cleanNumericOrderId) {
+            cleanNumericOrderId = normalizeGameboostOrderId(row.externalOrderId || row.u7buyOrderId)
+          }
         }
       }
 
-      if (!chatId && extOrderId) {
+      if (!chatId && cleanNumericOrderId && v2Convs?.ok) {
+        chatId = sanitizePlatformChatId(v2Convs.conversationsByOrderId.get(cleanNumericOrderId) ?? null)
+        if (chatId && matchedEntryId) {
+          await db.update(entries).set({ chatId }).where(eq(entries.id, matchedEntryId))
+        }
+      }
+
+      if (!chatId && extOrderId && gbSession && !apiKeyInfo) {
         const detail = await fetchGameboostOrderDetail(gbSession, extOrderId)
         if (detail.ok && detail.order?.conversation_id) {
           chatId = sanitizePlatformChatId(String(detail.order.conversation_id))
@@ -130,36 +160,71 @@ export async function POST(request: NextRequest) {
         gbSession = (await getLatestGameboostSession()) ?? gbSession
       }
 
-      if (!chatId) {
+      let sent = false
+      let lastErr = ""
+      let detailMsg = ""
+
+      if (chatId && gbSession && isGameboostTalkjsTokenUsable(gbSession)) {
+        const sendRes = await sendGameboostTalkjsTextMessage(
+          gbSession.talkjsToken!,
+          gbSession.sellerChatUid,
+          chatId,
+          messageText,
+        )
+        if (sendRes.ok) {
+          sent = true
+          detailMsg = sendRes.messageId ? `Sent (${sendRes.messageId})` : "Sent via TalkJS"
+        } else {
+          lastErr = sendRes.error
+        }
+      }
+
+      if (!sent && apiKeyInfo && cleanNumericOrderId) {
+        const v2Res = await sendGameboostV2CurrencyOrderMessage(
+          apiKeyInfo.key,
+          cleanNumericOrderId,
+          messageText,
+        )
+        if (v2Res.ok) {
+          sent = true
+          detailMsg = "Sent via GameBoost v2 API"
+        } else {
+          lastErr = v2Res.error
+        }
+      }
+
+      if (!sent && !chatId && !cleanNumericOrderId) {
         results.push({
           buyerUsername: buyerUsername || extOrderId || "unknown",
           status: "not_found",
-          detail: "No GameBoost conversation ID found for this buyer/order.",
+          detail: "No GameBoost conversation ID or order ID found for this buyer/order.",
         })
         continue
       }
 
-      const sendRes = await sendGameboostTalkjsTextMessage(
-        gbSession.talkjsToken!,
-        gbSession.sellerChatUid,
-        chatId,
-        messageText,
-      )
-      if (!sendRes.ok) {
+      if (!sent) {
+        const errDetail =
+          lastErr ||
+          (!chatId
+            ? "No GameBoost conversation ID found for this buyer/order."
+            : "Failed to send GameBoost message.")
         results.push({
           buyerUsername: buyerUsername || extOrderId || "unknown",
           status: "failed",
-          detail: sendRes.error,
+          detail: errDetail,
         })
-        if (/auth|token|expired|401/i.test(sendRes.error)) {
+        if (/auth|token|expired|401/i.test(errDetail)) {
           stopped = true
           break
         }
       } else {
+        if (matchedEntryId) {
+          await db.update(entries).set({ greetingMessageSent: true }).where(eq(entries.id, matchedEntryId)).catch(() => {})
+        }
         results.push({
           buyerUsername: buyerUsername || extOrderId || "unknown",
           status: "sent",
-          detail: sendRes.messageId ? `Sent (${sendRes.messageId})` : "Sent via TalkJS",
+          detail: detailMsg,
         })
       }
     }

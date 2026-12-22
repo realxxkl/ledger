@@ -23,6 +23,7 @@
   }
 
   const U7BUY_BOT_SELF_PREFIXES = [
+    'Hey there, thank you so much for your purchase',
     'Incorrect email. Please check',
     'Incorrect password. Please check',
     'An Epic Games 2FA verification code has been sent',

@@ -8,6 +8,13 @@ import type {
   PlayerokFulfillmentResult,
 } from "@/lib/playerok-fulfillment"
 import {
+  completeGameboostV2CurrencyOrder,
+  fetchGameboostV2Conversations,
+  fetchGameboostV2CurrencyOrder,
+  getGameboostApiKey,
+  sendGameboostV2CurrencyOrderMessage,
+} from "@/lib/gameboost-api"
+import {
   isGameboostOrderRecord,
   normalizeGameboostOrderId,
 } from "@/lib/gameboost-order-utils"
@@ -243,60 +250,81 @@ export async function sendGameboostAuthMessage(orderId: number): Promise<Playero
       }
     }
 
-    let gbSession = await getLatestGameboostSession()
-    if (!gbSession) {
+    const [gbSessionInitial, apiKeyInfo] = await Promise.all([
+      getLatestGameboostSession(),
+      getGameboostApiKey(),
+    ])
+    let gbSession = gbSessionInitial
+    if (!gbSession && !apiKeyInfo) {
       return {
         attempted: true,
         sent: false,
         alreadySent: false,
         chatId: null,
-        error: "No GameBoost session saved on Ledger. Click [Sync GameBoost] in the extension.",
+        error: "No GameBoost API key or session saved on Ledger. Add your GameBoost v2 API key in Settings or sync in the extension.",
       }
     }
 
     chatId = sanitizePlatformChatId(entry.chatId)
     const rawOrderId = entry.externalOrderId || entry.u7buyOrderId || ""
-    if (!chatId && rawOrderId) {
-      const detail = await fetchGameboostOrderDetail(gbSession, rawOrderId)
+    const cleanOrderId = normalizeGameboostOrderId(rawOrderId)
+
+    if (!chatId && cleanOrderId && apiKeyInfo) {
+      const convs = await fetchGameboostV2Conversations(apiKeyInfo.key, { limit: 50 }).catch(() => null)
+      if (convs?.ok) {
+        chatId = sanitizePlatformChatId(convs.conversationsByOrderId.get(cleanOrderId) ?? null)
+      }
+    }
+
+    if (!chatId && cleanOrderId && gbSession && !apiKeyInfo) {
+      const detail = await fetchGameboostOrderDetail(gbSession, cleanOrderId)
       if (detail.ok && detail.order?.conversation_id) {
         chatId = sanitizePlatformChatId(String(detail.order.conversation_id))
       }
       gbSession = (await getLatestGameboostSession()) ?? gbSession
     }
 
-    if (!isGameboostTalkjsTokenUsable(gbSession)) {
+    let sentOk = false
+    const sendErrors: string[] = []
+
+    if (gbSession && isGameboostTalkjsTokenUsable(gbSession) && chatId) {
+      const sendRes = await sendGameboostTalkjsTextMessage(
+        gbSession.talkjsToken!,
+        gbSession.sellerChatUid,
+        chatId,
+        GAMEBOOST_AUTH_MESSAGE,
+      )
+      if (sendRes.ok) {
+        sentOk = true
+      } else {
+        sendErrors.push(sendRes.error)
+      }
+    }
+
+    if (!sentOk && apiKeyInfo && cleanOrderId) {
+      const v2Res = await sendGameboostV2CurrencyOrderMessage(
+        apiKeyInfo.key,
+        cleanOrderId,
+        GAMEBOOST_AUTH_MESSAGE,
+      )
+      if (v2Res.ok) {
+        sentOk = true
+      } else {
+        sendErrors.push(v2Res.error)
+      }
+    }
+
+    if (!sentOk) {
       return {
         attempted: true,
         sent: false,
         alreadySent: false,
         chatId,
-        error: "GameBoost TalkJS token missing or expired. Sync GameBoost in the extension.",
-      }
-    }
-
-    if (!chatId) {
-      return {
-        attempted: true,
-        sent: false,
-        alreadySent: false,
-        chatId: null,
-        error: "Could not resolve GameBoost conversation ID for this order.",
-      }
-    }
-
-    const sendRes = await sendGameboostTalkjsTextMessage(
-      gbSession.talkjsToken!,
-      gbSession.sellerChatUid,
-      chatId,
-      GAMEBOOST_AUTH_MESSAGE,
-    )
-    if (!sendRes.ok) {
-      return {
-        attempted: true,
-        sent: false,
-        alreadySent: false,
-        chatId,
-        error: sendRes.error,
+        error:
+          sendErrors[0] ||
+          (!chatId
+            ? "Could not resolve GameBoost conversation ID for this order."
+            : "GameBoost TalkJS token missing/expired and v2 API message failed."),
       }
     }
 
@@ -304,6 +332,7 @@ export async function sendGameboostAuthMessage(orderId: number): Promise<Playero
       .update(entries)
       .set({
         playerokAuthMessageSent: true,
+        greetingMessageSent: true,
         ...(chatId && !sanitizePlatformChatId(entry.chatId) ? { chatId } : {}),
       })
       .where(eq(entries.id, orderId))
@@ -386,9 +415,14 @@ export async function fulfillOrderOnGameboost(params: {
       return { attempted: false, messageSent, dealCompleted, chatId, dealId, error: null }
     }
 
-    let gbSession = await getLatestGameboostSession()
-    if (!gbSession) {
-      const msg = "No GameBoost session saved on Ledger. Click [Sync GameBoost] in the extension and retry."
+    const [gbSessionInitial, apiKeyInfo] = await Promise.all([
+      getLatestGameboostSession(),
+      getGameboostApiKey(),
+    ])
+    let gbSession = gbSessionInitial
+    if (!gbSession && !apiKeyInfo) {
+      const msg =
+        "No GameBoost API key or session saved on Ledger. Add a GameBoost v2 API key in Settings or click [Sync GameBoost] in the extension."
       await db
         .update(entries)
         .set({ playerokDeliveryError: msg })
@@ -409,7 +443,24 @@ export async function fulfillOrderOnGameboost(params: {
       }
     }
 
-    if ((!chatId || !dealCompleted) && cleanOrderId) {
+    if (!chatId && cleanOrderId && apiKeyInfo) {
+      const convs = await fetchGameboostV2Conversations(apiKeyInfo.key, { limit: 50 }).catch(() => null)
+      if (convs?.ok) {
+        chatId = sanitizePlatformChatId(convs.conversationsByOrderId.get(cleanOrderId) ?? null)
+      }
+    }
+
+    if (!dealCompleted && cleanOrderId && apiKeyInfo) {
+      const v2OrderRes = await fetchGameboostV2CurrencyOrder(apiKeyInfo.key, cleanOrderId).catch(() => null)
+      if (v2OrderRes?.ok) {
+        const remoteStatus = (v2OrderRes.order.status ?? "").trim().toLowerCase()
+        if (remoteStatus === "delivered") {
+          dealCompleted = true
+        }
+      }
+    }
+
+    if ((!chatId || (!dealCompleted && !apiKeyInfo)) && cleanOrderId && gbSession) {
       const detail = await fetchGameboostOrderDetail(gbSession, cleanOrderId)
       if (detail.ok && detail.order) {
         if (!chatId && detail.order.conversation_id) {
@@ -425,13 +476,13 @@ export async function fulfillOrderOnGameboost(params: {
 
     const doneMessage = params.messageText?.trim() || GAMEBOOST_COMPLETION_MESSAGE
 
-    // 1. Send proof image (if available) + Done message in TalkJS chat
+    // 1. Send proof image (via TalkJS if available) + Done message BEFORE completing on GameBoost
+    // (GameBoost v2 POST /currency-orders/{id}/messages only permits messages while status=in_delivery)
     if (!messageSent || params.forceSendMessage) {
-      if (!isGameboostTalkjsTokenUsable(gbSession)) {
-        errors.push("GameBoost TalkJS token missing or expired — open partner.gameboost.com and sync.")
-      } else if (!chatId) {
-        errors.push("Could not resolve GameBoost conversation ID for chat message.")
-      } else {
+      const talkjsUsable = Boolean(gbSession && isGameboostTalkjsTokenUsable(gbSession) && chatId)
+      let imageBlockedText = false
+
+      if (talkjsUsable && gbSession && chatId) {
         let imgOk = true
         if (imageBuffer) {
           const ext = mimeToExtension(mimeType)
@@ -457,17 +508,52 @@ export async function fulfillOrderOnGameboost(params: {
           )
           if (txtRes.ok) {
             messageSent = true
-          } else {
+          } else if (!apiKeyInfo) {
             errors.push(`Done message failed: ${txtRes.error}`)
           }
+        } else {
+          imageBlockedText = true
+        }
+      }
+
+      if (!messageSent && !imageBlockedText && apiKeyInfo && cleanOrderId && !dealCompleted) {
+        const v2MsgRes = await sendGameboostV2CurrencyOrderMessage(
+          apiKeyInfo.key,
+          cleanOrderId,
+          doneMessage,
+        )
+        if (v2MsgRes.ok) {
+          messageSent = true
+        } else {
+          errors.push(`Done message failed: ${v2MsgRes.error}`)
+        }
+      } else if (!messageSent && !talkjsUsable && !imageBlockedText) {
+        if (!gbSession || !isGameboostTalkjsTokenUsable(gbSession)) {
+          errors.push("GameBoost TalkJS token missing or expired — open partner.gameboost.com and sync.")
+        } else if (!chatId) {
+          errors.push("Could not resolve GameBoost conversation ID for chat message.")
         }
       }
     }
 
-    // 2. Upload proof via /direct-uploads & call complete-sale
+    // 2. Complete order on GameBoost (official v2 API first, then partner.gameboost.com Inertia fallback)
     if (!dealCompleted) {
       if (!cleanOrderId) {
         errors.push("Missing GameBoost order ID.")
+      } else if (apiKeyInfo) {
+        const v2Complete = await completeGameboostV2CurrencyOrder(apiKeyInfo.key, cleanOrderId)
+        if (v2Complete.ok) {
+          dealCompleted = true
+        } else {
+          const recheck = await fetchGameboostV2CurrencyOrder(apiKeyInfo.key, cleanOrderId).catch(() => null)
+          if (recheck?.ok && (recheck.order.status ?? "").trim().toLowerCase() === "delivered") {
+            dealCompleted = true
+          } else {
+            errors.push(`Mark delivered failed: ${v2Complete.error}`)
+          }
+        }
+      } else if (!gbSession) {
+        errors.push("No GameBoost v2 API key or partner session configured.")
       } else if (!imageBuffer) {
         errors.push("GameBoost requires a proof screenshot to mark an order as delivered.")
       } else {
@@ -519,6 +605,7 @@ export async function fulfillOrderOnGameboost(params: {
       .update(entries)
       .set({
         playerokMessageSent: messageSent,
+        ...(messageSent ? { greetingMessageSent: true } : {}),
         playerokDealCompleted: dealCompleted,
         playerokDeliveryError: errorText,
         ...(chatId && !sanitizePlatformChatId(entry.chatId) ? { chatId } : {}),

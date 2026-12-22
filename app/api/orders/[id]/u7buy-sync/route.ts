@@ -17,6 +17,7 @@ import {
 } from "@/lib/u7buy-order-utils"
 import { getLatestU7buySession } from "@/lib/u7buy-session"
 import { resolveU7buyConversationId } from "@/lib/u7buy-talkjs"
+import { maybeSendU7buyGreeting } from "@/lib/marketplace-greeting"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -63,6 +64,9 @@ export async function POST(
         originalCurrency: entries.originalCurrency,
         exchangeRate: entries.exchangeRate,
         playerokDealCompleted: entries.playerokDealCompleted,
+        playerokMessageSent: entries.playerokMessageSent,
+        playerokAuthMessageSent: entries.playerokAuthMessageSent,
+        greetingMessageSent: entries.greetingMessageSent,
       })
       .from(entries)
       .where(eq(entries.id, orderId))
@@ -148,6 +152,24 @@ export async function POST(
     })
 
     await db.update(entries).set(updates).where(eq(entries.id, orderId))
+
+    await maybeSendU7buyGreeting({
+      entryId: orderId,
+      orderId: u7OrderId,
+      orderNo: detail.orderNo || null,
+      productName: updates.service ?? existing.service ?? detail.productName,
+      buyerExternalId: updates.buyerExternalId ?? existing.buyerExternalId ?? buyerMemberId,
+      chatId: updates.chatId ?? existing.chatId ?? chatId,
+      orderStatus: updates.orderStatus ?? existing.orderStatus,
+      waitingSince: updates.waitingSince ?? existing.waitingSince,
+      date: updates.date ?? existing.date,
+      statusCode: detail.orderStatus ?? null,
+      greetingMessageSent: existing.greetingMessageSent,
+      playerokAuthMessageSent: existing.playerokAuthMessageSent,
+      playerokMessageSent: existing.playerokMessageSent,
+      playerokDealCompleted: existing.playerokDealCompleted,
+      session: u7Session,
+    }).catch(() => {})
 
     return NextResponse.json({
       ok: true,

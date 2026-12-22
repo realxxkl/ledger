@@ -24,6 +24,8 @@ import {
   pickU7buyOrderTimestamp,
   sanitizePlatformChatId,
 } from "@/lib/u7buy-order-utils"
+import { isAutoGreetingEnabled, maybeSendU7buyGreeting } from "@/lib/marketplace-greeting"
+import { getLatestU7buySession, type U7buySessionRecord } from "@/lib/u7buy-session"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -62,12 +64,19 @@ const EXISTING_ENTRY_SELECTION = {
   originalCurrency: entries.originalCurrency,
   exchangeRate: entries.exchangeRate,
   playerokDealCompleted: entries.playerokDealCompleted,
+  playerokMessageSent: entries.playerokMessageSent,
+  playerokAuthMessageSent: entries.playerokAuthMessageSent,
+  greetingMessageSent: entries.greetingMessageSent,
 }
 
 async function upsertSingleU7buyOrder(
   raw: Record<string, unknown>,
   savedPresets: Array<{ name: string; cost: string }>,
   savedFees: PlatformFeeRow[] = [],
+  options?: {
+    u7Session?: U7buySessionRecord | null
+    autoGreetingEnabled?: boolean
+  },
 ): Promise<{ status: "created" | "updated" | "skipped"; orderId?: string }> {
   const rawId =
     typeof raw.orderId === "string" || typeof raw.orderId === "number"
@@ -169,6 +178,24 @@ async function upsertSingleU7buyOrder(
       savedPresets,
     })
     await db.update(entries).set(updates).where(eq(entries.id, existing.id))
+    await maybeSendU7buyGreeting({
+      entryId: existing.id,
+      orderId,
+      orderNo: typeof raw.orderNo === "string" ? raw.orderNo : null,
+      productName: updates.service ?? existing.service ?? incomingTitle,
+      buyerExternalId: updates.buyerExternalId ?? existing.buyerExternalId ?? buyerExternalId,
+      chatId: updates.chatId ?? existing.chatId ?? chatId,
+      orderStatus: updates.orderStatus ?? existing.orderStatus,
+      waitingSince: updates.waitingSince ?? existing.waitingSince ?? waitingSince,
+      date: updates.date ?? existing.date ?? date,
+      statusCode,
+      greetingMessageSent: existing.greetingMessageSent,
+      playerokAuthMessageSent: existing.playerokAuthMessageSent,
+      playerokMessageSent: existing.playerokMessageSent,
+      playerokDealCompleted: existing.playerokDealCompleted,
+      session: options?.u7Session,
+      autoGreetingEnabled: options?.autoGreetingEnabled,
+    }).catch(() => {})
     return { status: "updated", orderId }
   }
 
@@ -185,35 +212,59 @@ async function upsertSingleU7buyOrder(
   const feeStr = resolvedFee.feeUsd.toFixed(2)
   const isCompleted = isFulfilledOrCompletedStatus(statusInfo.ledgerStatus)
 
-  await db.insert(entries).values({
-    service: normalizedTitle,
-    platform: U7BUY_PLATFORM,
-    source: U7BUY_SOURCE,
-    date,
-    waitingSince,
-    earned: statusInfo.isRefunded ? "0" : isCompleted ? amountStr : "0",
-    feePercent: String(resolvedFee.feePercent),
-    feeAmt: statusInfo.isRefunded ? "0" : isCompleted ? feeStr : "0",
-    paid: statusInfo.isRefunded ? "0" : isCompleted ? costStr : "0",
-    profit: statusInfo.isRefunded
-      ? "0"
-      : isCompleted
-        ? (financials.amountUsd - costNum - resolvedFee.feeUsd).toFixed(2)
-        : "0",
-    orderAmount: amountStr,
-    orderCost: costStr,
-    orderFee: feeStr,
-    originalCurrency: currency,
-    exchangeRate: "1",
-    orderStatus: statusInfo.ledgerStatus,
-    externalOrderId: orderId,
-    u7buyOrderId: orderId,
-    buyerUsername: buyerUsername || null,
-    buyerExternalId: buyerExternalId || null,
-    chatId,
-    vbucksAmount: parseVbucksAmount(normalizedTitle),
-    playerokDealCompleted: statusInfo.isCompletedOnU7buy,
-  })
+  const [inserted] = await db
+    .insert(entries)
+    .values({
+      service: normalizedTitle,
+      platform: U7BUY_PLATFORM,
+      source: U7BUY_SOURCE,
+      date,
+      waitingSince,
+      earned: statusInfo.isRefunded ? "0" : isCompleted ? amountStr : "0",
+      feePercent: String(resolvedFee.feePercent),
+      feeAmt: statusInfo.isRefunded ? "0" : isCompleted ? feeStr : "0",
+      paid: statusInfo.isRefunded ? "0" : isCompleted ? costStr : "0",
+      profit: statusInfo.isRefunded
+        ? "0"
+        : isCompleted
+          ? (financials.amountUsd - costNum - resolvedFee.feeUsd).toFixed(2)
+          : "0",
+      orderAmount: amountStr,
+      orderCost: costStr,
+      orderFee: feeStr,
+      originalCurrency: currency,
+      exchangeRate: "1",
+      orderStatus: statusInfo.ledgerStatus,
+      externalOrderId: orderId,
+      u7buyOrderId: orderId,
+      buyerUsername: buyerUsername || null,
+      buyerExternalId: buyerExternalId || null,
+      chatId,
+      vbucksAmount: parseVbucksAmount(normalizedTitle),
+      playerokDealCompleted: statusInfo.isCompletedOnU7buy,
+    })
+    .returning({ id: entries.id })
+
+  if (inserted?.id) {
+    await maybeSendU7buyGreeting({
+      entryId: inserted.id,
+      orderId,
+      orderNo: typeof raw.orderNo === "string" ? raw.orderNo : null,
+      productName: normalizedTitle,
+      buyerExternalId,
+      chatId,
+      orderStatus: statusInfo.ledgerStatus,
+      waitingSince,
+      date,
+      statusCode,
+      greetingMessageSent: false,
+      playerokAuthMessageSent: false,
+      playerokMessageSent: false,
+      playerokDealCompleted: statusInfo.isCompletedOnU7buy,
+      session: options?.u7Session,
+      autoGreetingEnabled: options?.autoGreetingEnabled,
+    }).catch(() => {})
+  }
 
   return { status: "created", orderId }
 }
@@ -243,9 +294,11 @@ export async function POST(request: NextRequest) {
     }
 
     await ensureOrderTrackingSchema()
-    const [savedPresets, savedFees] = await Promise.all([
+    const [savedPresets, savedFees, u7Session, autoGreetingEnabled] = await Promise.all([
       db.select({ name: presets.name, cost: presets.cost }).from(presets),
       db.select().from(feeConfig),
+      getLatestU7buySession(),
+      isAutoGreetingEnabled(),
     ])
 
     const items: Record<string, unknown>[] = Array.isArray(body.orders)
@@ -259,7 +312,10 @@ export async function POST(request: NextRequest) {
     let updated = 0
     let skipped = 0
     for (const item of items.slice(0, 100)) {
-      const res = await upsertSingleU7buyOrder(item, savedPresets, savedFees)
+      const res = await upsertSingleU7buyOrder(item, savedPresets, savedFees, {
+        u7Session,
+        autoGreetingEnabled,
+      })
       if (res.status === "created") created += 1
       else if (res.status === "updated") updated += 1
       else skipped += 1

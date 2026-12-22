@@ -27,6 +27,7 @@ import {
 } from "@/lib/u7buy-order-utils"
 import { getLatestU7buySession, u7buyApiFetch } from "@/lib/u7buy-session"
 import { resolveU7buyConversationId } from "@/lib/u7buy-talkjs"
+import { isAutoGreetingEnabled, maybeSendU7buyGreeting } from "@/lib/marketplace-greeting"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -72,6 +73,9 @@ const EXISTING_ENTRY_SELECTION = {
   originalCurrency: entries.originalCurrency,
   exchangeRate: entries.exchangeRate,
   playerokDealCompleted: entries.playerokDealCompleted,
+  playerokMessageSent: entries.playerokMessageSent,
+  playerokAuthMessageSent: entries.playerokAuthMessageSent,
+  greetingMessageSent: entries.greetingMessageSent,
 }
 
 export async function POST(request: NextRequest) {
@@ -130,9 +134,10 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const [savedPresets, savedFees] = await Promise.all([
+    const [savedPresets, savedFees, autoGreetingEnabled] = await Promise.all([
       db.select({ name: presets.name, cost: presets.cost }).from(presets),
       db.select().from(feeConfig),
+      isAutoGreetingEnabled(),
     ])
     let synced = 0
     let updated = 0
@@ -248,6 +253,24 @@ export async function POST(request: NextRequest) {
         })
         await db.update(entries).set(updates).where(eq(entries.id, existing.id))
         updated += 1
+        await maybeSendU7buyGreeting({
+          entryId: existing.id,
+          orderId,
+          orderNo: detail?.orderNo || row.orderNo || null,
+          productName: updates.service ?? existing.service ?? incomingTitle,
+          buyerExternalId: updates.buyerExternalId ?? existing.buyerExternalId ?? buyerExternalId,
+          chatId: updates.chatId ?? existing.chatId ?? resolvedChatId,
+          orderStatus: updates.orderStatus ?? existing.orderStatus,
+          waitingSince: updates.waitingSince ?? existing.waitingSince ?? waitingSince,
+          date: updates.date ?? existing.date ?? date,
+          statusCode: effectiveStatus,
+          greetingMessageSent: existing.greetingMessageSent,
+          playerokAuthMessageSent: existing.playerokAuthMessageSent,
+          playerokMessageSent: existing.playerokMessageSent,
+          playerokDealCompleted: existing.playerokDealCompleted,
+          session: u7Session,
+          autoGreetingEnabled,
+        }).catch(() => {})
       } else {
         const normalizedTitle = !isPlaceholderU7buyTitle(incomingTitle)
           ? normalizeItemTitle(incomingTitle)
@@ -262,36 +285,59 @@ export async function POST(request: NextRequest) {
         const feeStr = resolvedFee.feeUsd.toFixed(2)
         const isCompleted = isFulfilledOrCompletedStatus(statusInfo.ledgerStatus)
 
-        await db.insert(entries).values({
-          service: normalizedTitle,
-          platform: U7BUY_PLATFORM,
-          source: U7BUY_SOURCE,
-          date,
-          waitingSince,
-          earned: statusInfo.isRefunded ? "0" : isCompleted ? amountStr : "0",
-          feePercent: String(resolvedFee.feePercent),
-          feeAmt: statusInfo.isRefunded ? "0" : isCompleted ? feeStr : "0",
-          paid: statusInfo.isRefunded ? "0" : isCompleted ? costStr : "0",
-          profit: statusInfo.isRefunded
-            ? "0"
-            : isCompleted
-              ? (financials.amountUsd - costNum - resolvedFee.feeUsd).toFixed(2)
-              : "0",
-          orderAmount: amountStr,
-          orderCost: costStr,
-          orderFee: feeStr,
-          originalCurrency: currency,
-          exchangeRate: "1",
-          orderStatus: statusInfo.ledgerStatus,
-          externalOrderId: orderId,
-          u7buyOrderId: orderId,
-          buyerUsername,
-          buyerExternalId,
-          chatId: resolvedChatId,
-          vbucksAmount: parseVbucksAmount(normalizedTitle),
-          playerokDealCompleted: statusInfo.isCompletedOnU7buy,
-        })
+        const [inserted] = await db
+          .insert(entries)
+          .values({
+            service: normalizedTitle,
+            platform: U7BUY_PLATFORM,
+            source: U7BUY_SOURCE,
+            date,
+            waitingSince,
+            earned: statusInfo.isRefunded ? "0" : isCompleted ? amountStr : "0",
+            feePercent: String(resolvedFee.feePercent),
+            feeAmt: statusInfo.isRefunded ? "0" : isCompleted ? feeStr : "0",
+            paid: statusInfo.isRefunded ? "0" : isCompleted ? costStr : "0",
+            profit: statusInfo.isRefunded
+              ? "0"
+              : isCompleted
+                ? (financials.amountUsd - costNum - resolvedFee.feeUsd).toFixed(2)
+                : "0",
+            orderAmount: amountStr,
+            orderCost: costStr,
+            orderFee: feeStr,
+            originalCurrency: currency,
+            exchangeRate: "1",
+            orderStatus: statusInfo.ledgerStatus,
+            externalOrderId: orderId,
+            u7buyOrderId: orderId,
+            buyerUsername,
+            buyerExternalId,
+            chatId: resolvedChatId,
+            vbucksAmount: parseVbucksAmount(normalizedTitle),
+            playerokDealCompleted: statusInfo.isCompletedOnU7buy,
+          })
+          .returning({ id: entries.id })
         synced += 1
+        if (inserted?.id) {
+          await maybeSendU7buyGreeting({
+            entryId: inserted.id,
+            orderId,
+            orderNo: detail?.orderNo || row.orderNo || null,
+            productName: normalizedTitle,
+            buyerExternalId,
+            chatId: resolvedChatId,
+            orderStatus: statusInfo.ledgerStatus,
+            waitingSince,
+            date,
+            statusCode: effectiveStatus,
+            greetingMessageSent: false,
+            playerokAuthMessageSent: false,
+            playerokMessageSent: false,
+            playerokDealCompleted: statusInfo.isCompletedOnU7buy,
+            session: u7Session,
+            autoGreetingEnabled,
+          }).catch(() => {})
+        }
       }
     }
 

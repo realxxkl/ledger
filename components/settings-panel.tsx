@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
-import { Plus, Trash2, Download, Upload, LoaderCircle, Check, Mail, RefreshCw, Eye, X, Receipt } from "lucide-react"
+import { Plus, Trash2, Download, Upload, LoaderCircle, Check, Mail, RefreshCw, Eye, X, Receipt, KeyRound, MessageSquare } from "lucide-react"
 import type { GoogleReceiptAccountInfo, LedgerData } from "@/lib/types"
 import { currency } from "@/lib/types"
 import { apiSend } from "@/lib/use-ledger"
@@ -29,6 +29,7 @@ export function SettingsPanel({ data, onChange }: { data: LedgerData; onChange: 
       </div>
       <div className="flex flex-col gap-6">
         <PresetsSection data={data} onChange={onChange} />
+        <GameboostApiSection data={data} onChange={onChange} />
         <BackupSection data={data} onChange={onChange} />
       </div>
     </div>
@@ -531,6 +532,217 @@ function OrderNavigationSection({ data, onChange }: { data: LedgerData; onChange
           )}
         </div>
       </div>
+    </div>
+  )
+}
+
+function GameboostApiSection({ data, onChange }: { data: LedgerData; onChange: () => void | Promise<unknown> }) {
+  const configured = Boolean(data.settings?.gameboostApiConfigured)
+  const source = data.settings?.gameboostApiSource ?? null
+  const hint = data.settings?.gameboostApiKeyHint ?? null
+  const [autoGreeting, setAutoGreeting] = useState<boolean>(data.settings?.autoGreetingEnabled ?? true)
+  const [apiKey, setApiKey] = useState("")
+  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [notice, setNotice] = useState("")
+  const [error, setError] = useState("")
+
+  useEffect(() => {
+    if (typeof data.settings?.autoGreetingEnabled === "boolean") {
+      setAutoGreeting(data.settings.autoGreetingEnabled)
+    }
+  }, [data.settings?.autoGreetingEnabled])
+
+  const handleSaveApiKey = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!apiKey.trim()) return
+    setBusyAction("save")
+    setNotice("")
+    setError("")
+    try {
+      const res = await fetch("/api/settings/gameboost-api", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apiKey: apiKey.trim() }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.error || "Could not verify or save GameBoost API key.")
+      setApiKey("")
+      await onChange()
+      const totalOrders = typeof payload?.totalOrders === "number" ? payload.totalOrders : null
+      setNotice(
+        totalOrders !== null
+          ? `GameBoost v2 API key verified & saved (${totalOrders} currency order${totalOrders === 1 ? "" : "s"} visible).`
+          : "GameBoost v2 API key verified & saved.",
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not verify or save GameBoost API key.")
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleRemoveApiKey = async () => {
+    setBusyAction("delete")
+    setNotice("")
+    setError("")
+    try {
+      const res = await fetch("/api/settings/gameboost-api", { method: "DELETE" })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.error || "Could not remove GameBoost API key.")
+      await onChange()
+      setNotice(
+        payload?.source === "env"
+          ? "Removed saved GameBoost API key (still using GAMEBOOST_API_KEY environment variable)."
+          : "Removed saved GameBoost API key.",
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove GameBoost API key.")
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleToggleAutoGreeting = async () => {
+    const next = !autoGreeting
+    setBusyAction("greeting")
+    setNotice("")
+    setError("")
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ autoGreetingEnabled: next }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.error || "Could not update auto-greeting setting.")
+      setAutoGreeting(typeof payload?.autoGreetingEnabled === "boolean" ? payload.autoGreetingEnabled : next)
+      await onChange()
+      setNotice(
+        next
+          ? "Auto-greeting enabled for new GameBoost & U7BUY orders."
+          : "Auto-greeting paused for GameBoost & U7BUY orders.",
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update auto-greeting setting.")
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  return (
+    <div className="border-2 border-border bg-card">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b-2 border-border px-5 py-4">
+        <div>
+          <h2 className="font-display text-xl font-black uppercase tracking-tight">GameBoost API &amp; Greetings</h2>
+          <p className="mt-1 text-xs uppercase tracking-wider text-muted-foreground">
+            Use the official GameBoost v2 REST API (bypasses Cloudflare 403) and configure automatic buyer greetings.
+          </p>
+        </div>
+        <span
+          className={`border px-2 py-1 text-[10px] font-black uppercase tracking-wider ${
+            configured
+              ? "border-positive/60 bg-positive/15 text-positive"
+              : "border-border bg-background text-muted-foreground"
+          }`}
+        >
+          {configured ? (source === "env" ? "API: ENV" : "API: Configured") : "API: Not Configured"}
+        </span>
+      </div>
+
+      <form onSubmit={handleSaveApiKey} className="grid grid-cols-1 gap-3 border-b-2 border-border p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-bold uppercase tracking-wider text-muted-foreground">
+            Official v2 Bearer Token
+          </span>
+          {configured && hint && (
+            <span className="font-mono text-[11px] font-bold text-foreground">
+              Active key: {hint}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            type="password"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder={
+              configured
+                ? "Paste new GameBoost API key to replace existing"
+                : "Paste GameBoost v2 API key from GameBoost Settings -> API"
+            }
+            className={inputCls}
+          />
+          <button
+            type="submit"
+            disabled={busyAction !== null || !apiKey.trim()}
+            className={`${primaryBtn} shrink-0`}
+          >
+            {busyAction === "save" ? (
+              <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            ) : (
+              <KeyRound className="size-4" aria-hidden="true" />
+            )}
+            {busyAction === "save" ? "Verifying…" : "Verify & Save"}
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[11px] text-muted-foreground">
+            Used for server-side GameBoost order sync, net payout matching, and marking orders delivered without Cloudflare blocks.
+          </p>
+          {source === "settings" && (
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={handleRemoveApiKey}
+              className="inline-flex items-center gap-1 border border-border bg-background px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground transition-colors hover:border-destructive hover:text-destructive disabled:opacity-50"
+            >
+              <Trash2 className="size-3" aria-hidden="true" />
+              {busyAction === "delete" ? "Removing…" : "Remove Key"}
+            </button>
+          )}
+        </div>
+      </form>
+
+      <div className="flex flex-wrap items-center justify-between gap-3 p-5">
+        <div className="min-w-0 flex-1">
+          <p className="text-xs font-black uppercase tracking-wider text-foreground">
+            Auto-Greeting (GameBoost &amp; U7BUY)
+          </p>
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            Automatically sends &ldquo;Hey there, thank you so much for your purchase 👋😊&rdquo; on active orders only if you have not sent any message in chat yet.
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={autoGreeting}
+          disabled={busyAction !== null}
+          onClick={handleToggleAutoGreeting}
+          className={`inline-flex shrink-0 items-center gap-2 border-2 px-3 py-1.5 text-[10px] font-black uppercase tracking-wider transition-colors disabled:opacity-50 ${
+            autoGreeting
+              ? "border-positive bg-positive/15 text-positive"
+              : "border-border bg-background text-muted-foreground hover:border-primary hover:text-primary"
+          }`}
+        >
+          {busyAction === "greeting" ? (
+            <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          ) : (
+            <MessageSquare className="size-3" aria-hidden="true" />
+          )}
+          {autoGreeting ? "Auto-Greeting: ON" : "Auto-Greeting: OFF"}
+        </button>
+      </div>
+
+      {notice && (
+        <p className="border-t border-border bg-positive/10 px-5 py-2.5 text-xs font-bold text-positive" role="status">
+          {notice}
+        </p>
+      )}
+      {error && (
+        <p className="border-t border-border bg-destructive/10 px-5 py-2.5 text-xs font-bold text-destructive" role="alert">
+          {error}
+        </p>
+      )}
     </div>
   )
 }

@@ -53,6 +53,7 @@ export function ProofViewer({
   proofImageUrl,
   receiptImageUrl,
   hasActiveReceiptAccount = false,
+  gameboostApiConfigured = false,
   orderLabel,
   externalOrderId,
   vbucksAfter,
@@ -67,6 +68,7 @@ export function ProofViewer({
   proofImageUrl?: string
   receiptImageUrl?: string
   hasActiveReceiptAccount?: boolean
+  gameboostApiConfigured?: boolean
   orderLabel: string
   externalOrderId?: string
   vbucksAfter?: number
@@ -246,8 +248,9 @@ export function ProofViewer({
         body: JSON.stringify({ allowWithoutImage: !proofImageUrl }),
       })
       let payload = await response.json().catch(() => ({}))
-      if ((!response.ok || payload?.error) && isMarketplaceSessionErrorMessage(payload?.error)) {
-        if (isGameboost && !payload?.dealCompleted && hasGameboostOrderRelay()) {
+      const isV2ApiError = typeof payload?.error === "string" && /v2 API key/i.test(payload.error)
+      if ((!response.ok || payload?.error) && !isV2ApiError && isMarketplaceSessionErrorMessage(payload?.error)) {
+        if (isGameboost && !gameboostApiConfigured && !payload?.dealCompleted && hasGameboostOrderRelay()) {
           const relayed = await tryGameboostExtensionCompleteSale(
             proofImageUrl,
             Boolean(payload?.messageSent ?? playerokMessageSent),
@@ -316,8 +319,9 @@ export function ProofViewer({
       }
       let response = await sendFormData()
       let payload = await response.json().catch(() => ({}))
-      if ((!response.ok || payload?.error) && isMarketplaceSessionErrorMessage(payload?.error)) {
-        if (isGameboost && !payload?.dealCompleted && hasGameboostOrderRelay()) {
+      const isV2ApiError = typeof payload?.error === "string" && /v2 API key/i.test(payload.error)
+      if ((!response.ok || payload?.error) && !isV2ApiError && isMarketplaceSessionErrorMessage(payload?.error)) {
+        if (isGameboost && !gameboostApiConfigured && !payload?.dealCompleted && hasGameboostOrderRelay()) {
           const relayed = await tryGameboostExtensionCompleteSale(
             prepared,
             Boolean(payload?.messageSent ?? playerokMessageSent),

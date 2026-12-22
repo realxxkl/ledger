@@ -29,7 +29,18 @@ export async function getLedger() {
     db.select().from(feeConfig),
     presetRows.length === 0 ? db.select().from(presets) : Promise.resolve(presetRows),
     db.select({ orderId: epicOrderSessions.orderId, displayName: epicOrderSessions.displayName, accountId: epicOrderSessions.accountId, authLink: epicOrderSessions.authLink, authLinkExpiresAt: epicOrderSessions.authLinkExpiresAt, authUserCode: epicOrderSessions.authUserCode, authDeviceCode: epicOrderSessions.authDeviceCode, refreshToken: epicOrderSessions.refreshToken, accessToken: epicOrderSessions.accessToken, deviceAuthId: epicOrderSessions.deviceAuthId, deviceAuthSecret: epicOrderSessions.deviceAuthSecret, deviceAuthClient: epicOrderSessions.deviceAuthClient, updatedAt: epicOrderSessions.updatedAt, expiresAt: epicOrderSessions.expiresAt }).from(epicOrderSessions),
-    db.select().from(botSettings).where(eq(botSettings.id, 1)).limit(1),
+    db.select({
+      botQueueLocked: botSettings.botQueueLocked,
+      botLockReason: botSettings.botLockReason,
+      botLockErrorImageUrl: botSettings.botLockErrorImageUrl,
+      botLockOrderId: botSettings.botLockOrderId,
+      nextOrderSort: botSettings.nextOrderSort,
+      autoReceiptEnabled: botSettings.autoReceiptEnabled,
+      autoGreetingEnabled: botSettings.autoGreetingEnabled,
+      gameboostApiKeyHint: botSettings.gameboostApiKeyHint,
+      gameboostApiConfigured: botSettings.gameboostApiKeyEnc,
+      updatedAt: botSettings.updatedAt,
+    }).from(botSettings).where(eq(botSettings.id, 1)).limit(1),
     db.select({
       id: googleReceiptAccounts.id,
       email: googleReceiptAccounts.email,
@@ -78,6 +89,7 @@ export async function getLedger() {
       errorImageUrl: e.errorImageUrl || undefined,
       errorReason: e.errorReason || undefined,
       playerokMessageSent: Boolean(e.playerokMessageSent),
+      greetingMessageSent: Boolean(e.greetingMessageSent),
       playerokDealCompleted: Boolean(e.playerokDealCompleted),
       playerokDeliveryError: e.playerokDeliveryError || undefined,
       orderAmount: num(e.orderAmount),
@@ -124,16 +136,28 @@ export async function getLedger() {
       orderId: botSettingsRow?.botLockOrderId != null ? String(botSettingsRow.botLockOrderId) : null,
       updatedAt: botSettingsRow?.updatedAt?.toISOString() ?? null,
     },
-    settings: {
-      nextOrderSort: normalizeOrderSort(botSettingsRow?.nextOrderSort),
-      autoReceiptEnabled: botSettingsRow?.autoReceiptEnabled ?? true,
-      activeReceiptEmail: activeReceiptAccount?.email ?? null,
-      receiptAccounts: receiptAccountRows.map((a) => ({
-        id: String(a.id),
-        email: a.email,
-        isActive: Boolean(a.isActive),
-        updatedAt: a.updatedAt?.toISOString(),
-      })),
-    },
+    settings: (() => {
+      const hasDbGbKey = Boolean(botSettingsRow?.gameboostApiConfigured?.trim())
+      const hasEnvGbKey = Boolean(process.env.GAMEBOOST_API_KEY?.trim())
+      return {
+        nextOrderSort: normalizeOrderSort(botSettingsRow?.nextOrderSort),
+        autoReceiptEnabled: botSettingsRow?.autoReceiptEnabled ?? true,
+        autoGreetingEnabled: botSettingsRow?.autoGreetingEnabled ?? true,
+        activeReceiptEmail: activeReceiptAccount?.email ?? null,
+        receiptAccounts: receiptAccountRows.map((a) => ({
+          id: String(a.id),
+          email: a.email,
+          isActive: Boolean(a.isActive),
+          updatedAt: a.updatedAt?.toISOString(),
+        })),
+        gameboostApiConfigured: hasDbGbKey || hasEnvGbKey,
+        gameboostApiSource: (hasDbGbKey ? "settings" : hasEnvGbKey ? "env" : null) as "settings" | "env" | null,
+        gameboostApiKeyHint: hasDbGbKey
+          ? (botSettingsRow?.gameboostApiKeyHint ?? null)
+          : hasEnvGbKey
+            ? "Environment variable"
+            : null,
+      }
+    })(),
   }
 }

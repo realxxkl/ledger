@@ -22,7 +22,9 @@ import {
   normalizeGameboostOrderId,
   parseGameboostTimestamp,
 } from "@/lib/gameboost-order-utils"
-import { getLatestGameboostSession } from "@/lib/gameboost-session"
+import { getGameboostApiKey, type NormalizedGameboostV2Order } from "@/lib/gameboost-api"
+import { getLatestGameboostSession, type GameboostSessionRecord } from "@/lib/gameboost-session"
+import { maybeSendGameboostGreeting } from "@/lib/marketplace-greeting"
 import { sanitizePlatformChatId } from "@/lib/u7buy-order-utils"
 
 export const runtime = "nodejs"
@@ -62,6 +64,9 @@ const EXISTING_ENTRY_SELECTION = {
   originalCurrency: entries.originalCurrency,
   exchangeRate: entries.exchangeRate,
   playerokDealCompleted: entries.playerokDealCompleted,
+  playerokMessageSent: entries.playerokMessageSent,
+  playerokAuthMessageSent: entries.playerokAuthMessageSent,
+  greetingMessageSent: entries.greetingMessageSent,
 }
 
 export async function upsertSingleGameboostOrder(
@@ -69,9 +74,18 @@ export async function upsertSingleGameboostOrder(
   savedPresets: Array<{ name: string; cost: string }>,
   eurToUsdRate?: number | null,
   savedFees: PlatformFeeRow[] = [],
-): Promise<{ status: "created" | "updated" | "skipped"; externalOrderId?: string }> {
-  const rawId =
-    raw.id !== undefined && raw.id !== null
+  options?: {
+    v2Normalized?: NormalizedGameboostV2Order | null
+    skipAutoGreeting?: boolean
+    gbSession?: GameboostSessionRecord | null
+    apiKey?: string | null
+    autoGreetingEnabled?: boolean
+  },
+): Promise<{ status: "created" | "updated" | "skipped"; externalOrderId?: string; entryId?: number }> {
+  const v2 = options?.v2Normalized ?? null
+  const rawId = v2
+    ? v2.numericOrderId
+    : raw.id !== undefined && raw.id !== null
       ? String(raw.id)
       : raw.orderId !== undefined && raw.orderId !== null
         ? String(raw.orderId)
@@ -80,33 +94,46 @@ export async function upsertSingleGameboostOrder(
   if (!cleanId) return { status: "skipped" }
   const externalOrderId = formatGameboostExternalOrderId(cleanId)
 
-  const incomingTitle =
-    (typeof raw.title === "string" && raw.title.trim()) ||
-    (typeof raw.itemTitle === "string" && raw.itemTitle.trim()) ||
-    ""
+  const incomingTitle = v2
+    ? v2.title
+    : (typeof raw.title === "string" && raw.title.trim()) ||
+      (typeof raw.itemTitle === "string" && raw.itemTitle.trim()) ||
+      ""
   const buyerObj =
     raw.buyer && typeof raw.buyer === "object" ? (raw.buyer as Record<string, unknown>) : null
-  const buyerUsername =
-    (typeof buyerObj?.username === "string" && buyerObj.username.trim()) ||
-    (typeof raw.buyerUsername === "string" && raw.buyerUsername.trim()) ||
-    null
-  const buyerExternalId =
-    (buyerObj?.id !== undefined && buyerObj?.id !== null && String(buyerObj.id).trim()) ||
-    (typeof raw.buyerExternalId === "string" && raw.buyerExternalId.trim()) ||
-    null
-  const chatId = sanitizePlatformChatId(
-    raw.conversation_id !== undefined && raw.conversation_id !== null
-      ? String(raw.conversation_id)
-      : typeof raw.chatId === "string"
-        ? raw.chatId
-        : null,
-  )
-  const incomingStatus = typeof raw.status === "string" ? raw.status.trim() : null
-  const timestamp = parseGameboostTimestamp(raw.sold_at ?? raw.created_at ?? raw.timestamp)
-  const waitingSince = timestamp.toISOString()
-  const date = waitingSince.slice(0, 10)
+  const buyerUsername = v2
+    ? v2.buyerUsername
+    : (typeof buyerObj?.username === "string" && buyerObj.username.trim()) ||
+      (typeof raw.buyerUsername === "string" && raw.buyerUsername.trim()) ||
+      null
+  const buyerExternalId = v2
+    ? v2.buyerExternalId
+    : (buyerObj?.id !== undefined && buyerObj?.id !== null && String(buyerObj.id).trim()) ||
+      (typeof raw.buyerExternalId === "string" && raw.buyerExternalId.trim()) ||
+      null
+  const chatId = v2
+    ? v2.chatId
+    : sanitizePlatformChatId(
+        raw.conversation_id !== undefined && raw.conversation_id !== null
+          ? String(raw.conversation_id)
+          : typeof raw.chatId === "string"
+            ? raw.chatId
+            : null,
+      )
+  const incomingStatus = v2
+    ? v2.statusRaw
+    : typeof raw.status === "string"
+      ? raw.status.trim()
+      : null
+  const timestamp = v2
+    ? null
+    : parseGameboostTimestamp(raw.sold_at ?? raw.created_at ?? raw.timestamp)
+  const waitingSince = v2 ? v2.waitingSince : timestamp!.toISOString()
+  const date = v2 ? v2.date : waitingSince.slice(0, 10)
 
-  const financials = extractGameboostOrderFinancials(raw, eurToUsdRate)
+  const financials = v2
+    ? { amountUsd: v2.amountUsd, feeUsd: 0, feePercent: 0, currency: v2.currency }
+    : extractGameboostOrderFinancials(raw, eurToUsdRate)
   const resolvedFee = resolveOrderPlatformFee("gameboost", financials.amountUsd, savedFees, financials)
 
   const existingRows = await db
@@ -133,10 +160,31 @@ export async function upsertSingleGameboostOrder(
       incomingWaitingSince: waitingSince,
       incomingCurrency: financials.currency,
       incomingStatus,
+      preserveExistingAmount: Boolean(v2?.amountIsGrossOnly),
       savedPresets,
     })
     await db.update(entries).set(updates).where(eq(entries.id, existing.id))
-    return { status: "updated", externalOrderId }
+    if (!options?.skipAutoGreeting) {
+      await maybeSendGameboostGreeting({
+        entryId: existing.id,
+        numericOrderId: cleanId,
+        chatId: updates.chatId ?? existing.chatId ?? chatId,
+        orderStatus: updates.orderStatus ?? existing.orderStatus,
+        statusRaw: incomingStatus,
+        waitingSince: updates.waitingSince ?? existing.waitingSince ?? waitingSince,
+        date: updates.date ?? existing.date ?? date,
+        buyerExternalId: updates.buyerExternalId ?? existing.buyerExternalId ?? buyerExternalId,
+        sellerId: v2?.sellerId ?? null,
+        greetingMessageSent: existing.greetingMessageSent,
+        playerokAuthMessageSent: existing.playerokAuthMessageSent,
+        playerokMessageSent: existing.playerokMessageSent,
+        playerokDealCompleted: existing.playerokDealCompleted,
+        gbSession: options?.gbSession,
+        apiKey: options?.apiKey,
+        autoGreetingEnabled: options?.autoGreetingEnabled,
+      }).catch(() => {})
+    }
+    return { status: "updated", externalOrderId, entryId: existing.id }
   }
 
   const normalizedTitle = !isPlaceholderGameboostTitle(incomingTitle)
@@ -152,37 +200,61 @@ export async function upsertSingleGameboostOrder(
   const feeStr = resolvedFee.feeUsd.toFixed(2)
   const isCompleted = isFulfilledOrCompletedStatus(statusInfo.ledgerStatus)
 
-  await db.insert(entries).values({
-    service: normalizedTitle,
-    platform: GAMEBOOST_PLATFORM,
-    source: GAMEBOOST_SOURCE,
-    date,
-    waitingSince,
-    earned: statusInfo.isRefunded ? "0" : isCompleted ? amountStr : "0",
-    feePercent: String(resolvedFee.feePercent),
-    feeAmt: statusInfo.isRefunded ? "0" : isCompleted ? feeStr : "0",
-    paid: statusInfo.isRefunded ? "0" : isCompleted ? costStr : "0",
-    profit: statusInfo.isRefunded
-      ? "0"
-      : isCompleted
-        ? (financials.amountUsd - costNum - resolvedFee.feeUsd).toFixed(2)
-        : "0",
-    orderAmount: amountStr,
-    orderCost: costStr,
-    orderFee: feeStr,
-    originalCurrency: financials.currency,
-    exchangeRate: "1",
-    orderStatus: statusInfo.ledgerStatus,
-    externalOrderId,
-    u7buyOrderId: externalOrderId,
-    buyerUsername: buyerUsername || null,
-    buyerExternalId: buyerExternalId || null,
-    chatId,
-    vbucksAmount: parseVbucksAmount(normalizedTitle),
-    playerokDealCompleted: statusInfo.isCompletedOnGameboost,
-  })
+  const [inserted] = await db
+    .insert(entries)
+    .values({
+      service: normalizedTitle,
+      platform: GAMEBOOST_PLATFORM,
+      source: GAMEBOOST_SOURCE,
+      date,
+      waitingSince,
+      earned: statusInfo.isRefunded ? "0" : isCompleted ? amountStr : "0",
+      feePercent: String(resolvedFee.feePercent),
+      feeAmt: statusInfo.isRefunded ? "0" : isCompleted ? feeStr : "0",
+      paid: statusInfo.isRefunded ? "0" : isCompleted ? costStr : "0",
+      profit: statusInfo.isRefunded
+        ? "0"
+        : isCompleted
+          ? (financials.amountUsd - costNum - resolvedFee.feeUsd).toFixed(2)
+          : "0",
+      orderAmount: amountStr,
+      orderCost: costStr,
+      orderFee: feeStr,
+      originalCurrency: financials.currency,
+      exchangeRate: "1",
+      orderStatus: statusInfo.ledgerStatus,
+      externalOrderId,
+      u7buyOrderId: externalOrderId,
+      buyerUsername: buyerUsername || null,
+      buyerExternalId: buyerExternalId || null,
+      chatId,
+      vbucksAmount: parseVbucksAmount(normalizedTitle),
+      playerokDealCompleted: statusInfo.isCompletedOnGameboost,
+    })
+    .returning({ id: entries.id })
 
-  return { status: "created", externalOrderId }
+  if (inserted?.id && !options?.skipAutoGreeting) {
+    await maybeSendGameboostGreeting({
+      entryId: inserted.id,
+      numericOrderId: cleanId,
+      chatId,
+      orderStatus: statusInfo.ledgerStatus,
+      statusRaw: incomingStatus,
+      waitingSince,
+      date,
+      buyerExternalId,
+      sellerId: v2?.sellerId ?? null,
+      greetingMessageSent: false,
+      playerokAuthMessageSent: false,
+      playerokMessageSent: false,
+      playerokDealCompleted: statusInfo.isCompletedOnGameboost,
+      gbSession: options?.gbSession,
+      apiKey: options?.apiKey,
+      autoGreetingEnabled: options?.autoGreetingEnabled,
+    }).catch(() => {})
+  }
+
+  return { status: "created", externalOrderId, entryId: inserted?.id }
 }
 
 export async function POST(request: NextRequest) {
@@ -210,10 +282,11 @@ export async function POST(request: NextRequest) {
     }
 
     await ensureOrderTrackingSchema()
-    const [savedPresets, savedFees, gbSession] = await Promise.all([
+    const [savedPresets, savedFees, gbSession, apiKeyInfo] = await Promise.all([
       db.select({ name: presets.name, cost: presets.cost }).from(presets),
       db.select().from(feeConfig),
       getLatestGameboostSession(),
+      getGameboostApiKey(),
     ])
     const bodyRate = Number(body.eurToUsdRate)
     const eurToUsdRate =
@@ -230,7 +303,10 @@ export async function POST(request: NextRequest) {
     let updated = 0
     let skipped = 0
     for (const item of items.slice(0, 100)) {
-      const res = await upsertSingleGameboostOrder(item, savedPresets, eurToUsdRate, savedFees)
+      const res = await upsertSingleGameboostOrder(item, savedPresets, eurToUsdRate, savedFees, {
+        gbSession,
+        apiKey: apiKeyInfo?.key ?? null,
+      })
       if (res.status === "created") created += 1
       else if (res.status === "updated") updated += 1
       else skipped += 1

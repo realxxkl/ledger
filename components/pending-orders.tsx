@@ -600,7 +600,7 @@ export function PendingOrders({
     setServerSyncError("")
     try {
       let extErr: string | undefined
-      if (hasGameboostOrderRelay()) {
+      if (!settings?.gameboostApiConfigured && hasGameboostOrderRelay()) {
         const extRes = await requestGameboostOrdersSync()
         if (extRes.ok && Array.isArray(extRes.orders)) {
           const relayRes = await fetch("/api/gameboost/sync-orders", {
@@ -1209,9 +1209,10 @@ export function PendingOrders({
             : result?.playerok) as
           | { attempted?: boolean; messageSent?: boolean; dealCompleted?: boolean; error?: string | null }
           | undefined
-        if (pk?.attempted && pk?.error && isMarketplaceSessionErrorMessage(pk.error)) {
+        const isV2ApiError = typeof pk?.error === "string" && /v2 API key/i.test(pk.error)
+        if (pk?.attempted && pk?.error && !isV2ApiError && isMarketplaceSessionErrorMessage(pk.error)) {
           const allowWithoutImage = !(completion?.proofFile || result?.proofImageUrl || order.proofImageUrl)
-          if (isGb && !pk.dealCompleted && hasGameboostOrderRelay() && order.u7buyOrderId) {
+          if (isGb && !settings?.gameboostApiConfigured && !pk.dealCompleted && hasGameboostOrderRelay() && order.u7buyOrderId) {
             let proofBlob: Blob | null = completion?.proofFile ?? null
             if (!proofBlob) {
               const proofUrl = result?.proofImageUrl || order.proofImageUrl
@@ -2092,6 +2093,7 @@ export function PendingOrders({
                       proofImageUrl={order.proofImageUrl}
                       receiptImageUrl={order.receiptImageUrl}
                       hasActiveReceiptAccount={Boolean(settings?.activeReceiptEmail)}
+                      gameboostApiConfigured={Boolean(settings?.gameboostApiConfigured)}
                       orderLabel={order.u7buyOrderId || order.id}
                       externalOrderId={order.u7buyOrderId}
                       vbucksAfter={order.vbucksAfter}
@@ -2124,6 +2126,7 @@ export function PendingOrders({
         existingReceiptUrl={completionConfirmOrder?.receiptImageUrl}
         autoReceiptEnabled={settings?.autoReceiptEnabled}
         activeReceiptEmail={settings?.activeReceiptEmail ?? null}
+        gameboostApiConfigured={Boolean(settings?.gameboostApiConfigured)}
         submitting={Boolean(completionConfirmOrder && updatingOrderId === completionConfirmOrder.id)}
         submitError={completionConfirmOrder ? error : ""}
         onCancel={() => {

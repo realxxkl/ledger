@@ -419,8 +419,8 @@ export async function gameboostInertiaGet<T = Record<string, unknown>>(
       status: response.status,
       props: null,
       error: isCloudflare
-        ? "GameBoost blocked server request via Cloudflare (403). Reload the Chrome extension (v1.2.2+) and keep partner.gameboost.com open, then retry."
-        : `GameBoost blocked or unauthorized (${response.status}). Sync GameBoost in the extension and retry.`,
+        ? "GameBoost blocked server request via Cloudflare (403). Add your GameBoost v2 API key in Settings (recommended) or keep partner.gameboost.com open with the extension."
+        : `GameBoost blocked or unauthorized (${response.status}). Check your GameBoost v2 API key in Settings or sync in the extension.`,
       authError: true,
     }
   }
@@ -673,8 +673,8 @@ export async function gameboostApiMutate<T = Record<string, unknown>>(
         response.status === 419
           ? "GameBoost CSRF/XSRF token expired (419). Sync GameBoost in the extension and retry."
           : isCloudflare
-            ? "GameBoost blocked server request via Cloudflare (403). Reload the Chrome extension (v1.2.2+) and keep partner.gameboost.com open, then retry."
-            : `GameBoost session blocked or unauthorized (${response.status}). Sync GameBoost in the extension and retry.`,
+            ? "GameBoost blocked server request via Cloudflare (403). Add your GameBoost v2 API key in Settings (recommended) or keep partner.gameboost.com open with the extension."
+            : `GameBoost session blocked or unauthorized (${response.status}). Check your GameBoost v2 API key in Settings or sync in the extension.`,
       authError: true,
     }
   }

@@ -123,6 +123,8 @@ export function extractGameboostOrderFinancials(
   const baseEarnings = readGameboostMoneyValue(order.seller_earnings)
   const displayPrice = readGameboostMoneyValue(order.display_price)
   const basePrice = readGameboostMoneyValue(order.price)
+  const explicitUsd = Number(order.price_usd)
+  const explicitEur = Number(order.price_eur)
 
   let chosen = displayEarnings.value
   let currency = displayEarnings.currency || "USD"
@@ -149,6 +151,21 @@ export function extractGameboostOrderFinancials(
     } else {
       chosen = basePrice.value
       currency = basePrice.currency || "USD"
+    }
+  }
+
+  if (chosen <= 0 && Number.isFinite(explicitUsd) && explicitUsd > 0) {
+    chosen = explicitUsd
+    currency = "USD"
+  }
+
+  if (chosen <= 0 && Number.isFinite(explicitEur) && explicitEur > 0) {
+    if (rate !== 1) {
+      chosen = explicitEur * rate
+      currency = "USD"
+    } else {
+      chosen = explicitEur
+      currency = "EUR"
     }
   }
 
@@ -216,6 +233,7 @@ export function mergeGameboostOrderUpdate(params: {
   incomingWaitingSince?: string | null
   incomingCurrency?: string | null
   incomingStatus?: string | null
+  preserveExistingAmount?: boolean
   savedPresets: Array<{ name: string; cost: string }>
 }): {
   updates: Partial<typeof entries.$inferInsert>
@@ -270,18 +288,26 @@ export function mergeGameboostOrderUpdate(params: {
   const existingOrderAmount = numOrZero(existing.orderAmount)
   const existingOrderCost = numOrZero(existing.orderCost)
   const existingOrderFee = numOrZero(existing.orderFee)
+  const shouldPreserveAmount = Boolean(params.preserveExistingAmount) && existingOrderAmount > 0
   const incomingAmountValid = Number.isFinite(params.incomingAmountUsd) && params.incomingAmountUsd > 0
   const incomingFeeValid =
     params.incomingFeeUsd !== undefined && Number.isFinite(params.incomingFeeUsd) && params.incomingFeeUsd >= 0
 
-  const resolvedOrderAmountNum = incomingAmountValid
-    ? params.incomingAmountUsd
-    : existingOrderAmount > 0
-      ? existingOrderAmount
-      : 0
+  const resolvedOrderAmountNum = shouldPreserveAmount
+    ? existingOrderAmount
+    : incomingAmountValid
+      ? params.incomingAmountUsd
+      : existingOrderAmount > 0
+        ? existingOrderAmount
+        : 0
   const resolvedOrderCostNum = existingOrderCost > 0 ? existingOrderCost : presetCostNum
-  const resolvedOrderFeeNum =
-    incomingFeeValid && (incomingAmountValid || params.incomingFeeUsd! > 0 || existingOrderFee === 0)
+  const resolvedOrderFeeNum = shouldPreserveAmount
+    ? existingOrderFee > 0
+      ? existingOrderFee
+      : incomingFeeValid
+        ? params.incomingFeeUsd!
+        : 0
+    : incomingFeeValid && (incomingAmountValid || params.incomingFeeUsd! > 0 || existingOrderFee === 0)
       ? params.incomingFeeUsd!
       : existingOrderFee
 
