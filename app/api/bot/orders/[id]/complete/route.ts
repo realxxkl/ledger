@@ -13,6 +13,8 @@ import {
 import { fulfillOrderOnPlayerok } from "@/lib/playerok-fulfillment"
 import { fulfillOrderOnU7buy } from "@/lib/u7buy-fulfillment"
 import { isU7buyOrderRecord } from "@/lib/u7buy-order-utils"
+import { fulfillOrderOnGameboost } from "@/lib/gameboost-fulfillment"
+import { isGameboostOrderRecord } from "@/lib/gameboost-order-utils"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -205,17 +207,24 @@ export async function POST(
       .where(eq(entries.id, orderId))
 
     const isU7 = isU7buyOrderRecord(existing.source, existing.platform)
-    const playerok = isU7
-      ? await fulfillOrderOnU7buy({
+    const isGb = isGameboostOrderRecord(existing.source, existing.platform)
+    const playerok = isGb
+      ? await fulfillOrderOnGameboost({
           orderId,
           imageBuffer: decodedImage.buffer,
           mimeType: decodedImage.mimeType,
         })
-      : await fulfillOrderOnPlayerok({
-          orderId,
-          imageBuffer: decodedImage.buffer,
-          mimeType: decodedImage.mimeType,
-        })
+      : isU7
+        ? await fulfillOrderOnU7buy({
+            orderId,
+            imageBuffer: decodedImage.buffer,
+            mimeType: decodedImage.mimeType,
+          })
+        : await fulfillOrderOnPlayerok({
+            orderId,
+            imageBuffer: decodedImage.buffer,
+            mimeType: decodedImage.mimeType,
+          })
 
     return NextResponse.json({
       ok: true,
@@ -225,6 +234,7 @@ export async function POST(
       final_vbucks_balance: balanceResult.value,
       playerok,
       ...(isU7 ? { u7buy: playerok } : {}),
+      ...(isGb ? { gameboost: playerok } : {}),
     })
   } catch (err) {
     console.error("[Bot] POST /api/bot/orders/[id]/complete failed:", err)

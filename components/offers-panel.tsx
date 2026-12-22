@@ -7,6 +7,7 @@ import {
   requestExtensionCookieSync,
 } from "@/lib/playerok-extension-bridge"
 import { U7buyOffersPanel } from "@/components/u7buy-offers-panel"
+import { GameboostOffersPanel } from "@/components/gameboost-offers-panel"
 
 function rubPrice(n: number) {
   return n.toLocaleString("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 0 })
@@ -150,7 +151,7 @@ function offerStatusTone(status: string) {
 }
 
 export function OffersPanel() {
-  const [activePlatform, setActivePlatform] = useState<"playerok" | "u7buy">("playerok")
+  const [activePlatform, setActivePlatform] = useState<"playerok" | "u7buy" | "gameboost">("playerok")
   const [offers, setOffers] = useState<Offer[]>([])
   const [search, setSearch] = useState("")
   const [visibility, setVisibility] = useState<"all" | "active" | "archived">("active")
@@ -638,6 +639,7 @@ export function OffersPanel() {
           [
             { id: "playerok", label: "PlayerOK" },
             { id: "u7buy", label: "U7BUY" },
+            { id: "gameboost", label: "GameBoost" },
           ] as const
         ).map((tab) => (
           <button
@@ -656,6 +658,8 @@ export function OffersPanel() {
       </div>
       {activePlatform === "u7buy" ? (
         <U7buyOffersPanel />
+      ) : activePlatform === "gameboost" ? (
+        <GameboostOffersPanel />
       ) : (
         <>
       <header className="flex flex-col gap-3 border-b-2 border-border px-5 py-4 sm:flex-row sm:items-center sm:justify-between">

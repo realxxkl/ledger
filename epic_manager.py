@@ -122,6 +122,15 @@ U7BUY_MESSAGE_TRANSLATIONS = {
     MSG_RESENT_2FA: MSG_RESENT_2FA_EN,
 }
 
+
+def normalize_platform(raw):
+    p = str(raw or "").strip().lower()
+    if p in ("u7buy", "u7"):
+        return "u7buy"
+    if p in ("gameboost", "gb"):
+        return "gameboost"
+    return "playerok"
+
 ACTIVE_AUTO_STATES = {
     "STARTING",
     "ENTERING_EMAIL",
@@ -3222,7 +3231,7 @@ class EpicManagerApp:
                 "deal_id": session.get("deal_id"),
                 "chat_id": session.get("chat_id"),
                 "ledger_order_id": session.get("ledger_order_id"),
-                "platform": session.get("platform") or "playerok",
+                "platform": normalize_platform(session.get("platform")),
                 "state": session.get("state"),
                 "created_at_ms": session.get("created_at_ms"),
             }
@@ -4051,7 +4060,7 @@ class EpicManagerApp:
     ):
         t = LEDGER_THEME
         fnt = getattr(self, "ui_font", "Consolas")
-        norm_platform = "u7buy" if str(platform or "").strip().lower() == "u7buy" else "playerok"
+        norm_platform = normalize_platform(platform)
         base_label, color = STATE_LABELS.get(initial_state, (initial_state, t["muted"]))
 
         row = tk.Frame(
@@ -4069,7 +4078,13 @@ class EpicManagerApp:
         info_col = tk.Frame(row, bg=t["card"], pady=6)
         info_col.pack(side="left", padx=10, fill="x", expand=True)
 
-        display_name = f"[U7] {buyer_username or buyer_name}" if norm_platform == "u7buy" else f"{buyer_username or buyer_name}"
+        raw_display = buyer_username or buyer_name
+        if norm_platform == "gameboost":
+            display_name = f"[GB] {raw_display}"
+        elif norm_platform == "u7buy":
+            display_name = f"[U7] {raw_display}"
+        else:
+            display_name = f"{raw_display}"
         tk.Label(
             info_col,
             text=display_name,
@@ -4462,7 +4477,7 @@ class EpicManagerApp:
                                     ledger_order_id=meta.get("ledger_order_id"),
                                     recovered=True,
                                     created_at_ms=meta.get("created_at_ms"),
-                                    platform=meta.get("platform") or "playerok",
+                                    platform=normalize_platform(meta.get("platform")),
                                 )
             except Exception:
                 pass
@@ -4682,7 +4697,7 @@ class EpicManagerApp:
                     "state": state,
                     "chatId": s.get("chat_id"),
                     "dealId": s.get("deal_id"),
-                    "platform": s.get("platform") or "playerok",
+                    "platform": normalize_platform(s.get("platform")),
                 }
             )
             if s.get("chat_id") and state in WATCHABLE_STATES:
@@ -4691,7 +4706,7 @@ class EpicManagerApp:
                         "chatId": s.get("chat_id"),
                         "buyer": s.get("buyer_username") or s.get("buyer_key"),
                         "dealId": s.get("deal_id"),
-                        "platform": s.get("platform") or "playerok",
+                        "platform": normalize_platform(s.get("platform")),
                         "state": state,
                         "isWaiting": state in WAIT_POLL_STATES,
                         "waitingSinceMs": s.get("wait_started_at_ms") or 0,
@@ -4705,7 +4720,7 @@ class EpicManagerApp:
                     "chatId": m["chatId"],
                     "buyerUsername": m["buyerUsername"],
                     "text": m["text"],
-                    "platform": m.get("platform") or "playerok",
+                    "platform": normalize_platform(m.get("platform")),
                 }
                 for m in self.extension_outbox
                 if m.get("state", "pending") == "pending"
@@ -4797,7 +4812,7 @@ class EpicManagerApp:
         raw_buyer = str(payload.get("buyerUsername") or payload.get("buyer") or "").strip()
         chat_id = str(payload.get("chatId") or "").strip() or None
         deal_id = str(payload.get("dealId") or "").strip() or None
-        platform = "u7buy" if str(payload.get("platform") or "").strip().lower() == "u7buy" else "playerok"
+        platform = normalize_platform(payload.get("platform"))
         if not raw_buyer and not chat_id:
             return {"ok": False, "error": "Buyer username or chat ID is required."}
 
@@ -4839,7 +4854,7 @@ class EpicManagerApp:
                         existing["deal_id"] = deal_id
                     if raw_buyer:
                         existing["buyer_username"] = raw_buyer
-                    if platform == "u7buy" or not existing.get("platform"):
+                    if platform in ("u7buy", "gameboost") or not existing.get("platform"):
                         existing["platform"] = platform
                     existing["cred_queue"].add_initial_data(
                         checkout_combos=checkout_combos,
@@ -5131,7 +5146,7 @@ class EpicManagerApp:
                 item = {
                     "key": buyer_key,
                     "buyerUsername": buyer_username,
-                    "platform": session.get("platform") or "playerok",
+                    "platform": normalize_platform(session.get("platform")),
                 }
                 if order_id:
                     item["orderId"] = order_id
@@ -5293,7 +5308,7 @@ class EpicManagerApp:
         return status, data
 
     def localize_message_for_session(self, session, text):
-        if session and str(session.get("platform") or "").strip().lower() == "u7buy":
+        if session and normalize_platform(session.get("platform")) in ("u7buy", "gameboost"):
             return U7BUY_MESSAGE_TRANSLATIONS.get(text, text)
         return text
 
@@ -5352,11 +5367,13 @@ class EpicManagerApp:
         elif delay_sec > 0:
             time.sleep(delay_sec)
 
-        messages_endpoint = (
-            "/api/u7buy/messages"
-            if str(platform or "").strip().lower() == "u7buy"
-            else "/api/playerok/messages"
-        )
+        norm_plat = normalize_platform(platform)
+        if norm_plat == "gameboost":
+            messages_endpoint = "/api/gameboost/messages"
+        elif norm_plat == "u7buy":
+            messages_endpoint = "/api/u7buy/messages"
+        else:
+            messages_endpoint = "/api/playerok/messages"
         status_code, data = self._ledger_post(
             messages_endpoint,
             {"recipients": [recipient], "messageText": text},
@@ -5372,7 +5389,7 @@ class EpicManagerApp:
         buyer_username = session.get("buyer_username") or session.get("buyer_key")
         chat_id = session.get("chat_id")
         deal_id = session.get("deal_id")
-        platform = "u7buy" if str(session.get("platform") or "").strip().lower() == "u7buy" else "playerok"
+        platform = normalize_platform(session.get("platform"))
         if not chat_id and not buyer_username:
             return False
 
@@ -6010,7 +6027,7 @@ class EpicManagerApp:
                     "externalOrderId": session.get("deal_id"),
                     "chatId": session.get("chat_id"),
                     "buyerUsername": session.get("buyer_username"),
-                    "platform": session.get("platform") or "playerok",
+                    "platform": normalize_platform(session.get("platform")),
                 },
             )
             if status_code not in (0, 404, 500, 502, 503, 504) or attempt >= gen_attempts - 1:

@@ -6,6 +6,7 @@ import { prepareProofFile } from "@/components/confirm-order-completion-dialog"
 import {
   isMarketplaceSessionErrorMessage,
   requestExtensionCookieSync,
+  requestGameboostSessionSync,
   requestU7buySessionSync,
 } from "@/lib/playerok-extension-bridge"
 
@@ -55,24 +56,31 @@ export function ProofViewer({
   vbucksAfter?: number
   orderId?: string
   isPlayerokOrder?: boolean
-  marketplace?: "playerok" | "u7buy" | null
+  marketplace?: "playerok" | "u7buy" | "gameboost" | null
   playerokMessageSent?: boolean
   playerokDealCompleted?: boolean
   playerokDeliveryError?: string
   onChange?: () => void | Promise<unknown>
 }) {
-  const effectiveMarketplace: "playerok" | "u7buy" | null =
+  const effectiveMarketplace: "playerok" | "u7buy" | "gameboost" | null =
     marketplace ?? (isPlayerokOrder ? "playerok" : null)
   const hasMarketplace = effectiveMarketplace !== null
   const isU7buy = effectiveMarketplace === "u7buy"
-  const marketplaceLabel = isU7buy ? "U7BUY" : "PlayerOK"
+  const isGameboost = effectiveMarketplace === "gameboost"
+  const marketplaceLabel = isGameboost ? "GameBoost" : isU7buy ? "U7BUY" : "PlayerOK"
   const deliverEndpoint = orderId
-    ? isU7buy
-      ? `/api/orders/${orderId}/u7buy-deliver`
-      : `/api/orders/${orderId}/playerok-deliver`
+    ? isGameboost
+      ? `/api/orders/${orderId}/gameboost-deliver`
+      : isU7buy
+        ? `/api/orders/${orderId}/u7buy-deliver`
+        : `/api/orders/${orderId}/playerok-deliver`
     : ""
   const syncSessionForMarketplace = () =>
-    isU7buy ? requestU7buySessionSync() : requestExtensionCookieSync({ refreshFirst: true })
+    isGameboost
+      ? requestGameboostSessionSync()
+      : isU7buy
+        ? requestU7buySessionSync()
+        : requestExtensionCookieSync({ refreshFirst: true })
   const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "error">("idle")
   const [copyError, setCopyError] = useState("")
   const [sendingToPlayerok, setSendingToPlayerok] = useState(false)

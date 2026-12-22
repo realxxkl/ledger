@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Playerok & U7BUY Ledger & Auth Bridge",
-  "version": "1.1.0",
-  "description": "Syncs Playerok & U7BUY offers and orders with the Ledger, runs Epic Auth, and sends reviewed buyer messages.",
+  "name": "Playerok, U7BUY & GameBoost Ledger Bridge",
+  "version": "1.2.0",
+  "description": "Syncs Playerok, U7BUY & GameBoost offers and orders with the Ledger, runs Epic Auth, and sends reviewed buyer messages.",
   "permissions": [
     "storage",
     "scripting",
@@ -12,6 +12,7 @@
   "host_permissions": [
     "*://*.playerok.com/*",
     "*://*.u7buy.com/*",
+    "*://*.gameboost.com/*",
     "https://api.talkjs.com/*",
     "https://app.talkjs.com/*",
     "http://localhost/*",
@@ -43,6 +44,18 @@
     {
       "matches": ["*://*.u7buy.com/*"],
       "js": ["u7buy-bridge.js"],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    },
+    {
+      "matches": ["*://partner.gameboost.com/*"],
+      "js": ["gameboost-injected.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["*://partner.gameboost.com/*"],
+      "js": ["gameboost-bridge.js"],
       "run_at": "document_start",
       "world": "ISOLATED"
     },

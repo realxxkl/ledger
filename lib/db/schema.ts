@@ -193,6 +193,20 @@ export const u7buySession = pgTable("u7buy_session", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
+export const gameboostSession = pgTable("gameboost_session", {
+  id: serial("id").primaryKey(),
+  cookies: text("cookies").notNull(),
+  inertiaVersion: text("inertia_version"),
+  sellerId: text("seller_id"),
+  sellerUsername: text("seller_username"),
+  sellerChatUid: text("seller_chat_uid"),
+  talkjsToken: text("talkjs_token"),
+  talkjsTokenExp: numeric("talkjs_token_exp"),
+  eurToUsdRate: numeric("eur_to_usd_rate"),
+  userAgent: text("user_agent"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
 export const botSettings = pgTable("bot_settings", {
   id: integer("id").primaryKey().default(1),
   botQueueLocked: boolean("bot_queue_locked").notNull().default(false),

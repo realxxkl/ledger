@@ -18,6 +18,7 @@ import {
 import {
   isMarketplaceSessionErrorMessage,
   requestExtensionCookieSync,
+  requestGameboostSessionSync,
   requestU7buySessionSync,
 } from "@/lib/playerok-extension-bridge"
 
@@ -138,14 +139,20 @@ export function OrderDetail({ orderId }: { orderId: string }) {
 
   async function handleSyncFromPlayerok() {
     if (!order || syncingOrder) return
+    const isGb =
+      order.source?.trim().toLowerCase() === "gameboost" ||
+      order.platform?.trim().toLowerCase() === "gameboost" ||
+      order.platform?.trim().toLowerCase() === "gb"
     const isU7 =
       order.source?.trim().toLowerCase() === "u7buy" ||
       order.platform?.trim().toLowerCase() === "u7buy" ||
       order.platform?.trim().toLowerCase() === "u7"
-    const endpoint = isU7
-      ? `/api/orders/${order.id}/u7buy-sync`
-      : `/api/orders/${order.id}/playerok-sync`
-    const label = isU7 ? "U7BUY" : "PlayerOK"
+    const endpoint = isGb
+      ? `/api/orders/${order.id}/gameboost-sync`
+      : isU7
+        ? `/api/orders/${order.id}/u7buy-sync`
+        : `/api/orders/${order.id}/playerok-sync`
+    const label = isGb ? "GameBoost" : isU7 ? "U7BUY" : "PlayerOK"
 
     setSyncingOrder(true)
     setSyncNotice("")
@@ -154,9 +161,11 @@ export function OrderDetail({ orderId }: { orderId: string }) {
       let response = await fetch(endpoint, { method: "POST" })
       let payload = await response.json().catch(() => ({}))
       if ((!response.ok || !payload?.ok) && isMarketplaceSessionErrorMessage(payload?.error)) {
-        const synced = isU7
-          ? await requestU7buySessionSync()
-          : await requestExtensionCookieSync({ refreshFirst: true })
+        const synced = isGb
+          ? await requestGameboostSessionSync()
+          : isU7
+            ? await requestU7buySessionSync()
+            : await requestExtensionCookieSync({ refreshFirst: true })
         if (synced.ok) {
           response = await fetch(endpoint, { method: "POST" })
           payload = await response.json().catch(() => ({}))
@@ -182,6 +191,10 @@ export function OrderDetail({ orderId }: { orderId: string }) {
     </section>
   )
 
+  const isGameboostOrder =
+    order.source?.trim().toLowerCase() === "gameboost" ||
+    order.platform?.trim().toLowerCase() === "gameboost" ||
+    order.platform?.trim().toLowerCase() === "gb"
   const isU7buyOrder =
     order.source?.trim().toLowerCase() === "u7buy" ||
     order.platform?.trim().toLowerCase() === "u7buy" ||
@@ -194,8 +207,12 @@ export function OrderDetail({ orderId }: { orderId: string }) {
     order.u7buyOrderId && isU7buyOrder
       ? `https://www.u7buy.com/member/sold-order/details?orderId=${encodeURIComponent(order.u7buyOrderId.replace(/^u7s/i, ""))}`
       : null
-  const externalDealUrl = u7buyDealUrl || playerokDealUrl
-  const externalLabel = u7buyDealUrl ? "U7BUY" : "PlayerOK"
+  const gameboostDealUrl =
+    order.u7buyOrderId && isGameboostOrder
+      ? `https://partner.gameboost.com/currencies/orders/${encodeURIComponent(order.u7buyOrderId.replace(/^gb:/i, "").replace(/^#/, ""))}`
+      : null
+  const externalDealUrl = gameboostDealUrl || u7buyDealUrl || playerokDealUrl
+  const externalLabel = gameboostDealUrl ? "GameBoost" : u7buyDealUrl ? "U7BUY" : "PlayerOK"
   const isPlayerokCorrupted = Boolean(
     playerokDealUrl &&
       (!order.service?.trim() ||

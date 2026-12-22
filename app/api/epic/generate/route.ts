@@ -10,6 +10,10 @@ import {
   normalizeU7buyOrderId,
   sanitizePlatformChatId,
 } from "@/lib/u7buy-order-utils"
+import {
+  formatGameboostExternalOrderId,
+  normalizeGameboostOrderId,
+} from "@/lib/gameboost-order-utils"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -30,6 +34,13 @@ async function resolveLedgerOrderId(body: Record<string, unknown>): Promise<numb
       : typeof body.dealId === "string" && body.dealId.trim()
         ? body.dealId.trim()
         : null
+  const requestedPlatform =
+    typeof body.platform === "string" ? body.platform.trim().toLowerCase() : ""
+  const normalizedGbId =
+    rawExternalOrderId &&
+    (requestedPlatform === "gameboost" || /^gb:/i.test(rawExternalOrderId))
+      ? formatGameboostExternalOrderId(normalizeGameboostOrderId(rawExternalOrderId))
+      : ""
   const normalizedU7Id = rawExternalOrderId ? normalizeU7buyOrderId(rawExternalOrderId) : null
   const externalOrderId = rawExternalOrderId
 
@@ -38,11 +49,11 @@ async function resolveLedgerOrderId(body: Record<string, unknown>): Promise<numb
       .select({ id: entries.id })
       .from(entries)
       .where(
-        sql`LOWER(${entries.externalOrderId}) = LOWER(${externalOrderId}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${externalOrderId}) OR (${normalizedU7Id || ""} <> '' AND (LOWER(${entries.externalOrderId}) = LOWER(${normalizedU7Id || ""}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${normalizedU7Id || ""})))`,
+        sql`LOWER(${entries.externalOrderId}) = LOWER(${externalOrderId}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${externalOrderId}) OR (${normalizedGbId} <> '' AND (LOWER(${entries.externalOrderId}) = LOWER(${normalizedGbId}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${normalizedGbId}))) OR (${normalizedU7Id || ""} <> '' AND (LOWER(${entries.externalOrderId}) = LOWER(${normalizedU7Id || ""}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${normalizedU7Id || ""})))`,
       )
       .orderBy(
         desc(
-          sql`CASE WHEN LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${externalOrderId}) THEN 1 ELSE 0 END`,
+          sql`CASE WHEN LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${externalOrderId}) THEN 2 WHEN (${normalizedGbId} <> '' AND LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${normalizedGbId})) THEN 1 ELSE 0 END`,
         ),
         desc(entries.createdAt),
       )
@@ -71,20 +82,22 @@ async function resolveLedgerOrderId(body: Record<string, unknown>): Promise<numb
     typeof body.buyerUsername === "string" && body.buyerUsername.trim()
       ? body.buyerUsername.trim()
       : null
-  const requestedPlatform =
-    typeof body.platform === "string" ? body.platform.trim().toLowerCase() : ""
   if (buyerUsername) {
     const platformFilter =
-      requestedPlatform === "u7buy"
-        ? or(eq(entries.source, "u7buy"), eq(entries.platform, "U7Buy"))
-        : requestedPlatform === "playerok"
-          ? or(eq(entries.source, "playerok"), eq(entries.platform, "PO"))
-          : or(
-              eq(entries.source, "playerok"),
-              eq(entries.platform, "PO"),
-              eq(entries.source, "u7buy"),
-              eq(entries.platform, "U7Buy"),
-            )
+      requestedPlatform === "gameboost"
+        ? or(eq(entries.source, "gameboost"), eq(entries.platform, "GameBoost"))
+        : requestedPlatform === "u7buy"
+          ? or(eq(entries.source, "u7buy"), eq(entries.platform, "U7Buy"))
+          : requestedPlatform === "playerok"
+            ? or(eq(entries.source, "playerok"), eq(entries.platform, "PO"))
+            : or(
+                eq(entries.source, "playerok"),
+                eq(entries.platform, "PO"),
+                eq(entries.source, "u7buy"),
+                eq(entries.platform, "U7Buy"),
+                eq(entries.source, "gameboost"),
+                eq(entries.platform, "GameBoost"),
+              )
     const byBuyerRows = await db
       .select({ id: entries.id })
       .from(entries)

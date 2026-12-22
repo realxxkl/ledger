@@ -17,6 +17,8 @@ import { provisionDeviceAuthFromAccessToken } from "@/lib/epic-device-auth"
 import { sendPlayerokAuthMessage } from "@/lib/playerok-fulfillment"
 import { sendU7buyAuthMessage } from "@/lib/u7buy-fulfillment"
 import { isU7buyOrderRecord } from "@/lib/u7buy-order-utils"
+import { sendGameboostAuthMessage } from "@/lib/gameboost-fulfillment"
+import { isGameboostOrderRecord } from "@/lib/gameboost-order-utils"
 import {
   acquireEpicRefreshLease,
   clearExpiredEpicAuthLink,
@@ -249,12 +251,15 @@ export async function POST(request: NextRequest) {
         .where(eq(entries.id, numericOrderId))
         .limit(1)
       const isU7 = isU7buyOrderRecord(entryPlatform?.source, entryPlatform?.platform)
-      const playerokAuth = isU7
-        ? await sendU7buyAuthMessage(numericOrderId)
-        : await sendPlayerokAuthMessage(numericOrderId)
+      const isGb = isGameboostOrderRecord(entryPlatform?.source, entryPlatform?.platform)
+      const playerokAuth = isGb
+        ? await sendGameboostAuthMessage(numericOrderId)
+        : isU7
+          ? await sendU7buyAuthMessage(numericOrderId)
+          : await sendPlayerokAuthMessage(numericOrderId)
       let playerokAuthWarning: string | undefined
       if (playerokAuth.attempted && !playerokAuth.sent && playerokAuth.error) {
-        const label = isU7 ? "U7BUY" : "PlayerOK"
+        const label = isGb ? "GameBoost" : isU7 ? "U7BUY" : "PlayerOK"
         console.warn(`[Epic] ${label} auth notification failed for order ${numericOrderId}: ${playerokAuth.error}`)
         playerokAuthWarning = `Epic account connected, but ${label} chat message failed: ${playerokAuth.error}`
       }

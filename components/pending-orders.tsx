@@ -28,6 +28,8 @@ import {
   isMarketplaceSessionErrorMessage,
   isPlayerokCookieErrorMessage,
   requestExtensionCookieSync,
+  requestGameboostMessages,
+  requestGameboostSessionSync,
   requestU7buyMessages,
   requestU7buySessionSync,
 } from "@/lib/playerok-extension-bridge"
@@ -73,7 +75,7 @@ type PlayerokMessageRecipient = {
   buyerUsername: string
   orderId: string
   chatId?: string
-  platform?: "playerok" | "u7buy"
+  platform?: "playerok" | "u7buy" | "gameboost"
   buyerExternalId?: string
 }
 
@@ -225,7 +227,14 @@ function isU7buyEntry(entry: Entry) {
   return p === "u7buy" || p === "u7"
 }
 
-function entryMarketplace(entry: Entry): "playerok" | "u7buy" | null {
+function isGameboostEntry(entry: Entry) {
+  if (entry.source?.trim().toLowerCase() === "gameboost") return true
+  const p = entry.platform?.trim().toLowerCase() ?? ""
+  return p === "gameboost" || p === "gb"
+}
+
+function entryMarketplace(entry: Entry): "playerok" | "u7buy" | "gameboost" | null {
+  if (isGameboostEntry(entry)) return "gameboost"
   if (isU7buyEntry(entry)) return "u7buy"
   if (isPlayerokEntry(entry)) return "playerok"
   return null
@@ -373,6 +382,7 @@ export function PendingOrders({
   const [generatingAuthLinkOrderId, setGeneratingAuthLinkOrderId] = useState<string | null>(null)
   const [expiredAuthLinks, setExpiredAuthLinks] = useState<Record<number, boolean>>({})
   const [syncingU7buyOrders, setSyncingU7buyOrders] = useState(false)
+  const [syncingGameboostOrders, setSyncingGameboostOrders] = useState(false)
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState<(typeof ORDER_STATUS_OPTIONS)[number]>("In Progress")
   const [orderSort, setOrderSort] = useState<OrderSortOption>(defaultOrderSort ?? DEFAULT_ORDER_SORT)
@@ -577,6 +587,34 @@ export function PendingOrders({
       setSyncingU7buyOrders(false)
     }
   }
+  async function handleSyncGameboostOrders() {
+    if (syncingGameboostOrders) return
+    setSyncingGameboostOrders(true)
+    setServerSyncNotice("")
+    setServerSyncError("")
+    try {
+      let response = await fetch("/api/gameboost/sync-orders", { method: "POST" })
+      let data = await response.json().catch(() => ({}))
+      if (!response.ok && isMarketplaceSessionErrorMessage(data?.error)) {
+        const synced = await requestGameboostSessionSync()
+        if (synced.ok) {
+          response = await fetch("/api/gameboost/sync-orders", { method: "POST" })
+          data = await response.json().catch(() => ({}))
+        }
+      }
+      if (!response.ok) {
+        throw new Error(data.error || `Server error (HTTP ${response.status})`)
+      }
+      setServerSyncNotice(
+        data.message || `GameBoost sync completed (${data.ordersFound ?? 0} scanned, ${data.created ?? 0} new, ${data.updated ?? 0} updated).`,
+      )
+      await onChange()
+    } catch (err) {
+      setServerSyncError(err instanceof Error ? err.message : "Failed to sync orders from GameBoost")
+    } finally {
+      setSyncingGameboostOrders(false)
+    }
+  }
   async function copyOrderLink(order: Entry, link: string) {
     if (!link) return
     setCopyingOrderId(order.id)
@@ -751,7 +789,9 @@ export function PendingOrders({
   )
   const orders = sortOrders(filteredOrders, orderSort, authorizedOrderIds)
   const presenceCheckableOrders = orders.filter(
-    (order) => (isPlayerokEntry(order) || isU7buyEntry(order)) && Boolean(order.buyerUsername?.trim()),
+    (order) =>
+      (isPlayerokEntry(order) || isU7buyEntry(order) || isGameboostEntry(order)) &&
+      Boolean(order.buyerUsername?.trim()),
   )
   const selectedPresenceOrders = presenceCheckableOrders.filter((order) => selectedPresenceOrderIds.has(order.id))
   const selectedMessageRecipients: PlayerokMessageRecipient[] = []
@@ -760,7 +800,11 @@ export function PendingOrders({
     const buyerUsername = order.buyerUsername?.trim()
     const orderId = order.u7buyOrderId?.trim()
     if (!buyerUsername || !orderId) continue
-    const plat: "playerok" | "u7buy" = isU7buyEntry(order) ? "u7buy" : "playerok"
+    const plat: "playerok" | "u7buy" | "gameboost" = isGameboostEntry(order)
+      ? "gameboost"
+      : isU7buyEntry(order)
+        ? "u7buy"
+        : "playerok"
     const buyerKey = `${plat}:${normalizeBuyerUsername(buyerUsername)}`
     if (selectedMessageBuyerKeys.has(buyerKey)) continue
     selectedMessageBuyerKeys.add(buyerKey)
@@ -837,10 +881,10 @@ export function PendingOrders({
         })
         return next
       })
-      const skippedU7buy = selectedPresenceOrders.length - playerokSelected.length
+      const skippedOther = selectedPresenceOrders.length - playerokSelected.length
       setPresenceNotice(
         `Checked ${playerokSelected.length} PlayerOK order${playerokSelected.length === 1 ? "" : "s"}.${
-          skippedU7buy > 0 ? ` Skipped ${skippedU7buy} U7BUY order${skippedU7buy === 1 ? "" : "s"} (presence not supported on U7BUY).` : ""
+          skippedOther > 0 ? ` Skipped ${skippedOther} non-PlayerOK order${skippedOther === 1 ? "" : "s"} (presence is PlayerOK only).` : ""
         } No messages were sent.`,
       )
     } catch (error) {
@@ -878,10 +922,43 @@ export function PendingOrders({
     setMessageSendError("")
     setMessageSendResults([])
     try {
-      const playerokRecipients = messagePreview.recipients.filter((r) => r.platform !== "u7buy")
+      const playerokRecipients = messagePreview.recipients.filter(
+        (r) => r.platform !== "u7buy" && r.platform !== "gameboost",
+      )
       const u7buyRecipients = messagePreview.recipients.filter((r) => r.platform === "u7buy")
+      const gameboostRecipients = messagePreview.recipients.filter((r) => r.platform === "gameboost")
       const combinedResults: PlayerokMessageResult[] = []
       let anyStopped = false
+
+      if (gameboostRecipients.length > 0) {
+        const postGb = async () => {
+          const res = await fetch("/api/gameboost/messages", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              recipients: gameboostRecipients,
+              messageText: messagePreview.message,
+            }),
+          })
+          const payload = await res.json().catch(() => null)
+          return { res, payload }
+        }
+        let { res: gbRes, payload: gbData } = await postGb()
+        if (!gbRes.ok && isMarketplaceSessionErrorMessage(gbData?.error)) {
+          const synced = await requestGameboostSessionSync()
+          if (synced.ok) {
+            ;({ res: gbRes, payload: gbData } = await postGb())
+          }
+        }
+        if (gbRes.ok && Array.isArray(gbData?.results) && gbData.results.length > 0) {
+          combinedResults.push(...(gbData.results as PlayerokMessageResult[]))
+          if (gbData.stopped) anyStopped = true
+        } else {
+          const extGb = await requestGameboostMessages(gameboostRecipients, messagePreview.message)
+          combinedResults.push(...extGb.results)
+          if (extGb.stopped) anyStopped = true
+        }
+      }
 
       if (u7buyRecipients.length > 0) {
         const postU7 = async () => {
@@ -1084,19 +1161,31 @@ export function PendingOrders({
       }
       await onChange()
       if (orderStatus === "Completed") {
+        const isGb = isGameboostEntry(order)
         const isU7 = isU7buyEntry(order)
-        const mpLabel = isU7 ? "U7BUY" : "PlayerOK"
-        let pk = (isU7 ? (result?.u7buy ?? result?.playerok) : result?.playerok) as
+        const mpLabel = isGb ? "GameBoost" : isU7 ? "U7BUY" : "PlayerOK"
+        let pk = (isGb
+          ? (result?.gameboost ?? result?.playerok)
+          : isU7
+            ? (result?.u7buy ?? result?.playerok)
+            : result?.playerok) as
           | { attempted?: boolean; messageSent?: boolean; dealCompleted?: boolean; error?: string | null }
           | undefined
         if (pk?.attempted && pk?.error && isMarketplaceSessionErrorMessage(pk.error)) {
-          const synced = isU7
-            ? await requestU7buySessionSync()
-            : await requestExtensionCookieSync({ refreshFirst: true })
+          const synced = isGb
+            ? await requestGameboostSessionSync()
+            : isU7
+              ? await requestU7buySessionSync()
+              : await requestExtensionCookieSync({ refreshFirst: true })
           if (synced.ok) {
             const allowWithoutImage = !(completion?.proofFile || result?.proofImageUrl || order.proofImageUrl)
+            const retryEndpoint = isGb
+              ? `/api/orders/${order.id}/gameboost-deliver`
+              : isU7
+                ? `/api/orders/${order.id}/u7buy-deliver`
+                : `/api/orders/${order.id}/playerok-deliver`
             const retryRes = await fetch(
-              isU7 ? `/api/orders/${order.id}/u7buy-deliver` : `/api/orders/${order.id}/playerok-deliver`,
+              retryEndpoint,
               {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -1300,6 +1389,25 @@ export function PendingOrders({
                 <>
                   <RefreshCw className="size-3.5" aria-hidden="true" />
                   Sync U7BUY
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={handleSyncGameboostOrders}
+              disabled={syncingGameboostOrders}
+              className="flex items-center gap-1.5 border-2 border-border bg-background px-3 py-1.5 text-xs font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+              title="Sync latest orders directly from GameBoost using stored extension session"
+            >
+              {syncingGameboostOrders ? (
+                <>
+                  <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                  Syncing GB…
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
+                  Sync GameBoost
                 </>
               )}
             </button>
@@ -1564,7 +1672,7 @@ export function PendingOrders({
             <article key={order.id} className={focusedOrderId ? "grid gap-5 px-5 py-5 md:grid-cols-[minmax(0,1fr)_minmax(280px,auto)] md:items-center" : "grid gap-4 px-5 py-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"}>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  {!focusedOrderId && (isPlayerokEntry(order) || isU7buyEntry(order)) && order.buyerUsername?.trim() && (
+                  {!focusedOrderId && (isPlayerokEntry(order) || isU7buyEntry(order) || isGameboostEntry(order)) && order.buyerUsername?.trim() && (
                     <input
                       type="checkbox"
                       checked={selectedPresenceOrderIds.has(order.id)}
@@ -1599,11 +1707,21 @@ export function PendingOrders({
                     >
                       {order.u7buyOrderId}
                     </a>
+                  ) : order.u7buyOrderId && isGameboostEntry(order) ? (
+                    <a
+                      href={`https://partner.gameboost.com/currencies/orders/${encodeURIComponent(order.u7buyOrderId.replace(/^gb:/i, "").replace(/^#/, ""))}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline decoration-border underline-offset-2 hover:text-primary"
+                      aria-label={`Open GameBoost order ${order.u7buyOrderId}`}
+                    >
+                      #{order.u7buyOrderId.replace(/^gb:/i, "").replace(/^#/, "")}
+                    </a>
                   ) : <span>{order.u7buyOrderId}</span>}
                   <span aria-hidden="true">·</span>
                   <span>Waiting since {formatWaitingSince(order.waitingSince)}</span>
                 </div>
-                {(isPlayerokEntry(order) || isU7buyEntry(order)) && (
+                {(isPlayerokEntry(order) || isU7buyEntry(order) || isGameboostEntry(order)) && (
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span>Buyer: {order.buyerUsername || "username unavailable"}</span>
                     {buyerPresence[order.id] && (
@@ -1822,7 +1940,7 @@ export function PendingOrders({
               {(!isTerminalOrderStatus(order.orderStatus) ||
                 order.proofImageUrl ||
                 order.errorReason ||
-                ((isPlayerokEntry(order) || isU7buyEntry(order)) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
+                ((isPlayerokEntry(order) || isU7buyEntry(order) || isGameboostEntry(order)) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
                 <div className={focusedOrderId ? "flex flex-col gap-3 md:col-span-2" : "flex flex-col gap-3 sm:col-span-2"}>
                   {!isTerminalOrderStatus(order.orderStatus) && (
                     <BotHandoffPanel
@@ -1838,7 +1956,7 @@ export function PendingOrders({
                     />
                   )}
                   {(order.proofImageUrl ||
-                    ((isPlayerokEntry(order) || isU7buyEntry(order)) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
+                    ((isPlayerokEntry(order) || isU7buyEntry(order) || isGameboostEntry(order)) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
                     <ProofViewer
                       proofImageUrl={order.proofImageUrl}
                       orderLabel={order.u7buyOrderId || order.id}

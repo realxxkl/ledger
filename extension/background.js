@@ -51,6 +51,14 @@ let u7buyCookieChangeDebounceTimer = null;
 let cachedU7buyMeta = null;
 const inFlightU7buyOrderIds = new Set();
 
+const GB_ACTIVE_STATUSES = new Set(['pending', 'in_delivery']);
+const GB_TALKJS_APP_ID = 'MIukUCyw';
+const GB_TALKJS_WS_HOST = 'wss://realtime.talkjs.com';
+let inFlightGameboostSync = null;
+let gbCookieChangeDebounceTimer = null;
+let cachedGameboostMeta = null;
+const inFlightGameboostOrderIds = new Set();
+
 function publishEpicManagerStatus(online, activeBuyers = []) {
   const isOnline = Boolean(online);
   lastEpicManagerOnline = isOnline;
@@ -130,6 +138,7 @@ if (chrome.runtime.onInstalled) {
       })
       .catch(() => {});
     syncU7buySessionToLedger(undefined, { auto: true, force: true }).catch(() => {});
+    syncGameboostSessionToLedger(undefined, { auto: true, force: true }).catch(() => {});
   });
 }
 
@@ -167,6 +176,7 @@ if (chrome.alarms) {
       })
       .catch(() => {});
     syncU7buySessionToLedger(undefined, { auto: true }).catch(() => {});
+    syncGameboostSessionToLedger(undefined, { auto: true }).catch(() => {});
   });
 }
 
@@ -195,6 +205,17 @@ if (chrome.cookies?.onChanged) {
       u7buyCookieChangeDebounceTimer = setTimeout(() => {
         u7buyCookieChangeDebounceTimer = null;
         syncU7buySessionToLedger(undefined, { auto: true }).catch(() => {});
+      }, 2000);
+      return;
+    }
+
+    if (domain === 'gameboost.com' || domain.endsWith('.gameboost.com')) {
+      if (gbCookieChangeDebounceTimer) {
+        clearTimeout(gbCookieChangeDebounceTimer);
+      }
+      gbCookieChangeDebounceTimer = setTimeout(() => {
+        gbCookieChangeDebounceTimer = null;
+        syncGameboostSessionToLedger(undefined, { auto: true }).catch(() => {});
       }, 2000);
     }
   });
@@ -402,6 +423,60 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((err) => sendResponse({ ok: false, error: err?.message || 'U7BUY sync failed.' }));
     return true;
   }
+  if (message?.type === 'LEDGER_GAMEBOOST_SYNC_SESSION') {
+    if (!isLedgerSender(sender)) {
+      sendResponse({ error: 'GameBoost session sync requests are only accepted from the Ledger app.' });
+      return false;
+    }
+    syncGameboostSessionToLedger(undefined, { force: true })
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || 'GameBoost session sync failed.' }));
+    return true;
+  }
+  if (message?.type === 'LEDGER_GAMEBOOST_OFFERS_ACTION') {
+    if (!isLedgerSender(sender)) {
+      sendResponse({ error: 'GameBoost offer requests are only accepted from the Ledger app.' });
+      return false;
+    }
+    handleGameboostOffersAction(message.action, message.payload)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ error: err?.message || 'GameBoost offers request failed.' }));
+    return true;
+  }
+  if (message?.type === 'LEDGER_GAMEBOOST_SEND_MESSAGES') {
+    if (!isLedgerSender(sender)) {
+      sendResponse({ error: 'GameBoost message requests are only accepted from the Ledger app.' });
+      return false;
+    }
+    sendGameboostMessagesFromLedger(message.recipients, message.message)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ error: err?.message || 'GameBoost message queue failed.' }));
+    return true;
+  }
+  if (message?.type === 'GAMEBOOST_SESSION_CAPTURED') {
+    syncGameboostSessionToLedger(message.session, { auto: true })
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || 'Failed to sync GameBoost session.' }));
+    return true;
+  }
+  if (message?.type === 'GAMEBOOST_ORDERS_CAPTURED') {
+    processGameboostOrdersPayload(message.orders, sender.tab?.id, message.force === true, message.eurToUsdRate)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || 'Failed to sync GameBoost orders.' }));
+    return true;
+  }
+  if (message?.type === 'GAMEBOOST_LIVE_CHAT_MESSAGE') {
+    forwardLiveChatMessageToEpicManager(message.message)
+      .then(sendResponse)
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+  if (message?.type === 'GAMEBOOST_SYNC_ALL') {
+    handleGameboostSyncAll(sender.tab?.id)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || 'GameBoost sync failed.' }));
+    return true;
+  }
   if (message?.type !== 'NEW_PLAYEROK_PAYLOAD') return false;
 
   processDealsPayload(message.data, sender.tab?.id, message.force === true)
@@ -547,7 +622,7 @@ async function setAutoAuthEnabled(enabled, options = {}) {
   if (chrome.storage?.local) {
     if (next) {
       autoAuthAttempts.clear();
-      const stored = await chrome.storage.local.get(['loggedDeals', 'loggedU7buyOrders', 'autoAuthKnownDeals']);
+      const stored = await chrome.storage.local.get(['loggedDeals', 'loggedU7buyOrders', 'loggedGameboostOrders', 'autoAuthKnownDeals']);
       const known =
         stored.autoAuthKnownDeals && typeof stored.autoAuthKnownDeals === 'object'
           ? { ...stored.autoAuthKnownDeals }
@@ -561,6 +636,11 @@ async function setAutoAuthEnabled(enabled, options = {}) {
       for (const oid of Object.keys(stored.loggedU7buyOrders || {})) {
         if (oid && !known[`u7buy:${oid}`]) {
           known[`u7buy:${oid}`] = now;
+        }
+      }
+      for (const oid of Object.keys(stored.loggedGameboostOrders || {})) {
+        if (oid && !known[`gameboost:${oid}`]) {
+          known[`gameboost:${oid}`] = now;
         }
       }
       await chrome.storage.local.set({
@@ -1502,8 +1582,20 @@ async function queueBuyerInEpicManager(context, tabId) {
       ? context.buyerUsername.trim()
       : null;
 
-  const isU7buy = String(context.platform || '').toLowerCase() === 'u7buy';
-  if (isU7buy) {
+  const platform = String(context.platform || '').toLowerCase();
+  if (platform === 'gameboost') {
+    if (context.orderForWebhook) {
+      processGameboostOrdersPayload([context.orderForWebhook], tabId, true, context.eurToUsdRate).catch(() => {});
+    }
+    if (context.chatId && (context.dealId || validBuyer || context.buyerExternalId)) {
+      syncGameboostChatsToLedger([{
+        ...(context.dealId ? { orderId: String(context.dealId) } : {}),
+        chatId: context.chatId,
+        ...(validBuyer ? { buyerUsername: validBuyer } : {}),
+        ...(context.buyerExternalId ? { buyerExternalId: String(context.buyerExternalId) } : {})
+      }]).catch(() => {});
+    }
+  } else if (platform === 'u7buy') {
     if (context.orderForWebhook) {
       processU7buyOrdersPayload([context.orderForWebhook], tabId, true).catch(() => {});
     }
@@ -1609,14 +1701,25 @@ async function processOutboxQueue(outbox) {
           continue;
         }
 
-        const isU7buy = String(outItem.platform || '').toLowerCase() === 'u7buy';
-        const tabs = isU7buy ? await getCandidateU7buyTabs() : await getCandidatePlayerokTabs();
+        const platform = String(outItem.platform || '').toLowerCase();
+        const isGameboost = platform === 'gameboost';
+        const isU7buy = platform === 'u7buy';
+        const tabs = isGameboost
+          ? await getCandidateGameboostTabs()
+          : isU7buy
+            ? await getCandidateU7buyTabs()
+            : await getCandidatePlayerokTabs();
+        const sendMsgType = isGameboost
+          ? 'GAMEBOOST_SEND_SINGLE_MESSAGE'
+          : isU7buy
+            ? 'U7BUY_SEND_SINGLE_MESSAGE'
+            : 'SEND_SINGLE_PLAYEROK_MESSAGE';
         let delivered = false;
         let ambiguousTimeout = false;
         for (const tab of tabs) {
           try {
             const sendRes = await chrome.tabs.sendMessage(tab.id, {
-              type: isU7buy ? 'U7BUY_SEND_SINGLE_MESSAGE' : 'SEND_SINGLE_PLAYEROK_MESSAGE',
+              type: sendMsgType,
               requestId: crypto.randomUUID(),
               chatId: outItem.chatId,
               text: outItem.text
@@ -1633,9 +1736,11 @@ async function processOutboxQueue(outbox) {
           } catch {}
         }
         if (!delivered && !ambiguousTimeout) {
-          const directRes = isU7buy
-            ? await sendU7buyMessageDirectlyFromBg(outItem.chatId, outItem.text)
-            : await sendPlayerokMessageDirectlyFromBg(outItem.chatId, outItem.text);
+          const directRes = isGameboost
+            ? await sendGameboostMessageDirectlyFromBg(outItem.chatId, outItem.text)
+            : isU7buy
+              ? await sendU7buyMessageDirectlyFromBg(outItem.chatId, outItem.text)
+              : await sendPlayerokMessageDirectlyFromBg(outItem.chatId, outItem.text);
           if (directRes?.success) delivered = true;
         }
         if (delivered) {
@@ -1667,29 +1772,40 @@ async function pollWatchedChatsQueue(watchedSnapshot) {
   if (epicChatPollBusy || !Array.isArray(watchedSnapshot) || watchedSnapshot.length === 0) return;
   epicChatPollBusy = true;
   try {
-    const [pkTabs, u7Tabs] = await Promise.all([
+    const [pkTabs, u7Tabs, gbTabs] = await Promise.all([
       getCandidatePlayerokTabs(),
-      getCandidateU7buyTabs()
+      getCandidateU7buyTabs(),
+      getCandidateGameboostTabs()
     ]);
     const primaryPkTab = pkTabs[0] || null;
     const primaryU7Tab = u7Tabs[0] || null;
+    const primaryGbTab = gbTabs[0] || null;
     for (const watch of watchedSnapshot) {
       if (watch.isWaiting === false) continue;
       try {
-        const isU7buy = String(watch.platform || '').toLowerCase() === 'u7buy';
-        const primaryTab = isU7buy ? primaryU7Tab : primaryPkTab;
+        const platform = String(watch.platform || '').toLowerCase();
+        const isGameboost = platform === 'gameboost';
+        const isU7buy = platform === 'u7buy';
+        const primaryTab = isGameboost ? primaryGbTab : isU7buy ? primaryU7Tab : primaryPkTab;
+        const pollMsgType = isGameboost
+          ? 'GAMEBOOST_POLL_CHAT_MESSAGES'
+          : isU7buy
+            ? 'U7BUY_POLL_CHAT_MESSAGES'
+            : 'POLL_PLAYEROK_CHAT_MESSAGES';
         let pollRes = null;
         if (primaryTab?.id !== undefined) {
           pollRes = await chrome.tabs.sendMessage(primaryTab.id, {
-            type: isU7buy ? 'U7BUY_POLL_CHAT_MESSAGES' : 'POLL_PLAYEROK_CHAT_MESSAGES',
+            type: pollMsgType,
             requestId: crypto.randomUUID(),
             chatId: watch.chatId
           }).catch(() => null);
         }
         if (!pollRes?.ok || !Array.isArray(pollRes.messages)) {
-          pollRes = isU7buy
-            ? await pollU7buyChatMessagesDirectlyFromBg(watch.chatId)
-            : await pollPlayerokChatMessagesDirectlyFromBg(watch.chatId);
+          pollRes = isGameboost
+            ? await pollGameboostChatMessagesDirectlyFromBg(watch.chatId)
+            : isU7buy
+              ? await pollU7buyChatMessagesDirectlyFromBg(watch.chatId)
+              : await pollPlayerokChatMessagesDirectlyFromBg(watch.chatId);
         }
         const messages = Array.isArray(pollRes?.messages) ? pollRes.messages : [];
         const waitSince = Number(watch.waitingSinceMs || 0);
@@ -1799,6 +1915,17 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
           if (primaryTab?.id !== undefined) {
             chrome.tabs.sendMessage(primaryTab.id, {
               type: 'U7BUY_POLL_RECENT_ORDERS',
+              requestId: crypto.randomUUID()
+            }).catch(() => {});
+          }
+        })
+        .catch(() => {});
+      getCandidateGameboostTabs()
+        .then((tabs) => {
+          const primaryTab = tabs[0] || null;
+          if (primaryTab?.id !== undefined) {
+            chrome.tabs.sendMessage(primaryTab.id, {
+              type: 'GAMEBOOST_POLL_RECENT_ORDERS',
               requestId: crypto.randomUUID()
             }).catch(() => {});
           }
@@ -2608,6 +2735,812 @@ async function handleU7buySyncAll(senderTabId) {
     if (syncRes?.error) ordersError = syncRes.error;
     if (Array.isArray(syncRes?.orders) && syncRes.orders.length > 0) {
       await processU7buyOrdersPayload(syncRes.orders, tab.id, true);
+    }
+  }
+  return {
+    ok: Boolean(sessionRes?.ok || ordersFound > 0),
+    session: sessionRes,
+    ordersFound,
+    error: ordersError || (!sessionRes?.ok ? sessionRes?.error : undefined)
+  };
+}
+
+// ============================================================================
+// GameBoost Integration Helpers (Session, Orders, TalkJS WS Fallback, Offers)
+// ============================================================================
+
+async function getCandidateGameboostTabs(preferredTabId = null) {
+  const tabs = await chrome.tabs.query({
+    url: ['*://partner.gameboost.com/*']
+  });
+  const ordered = [];
+  const seen = new Set();
+  const pushTab = (tab) => {
+    if (tab && tab.id !== undefined && !seen.has(tab.id)) {
+      seen.add(tab.id);
+      ordered.push(tab);
+    }
+  };
+  if (typeof preferredTabId === 'number') {
+    pushTab(tabs.find((t) => t.id === preferredTabId));
+  }
+  tabs.filter((t) => t.active && /\/currencies\/orders\/\d+/i.test(t.url || '')).forEach(pushTab);
+  tabs.filter((t) => /\/currencies\/orders\/\d+/i.test(t.url || '')).forEach(pushTab);
+  tabs.filter((t) => t.active && /\/top-ups\/orders/i.test(t.url || '')).forEach(pushTab);
+  tabs.filter((t) => /\/top-ups\/orders/i.test(t.url || '')).forEach(pushTab);
+  tabs.filter((t) => t.active && /\/top-ups\/offers/i.test(t.url || '')).forEach(pushTab);
+  tabs.filter((t) => /\/top-ups\/offers/i.test(t.url || '')).forEach(pushTab);
+  tabs.filter((t) => t.active).forEach(pushTab);
+  tabs.forEach(pushTab);
+  return ordered;
+}
+
+function bgDecodeJwtPayload(token) {
+  if (!token || typeof token !== 'string') return null;
+  const clean = token.replace(/^Bearer\s+/i, '').trim();
+  const parts = clean.split('.');
+  if (parts.length < 2) return null;
+  try {
+    let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4 !== 0) b64 += '=';
+    const payload = JSON.parse(atob(b64));
+    return payload && typeof payload === 'object' ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadGameboostMeta() {
+  if (cachedGameboostMeta) return { ...cachedGameboostMeta };
+  try {
+    const stored = await chrome.storage.local.get('gameboostSessionMeta');
+    cachedGameboostMeta = stored?.gameboostSessionMeta && typeof stored.gameboostSessionMeta === 'object'
+      ? { ...stored.gameboostSessionMeta }
+      : {};
+  } catch {
+    cachedGameboostMeta = {};
+  }
+  return { ...cachedGameboostMeta };
+}
+
+async function saveGameboostMeta(patch) {
+  const cur = await loadGameboostMeta();
+  const next = { ...cur };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      next[k] = v;
+    }
+  }
+  if (next.talkjsToken) {
+    const payload = bgDecodeJwtPayload(next.talkjsToken);
+    if (!next.talkjsTokenExp && Number.isFinite(Number(payload?.exp)) && Number(payload.exp) > 0) {
+      next.talkjsTokenExp = Math.floor(Number(payload.exp));
+    }
+    if (!next.sellerChatUid && payload?.sub) {
+      next.sellerChatUid = String(payload.sub).trim();
+    }
+  }
+  cachedGameboostMeta = next;
+  if (chrome.storage?.local) {
+    await chrome.storage.local.set({ gameboostSessionMeta: next }).catch(() => {});
+  }
+  return next;
+}
+
+async function collectGameboostCookieData() {
+  const [partnerCookies, rootCookies] = await Promise.all([
+    chrome.cookies.getAll({ url: 'https://partner.gameboost.com/' }),
+    chrome.cookies.getAll({ url: 'https://gameboost.com/' })
+  ]);
+  const nowMs = Date.now();
+  const byName = new Map();
+  for (const cookie of [...rootCookies, ...partnerCookies]) {
+    if (!cookie?.name || !cookie?.value) continue;
+    if (cookie.expirationDate && cookie.expirationDate * 1000 <= nowMs) continue;
+    byName.set(cookie.name, cookie.value);
+  }
+  const entries = Array.from(byName.entries()).sort(([a], [b]) => a.localeCompare(b));
+  const cookieString = entries.map(([k, v]) => `${k}=${v}`).join('; ');
+  const hasNonAnalyticsCookie = Array.from(byName.keys()).some((name) => !ANALYTICS_COOKIE_PATTERN.test(name));
+  return {
+    cookieString,
+    count: byName.size,
+    hasNonAnalyticsCookie
+  };
+}
+
+async function runGameboostSessionSync(snapshotOverride, options = {}) {
+  const curMeta = await loadGameboostMeta();
+  let tabSnap = null;
+  if (options.force || !bgIsTalkjsTokenValid(curMeta) || !curMeta.sellerChatUid || !curMeta.inertiaVersion) {
+    const tabs = await getCandidateGameboostTabs(options.tabId);
+    for (const tab of tabs) {
+      try {
+        const res = await chrome.tabs.sendMessage(tab.id, {
+          type: 'GAMEBOOST_GET_SESSION_SNAPSHOT'
+        });
+        if (res && typeof res === 'object' && (res.inertiaVersion || res.sellerId || res.talkjsToken)) {
+          tabSnap = res;
+          break;
+        }
+      } catch {}
+    }
+  }
+
+  const cookieData = await collectGameboostCookieData();
+  const merged = await saveGameboostMeta({
+    inertiaVersion: snapshotOverride?.inertiaVersion || tabSnap?.inertiaVersion || curMeta.inertiaVersion,
+    sellerId: snapshotOverride?.sellerId || tabSnap?.sellerId || curMeta.sellerId,
+    sellerUsername: snapshotOverride?.sellerUsername || tabSnap?.sellerUsername || curMeta.sellerUsername,
+    sellerChatUid: snapshotOverride?.sellerChatUid || tabSnap?.sellerChatUid || curMeta.sellerChatUid,
+    talkjsToken: snapshotOverride?.talkjsToken || tabSnap?.talkjsToken || curMeta.talkjsToken,
+    talkjsTokenExp: snapshotOverride?.talkjsTokenExp || tabSnap?.talkjsTokenExp || curMeta.talkjsTokenExp,
+    eurToUsdRate: snapshotOverride?.eurToUsdRate || tabSnap?.eurToUsdRate || curMeta.eurToUsdRate
+  });
+
+  if ((!cookieData.cookieString || (options.auto && !cookieData.hasNonAnalyticsCookie)) && !merged.talkjsToken) {
+    if (options.auto) return { skipped: true };
+    return { ok: false, error: 'Sign in on partner.gameboost.com first.' };
+  }
+
+  const syncKey = [
+    cookieData.cookieString || '',
+    merged.inertiaVersion || '',
+    merged.sellerId || '',
+    merged.sellerChatUid || '',
+    merged.talkjsToken || '',
+    merged.eurToUsdRate || ''
+  ].join('\n');
+
+  if (options.auto && !options.force) {
+    const { lastGameboostSyncedKey, lastGameboostSyncedAt } = await chrome.storage.local.get([
+      'lastGameboostSyncedKey',
+      'lastGameboostSyncedAt'
+    ]);
+    if (
+      lastGameboostSyncedKey === syncKey &&
+      typeof lastGameboostSyncedAt === 'number' &&
+      Date.now() - lastGameboostSyncedAt < COOKIE_REFRESH_SKIP_MS
+    ) {
+      return {
+        ok: true,
+        success: true,
+        skipped: true,
+        hasTalkjsToken: bgIsTalkjsTokenValid(merged),
+        updatedAt: new Date(lastGameboostSyncedAt).toISOString()
+      };
+    }
+  }
+
+  const baseUrl = await getLedgerBaseUrl();
+  const res = await fetch(`${baseUrl}/api/gameboost/session`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-webhook-secret': WEBHOOK_SECRET
+    },
+    body: JSON.stringify({
+      cookies: cookieData.cookieString || undefined,
+      inertiaVersion: merged.inertiaVersion || undefined,
+      sellerId: merged.sellerId || undefined,
+      sellerUsername: merged.sellerUsername || undefined,
+      sellerChatUid: merged.sellerChatUid || undefined,
+      talkjsToken: merged.talkjsToken || undefined,
+      talkjsTokenExp: merged.talkjsTokenExp || undefined,
+      eurToUsdRate: merged.eurToUsdRate || undefined,
+      userAgent: navigator.userAgent
+    })
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    return { ok: false, error: `Ledger error (HTTP ${res.status}): ${errText.slice(0, 200)}` };
+  }
+  const data = await res.json().catch(() => ({}));
+  await chrome.storage.local.set({
+    lastGameboostSyncedKey: syncKey,
+    lastGameboostSyncedAt: Date.now()
+  });
+  return {
+    ok: true,
+    success: true,
+    hasTalkjsToken: Boolean(data.talkjsTokenValid ?? data.hasTalkjsToken ?? bgIsTalkjsTokenValid(merged)),
+    sellerId: data.sellerId ?? merged.sellerId ?? null,
+    sellerUsername: data.sellerUsername ?? merged.sellerUsername ?? null,
+    sellerChatUid: data.sellerChatUid ?? merged.sellerChatUid ?? null,
+    eurToUsdRate: data.eurToUsdRate ?? merged.eurToUsdRate ?? null,
+    updatedAt: data.updatedAt
+  };
+}
+
+async function syncGameboostSessionToLedger(snapshotOverride, options = {}) {
+  if (inFlightGameboostSync && !options.force) {
+    return inFlightGameboostSync;
+  }
+  if (inFlightGameboostSync) {
+    await inFlightGameboostSync.catch(() => {});
+  }
+  const p = (async () => {
+    try {
+      return await runGameboostSessionSync(snapshotOverride, options);
+    } catch (err) {
+      return { ok: false, error: err?.message || 'GameBoost session sync failed.' };
+    } finally {
+      if (inFlightGameboostSync === p) inFlightGameboostSync = null;
+    }
+  })();
+  inFlightGameboostSync = p;
+  return p;
+}
+
+async function syncGameboostChatsToLedger(mappings) {
+  if (!Array.isArray(mappings) || mappings.length === 0) return { updated: 0 };
+  const baseUrl = await getLedgerBaseUrl();
+  const resp = await fetch(`${baseUrl}/api/gameboost/chats`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-webhook-secret': WEBHOOK_SECRET
+    },
+    body: JSON.stringify({ mappings })
+  });
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`Ledger error (HTTP ${resp.status}): ${errText.slice(0, 200)}`);
+  }
+  return await resp.json().catch(() => ({ ok: true }));
+}
+
+function bgParseGameboostTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const s = raw.trim();
+    const num = Number(s);
+    if (Number.isFinite(num) && num > 0) return num > 1e12 ? num : num * 1000;
+    const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s) ? `${s.replace(' ', 'T')}Z` : s;
+    const parsed = Date.parse(normalized);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return NaN;
+}
+
+async function maybeAutoAuthenticateGameboostOrders(orders, tabId) {
+  if (!Array.isArray(orders) || orders.length === 0) return;
+  const stored = await chrome.storage.local.get([
+    'autoAuthEnabled',
+    'autoAuthEnabledAt',
+    'autoAuthedDeals',
+    'autoAuthKnownDeals'
+  ]);
+  autoAuthEnabledCache = Boolean(stored.autoAuthEnabled);
+  if (!stored.autoAuthEnabled) return;
+  const enabledAt = Number(stored.autoAuthEnabledAt) || Date.now();
+  const done = stored.autoAuthedDeals && typeof stored.autoAuthedDeals === 'object' ? stored.autoAuthedDeals : {};
+  const known = stored.autoAuthKnownDeals && typeof stored.autoAuthKnownDeals === 'object' ? stored.autoAuthKnownDeals : {};
+  const now = Date.now();
+
+  for (const order of orders) {
+    const orderId = String(order?.id || order?.orderId || '').replace(/^gb:/i, '').replace(/^#/, '').trim();
+    if (!orderId) continue;
+    const key = `gameboost:${orderId}`;
+    if (done[key] || known[key] || autoAuthInFlight.has(key)) continue;
+    const statusStr = String(order?.status || '').trim().toLowerCase();
+    if (!GB_ACTIVE_STATUSES.has(statusStr)) continue;
+    const buyer = String(order?.buyer?.username || order?.buyerUsername || '').trim();
+    if (!buyer) continue;
+
+    const alreadyOpen = activeEpicBuyersList.some((active) => {
+      if (!active) return false;
+      const aDeal = String(active.dealId || '').replace(/^gb:/i, '').replace(/^#/, '').trim().toLowerCase();
+      return Boolean(aDeal && aDeal === orderId.toLowerCase());
+    });
+    if (alreadyOpen) continue;
+
+    const createdMs = bgParseGameboostTimestampMs(order?.sold_at ?? order?.created_at ?? order?.timestamp);
+    if (!Number.isFinite(createdMs) || createdMs < enabledAt - AUTO_AUTH_BACKDATE_GRACE_MS) continue;
+
+    const attempt = autoAuthAttempts.get(key) || { count: 0, lastAt: 0 };
+    if (attempt.count >= AUTO_AUTH_MAX_ATTEMPTS || now - attempt.lastAt < AUTO_AUTH_RETRY_MS) continue;
+    autoAuthAttempts.set(key, { count: attempt.count + 1, lastAt: now });
+
+    autoAuthInFlight.add(key);
+    autoAuthSerialChain = autoAuthSerialChain
+      .then(async () => {
+        try {
+          const tabs = await getCandidateGameboostTabs(tabId);
+          let context = null;
+          let usedTabId = null;
+          for (const tab of tabs) {
+            try {
+              const ctx = await chrome.tabs.sendMessage(tab.id, {
+                type: 'GAMEBOOST_EXTRACT_ORDER_CONTEXT',
+                orderId,
+                chatId: order?.conversation_id || order?.chatId || undefined,
+                buyerUsernameHint: buyer
+              });
+              if (ctx && !ctx.error) {
+                context = ctx;
+                usedTabId = tab.id;
+                break;
+              }
+            } catch {}
+          }
+          if (!context) return;
+          const res = await queueBuyerInEpicManager(context, usedTabId);
+          if (!res?.ok) return;
+          const curStored = await chrome.storage.local.get('autoAuthedDeals');
+          const nextDone = curStored.autoAuthedDeals && typeof curStored.autoAuthedDeals === 'object'
+            ? { ...curStored.autoAuthedDeals }
+            : {};
+          nextDone[key] = Date.now();
+          const allKeys = Object.keys(nextDone);
+          if (allKeys.length > AUTO_AUTH_MAX_REMEMBERED) {
+            allKeys
+              .sort((a, b) => nextDone[a] - nextDone[b])
+              .slice(0, allKeys.length - AUTO_AUTH_MAX_REMEMBERED)
+              .forEach((k) => delete nextDone[k]);
+          }
+          await chrome.storage.local.set({ autoAuthedDeals: nextDone });
+          console.log('[GameBoost Bridge] Auto-authenticate started for buyer', buyer);
+        } catch (err) {
+          console.warn('[GameBoost Bridge] Auto-authenticate failed:', err);
+        } finally {
+          autoAuthInFlight.delete(key);
+        }
+        await new Promise((r) => setTimeout(r, AUTO_AUTH_STAGGER_MS));
+      })
+      .catch(() => {
+        autoAuthInFlight.delete(key);
+      });
+  }
+}
+
+async function processGameboostOrdersPayload(orders, tabId, forceSync, eurToUsdRate) {
+  if (!Array.isArray(orders) || orders.length === 0) {
+    return { ok: true, created: 0, updated: 0, skipped: 0 };
+  }
+  maybeAutoAuthenticateGameboostOrders(orders, tabId).catch(() => {});
+
+  const { loggedGameboostOrders = {} } = await chrome.storage.local.get('loggedGameboostOrders');
+  const toSend = [];
+  const nextCache = { ...loggedGameboostOrders };
+  let skipped = 0;
+
+  for (const order of orders) {
+    const orderId = String(order?.id || order?.orderId || '').replace(/^gb:/i, '').replace(/^#/, '').trim();
+    if (!orderId) {
+      skipped += 1;
+      continue;
+    }
+    const status = String(order?.status ?? '');
+    const hasChat = Boolean(order?.conversation_id || order?.chatId);
+    const hasBuyer = Boolean(order?.buyer?.username || order?.buyerUsername);
+    const priceKey = order?.price?.value ?? order?.price?.amount ?? order?.price ?? '';
+    const stateKey = `${status}:${hasChat ? 'chat' : 'nochat'}:${hasBuyer ? 'buyer' : 'nobuyer'}:${priceKey}`;
+    if (!forceSync && (loggedGameboostOrders[orderId] === stateKey || inFlightGameboostOrderIds.has(orderId))) {
+      skipped += 1;
+      continue;
+    }
+    inFlightGameboostOrderIds.add(orderId);
+    toSend.push({ order, orderId, stateKey });
+  }
+
+  if (toSend.length === 0) {
+    return { ok: true, created: 0, updated: 0, skipped };
+  }
+
+  let created = 0;
+  let updated = 0;
+  const baseUrl = await getLedgerBaseUrl();
+
+  try {
+    for (let i = 0; i < toSend.length; i += 50) {
+      const chunk = toSend.slice(i, i + 50);
+      const bodyPayload = { orders: chunk.map((c) => c.order) };
+      if (Number(eurToUsdRate) > 0) bodyPayload.eurToUsdRate = Number(eurToUsdRate);
+      const resp = await fetch(`${baseUrl}/api/orders/gameboost`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-secret': WEBHOOK_SECRET
+        },
+        body: JSON.stringify(bodyPayload)
+      });
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        return { ok: false, error: `Ledger error (HTTP ${resp.status}): ${errText.slice(0, 200)}`, created, updated, skipped };
+      }
+      const data = await resp.json().catch(() => ({}));
+      created += Number(data.created || 0);
+      updated += Number(data.updated || 0);
+      skipped += Number(data.skipped || 0);
+      for (const c of chunk) {
+        nextCache[c.orderId] = c.stateKey;
+      }
+    }
+    await chrome.storage.local.set({ loggedGameboostOrders: nextCache });
+    return { ok: true, created, updated, skipped };
+  } finally {
+    for (const c of toSend) inFlightGameboostOrderIds.delete(c.orderId);
+  }
+}
+
+function bgOpenGameboostTalkjsRpc(token, sellerChatUid, timeoutMs = 12000) {
+  return new Promise((resolve, reject) => {
+    const cleanToken = String(token || '').trim();
+    if (!cleanToken) {
+      reject(new Error('Missing GameBoost TalkJS token.'));
+      return;
+    }
+    const uid = String(sellerChatUid || bgDecodeJwtPayload(cleanToken)?.sub || '').trim();
+    const randId = String(Math.floor(100000000 + Math.random() * 900000000));
+    const wsUrl = `${GB_TALKJS_WS_HOST}/v1/${GB_TALKJS_APP_ID}/realtime/${encodeURIComponent(uid)}?talkjs-client-build=jssdk-dev&talkjs-core=1.9.1&talkjs-client-id=${randId}&talkjs-time=${Date.now()}`;
+    const ws = new WebSocket(wsUrl);
+    let nextCallId = 1;
+    let closed = false;
+    const pending = new Map();
+
+    const cleanup = (err) => {
+      for (const [, w] of pending) {
+        clearTimeout(w.timer);
+        w.reject(err);
+      }
+      pending.clear();
+    };
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      cleanup(new Error('TalkJS WebSocket closed'));
+      try { ws.close(); } catch {}
+    };
+
+    const request = (method, path, data = {}, headers = {}) => {
+      if (closed || ws.readyState !== WebSocket.OPEN) {
+        return Promise.reject(new Error('TalkJS WebSocket not open'));
+      }
+      const callId = nextCallId++;
+      return new Promise((reqResolve, reqReject) => {
+        const timer = setTimeout(() => {
+          pending.delete(callId);
+          reqReject(new Error(`TalkJS RPC timeout: ${method} ${path}`));
+        }, timeoutMs);
+        pending.set(callId, { resolve: reqResolve, reject: reqReject, timer });
+        try {
+          ws.send(JSON.stringify([callId, method, path, data, headers]));
+        } catch (err) {
+          pending.delete(callId);
+          clearTimeout(timer);
+          reqReject(err);
+        }
+      });
+    };
+
+    ws.addEventListener('message', (event) => {
+      if (typeof event.data !== 'string' || !event.data.startsWith('[')) return;
+      let frame;
+      try { frame = JSON.parse(event.data); } catch { return; }
+      if (!Array.isArray(frame) || frame.length < 2) return;
+      const [frameId, second, payload] = frame;
+      if (second === 'PUBLISH') {
+        if (!closed && ws.readyState === WebSocket.OPEN) {
+          try { ws.send(JSON.stringify([frameId, 'ACK'])); } catch {}
+        }
+        return;
+      }
+      if (typeof frameId === 'number' && typeof second === 'number') {
+        const waiter = pending.get(frameId);
+        if (waiter) {
+          pending.delete(frameId);
+          clearTimeout(waiter.timer);
+          waiter.resolve({ status: second, data: payload ?? null });
+        }
+      }
+    });
+
+    ws.addEventListener('close', () => {
+      closed = true;
+      cleanup(new Error('TalkJS WebSocket closed before response'));
+    });
+
+    const openTimer = setTimeout(() => {
+      close();
+      reject(new Error('Timed out connecting to GameBoost TalkJS'));
+    }, timeoutMs);
+
+    ws.addEventListener('open', async () => {
+      clearTimeout(openTimer);
+      try {
+        const authRes = await request('POST', '/session/renew', { token: cleanToken }, {});
+        if (authRes.status < 200 || authRes.status >= 300) {
+          throw new Error(`GameBoost TalkJS auth failed (status ${authRes.status})`);
+        }
+        resolve({ request, close });
+      } catch (err) {
+        close();
+        reject(err);
+      }
+    }, { once: true });
+
+    ws.addEventListener('error', () => {
+      clearTimeout(openTimer);
+      close();
+      reject(new Error('GameBoost TalkJS WebSocket error'));
+    }, { once: true });
+  });
+}
+
+async function sendGameboostMessageDirectlyFromBg(chatId, text) {
+  const cleanChatId = String(chatId || '').trim();
+  if (!cleanChatId || !text) return { success: false };
+  const meta = await loadGameboostMeta();
+  if (!bgIsTalkjsTokenValid(meta)) return { success: false, error: 'GameBoost TalkJS token missing or expired.' };
+  let rpc = null;
+  try {
+    rpc = await bgOpenGameboostTalkjsRpc(meta.talkjsToken, meta.sellerChatUid, 10000);
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const res = await rpc.request('POST', `/conversations/${encodeURIComponent(cleanChatId)}/messages`, {
+      content: [{ type: 'text', children: [{ text }] }],
+      referencedMessageId: null,
+      custom: {},
+      idempotencyKey
+    });
+    if (res.status < 200 || res.status >= 300) {
+      return { success: false, error: `TalkJS rejected message (status ${res.status})` };
+    }
+    return { success: true, messageId: res.data?.id || res.data?.message?.id || null };
+  } catch (err) {
+    return { success: false, error: err?.message || 'GameBoost TalkJS send failed.' };
+  } finally {
+    rpc?.close();
+  }
+}
+
+async function pollGameboostChatMessagesDirectlyFromBg(chatId) {
+  const cleanChatId = String(chatId || '').trim();
+  if (!cleanChatId) return { ok: false, messages: [] };
+  const meta = await loadGameboostMeta();
+  if (!bgIsTalkjsTokenValid(meta)) return { ok: false, messages: [] };
+  const sellerUid = meta.sellerChatUid ? String(meta.sellerChatUid) : null;
+  let rpc = null;
+  try {
+    rpc = await bgOpenGameboostTalkjsRpc(meta.talkjsToken, sellerUid, 9000);
+    const res = await rpc.request('GET', `/me/conversations/${encodeURIComponent(cleanChatId)}/messages`, {
+      limit: 40
+    });
+    if (res.status < 200 || res.status >= 300) return { ok: false, messages: [] };
+    const rawList = Array.isArray(res.data?.data)
+      ? res.data.data
+      : Array.isArray(res.data?.messages)
+        ? res.data.messages
+        : [];
+    const messages = [];
+    for (const m of rawList) {
+      if (!m || String(m.type || 'UserMessage') !== 'UserMessage') continue;
+      const senderObj = m.sender && typeof m.sender === 'object' ? m.sender : null;
+      const senderId = typeof m.senderId === 'string' && m.senderId.trim()
+        ? m.senderId.trim()
+        : typeof senderObj?.id === 'string' && senderObj.id.trim()
+          ? senderObj.id.trim()
+          : null;
+      if (!senderId) continue;
+      const text = bgFlattenTalkjsContent(m.content, m.plaintext);
+      if (!text) continue;
+      const isSelf =
+        (sellerUid && senderId === sellerUid) ||
+        BG_BOT_SELF_PREFIXES.some((p) => text.startsWith(p));
+      const createdAtMs = Number(m.createdAt);
+      messages.push({
+        id: String(m.id || `${cleanChatId}:${createdAtMs || Date.now()}:${text.slice(0, 48)}`),
+        chatId: cleanChatId,
+        text,
+        senderId,
+        senderUsername: typeof senderObj?.name === 'string' ? senderObj.name.trim() : null,
+        isFromBuyer: !isSelf,
+        createdAtMs: Number.isFinite(createdAtMs) && createdAtMs > 0 ? createdAtMs : Date.now()
+      });
+    }
+    messages.sort((a, b) => a.createdAtMs - b.createdAtMs);
+    return { ok: true, messages: messages.slice(-40) };
+  } catch {
+    return { ok: false, messages: [] };
+  } finally {
+    rpc?.close();
+  }
+}
+
+function bgReadGameboostMoneyValue(moneyObj) {
+  if (typeof moneyObj === 'number' && Number.isFinite(moneyObj)) return moneyObj;
+  if (moneyObj && typeof moneyObj === 'object') {
+    if (moneyObj.value !== undefined && moneyObj.value !== null && String(moneyObj.value).trim() !== '') {
+      const v = Number(moneyObj.value);
+      if (Number.isFinite(v)) return v;
+    }
+    if (moneyObj.amount !== undefined && moneyObj.amount !== null && String(moneyObj.amount).trim() !== '') {
+      const a = Number(moneyObj.amount);
+      if (Number.isFinite(a)) return a / 100;
+    }
+  }
+  return 0;
+}
+
+async function pushGameboostOffersBatchToLedger(rows, eurToUsdRate) {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const meta = await loadGameboostMeta();
+  const rate =
+    Number(eurToUsdRate) > 0
+      ? Number(eurToUsdRate)
+      : Number(meta.eurToUsdRate) > 0
+        ? Number(meta.eurToUsdRate)
+        : null;
+  const operations = rows
+    .map((row) => {
+      const id = row?.id !== undefined && row?.id !== null ? String(row.id).trim() : '';
+      if (!id) return null;
+      const rawStatus = String(row.status || '').trim().toLowerCase();
+      const isListed = rawStatus === 'listed';
+      const dbStatus = isListed ? 'APPROVED' : rawStatus === 'archived' ? 'DELETED' : 'PAUSED';
+      const eurPrice = bgReadGameboostMoneyValue(row.price);
+      const dispUsd = bgReadGameboostMoneyValue(row.display_price);
+      const usdPrice = dispUsd > 0 ? dispUsd : eurPrice > 0 && rate ? eurPrice * rate : eurPrice;
+      const stockNum =
+        row.stock !== undefined && row.stock !== null && String(row.stock).trim() !== ''
+          ? Math.max(0, Math.floor(Number(row.stock)))
+          : null;
+      return {
+        action: 'upsert',
+        offer: {
+          externalOfferId: `gb:${id}`,
+          platform: 'gameboost',
+          currency: 'USD',
+          title: (typeof row.title === 'string' && row.title.trim()) || `GameBoost Offer #${id}`,
+          description: typeof row.description === 'string' && row.description.trim() ? row.description.trim() : null,
+          price: Number.isFinite(usdPrice) ? Number(usdPrice.toFixed(2)) : 0,
+          rawPrice: Number.isFinite(eurPrice) ? Number(eurPrice.toFixed(6)) : 0,
+          inventory: stockNum !== null && Number.isFinite(stockNum) ? stockNum : null,
+          deliveryType: row.delivery_time?.format || row.delivery_method || null,
+          categoryId: 'Top Up',
+          gameId: row.game?.name?.trim() || 'Fortnite',
+          status: dbStatus,
+          keepInSale: isListed,
+          onSale: isListed,
+          syncStatus: 'SYNCED'
+        }
+      };
+    })
+    .filter(Boolean);
+  if (operations.length === 0) return;
+  const baseUrl = await getLedgerBaseUrl();
+  await fetch(`${baseUrl}/api/offers/batch`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-webhook-secret': WEBHOOK_SECRET
+    },
+    body: JSON.stringify({ operations })
+  }).catch(() => {});
+}
+
+async function handleGameboostOffersAction(action, payload) {
+  if (!['detect', 'list', 'unlist', 'edit'].includes(action)) {
+    return { error: 'Unsupported GameBoost offer action.' };
+  }
+  const tabs = await getCandidateGameboostTabs();
+  const preferredTab =
+    tabs.find((t) => /\/top-ups\/offers/i.test(t.url || '')) ||
+    tabs[0];
+  if (!preferredTab?.id) {
+    return { error: 'Open partner.gameboost.com in a browser tab first.' };
+  }
+  try {
+    const res = await chrome.tabs.sendMessage(preferredTab.id, {
+      type: 'GAMEBOOST_OFFERS_ACTION',
+      requestId: crypto.randomUUID(),
+      action,
+      payload: payload && typeof payload === 'object' ? payload : {}
+    });
+    if (res?.ok && (action === 'list' || action === 'unlist' || action === 'edit')) {
+      const detectRes = await chrome.tabs.sendMessage(preferredTab.id, {
+        type: 'GAMEBOOST_OFFERS_ACTION',
+        requestId: crypto.randomUUID(),
+        action: 'detect',
+        payload: {}
+      }).catch(() => null);
+      if (Array.isArray(detectRes?.rows)) {
+        await pushGameboostOffersBatchToLedger(detectRes.rows, detectRes.eurToUsdRate).catch(() => {});
+      }
+    }
+    return res || { error: 'Empty GameBoost offers response.' };
+  } catch {
+    return { error: 'Reload the partner.gameboost.com tab and try again.' };
+  }
+}
+
+async function sendGameboostMessagesFromLedger(recipients, message) {
+  if (!Array.isArray(recipients) || recipients.length === 0 || typeof message !== 'string' || !message.trim()) {
+    return { error: 'Invalid GameBoost recipients or message.' };
+  }
+  const text = message.trim();
+  const tabs = await getCandidateGameboostTabs();
+  const primaryTab = tabs[0] || null;
+  const results = [];
+  let stopped = false;
+
+  for (const recipient of recipients) {
+    const buyerUsername = String(recipient?.buyerUsername || '').trim();
+    const orderId = String(recipient?.orderId || '').replace(/^gb:/i, '').replace(/^#/, '').trim();
+    let chatId = String(recipient?.chatId || '').trim();
+
+    if (!chatId && orderId && primaryTab?.id !== undefined) {
+      const ctx = await chrome.tabs.sendMessage(primaryTab.id, {
+        type: 'GAMEBOOST_EXTRACT_ORDER_CONTEXT',
+        orderId,
+        buyerUsernameHint: buyerUsername
+      }).catch(() => null);
+      if (ctx?.chatId) chatId = String(ctx.chatId).trim();
+    }
+
+    if (!chatId) {
+      results.push({
+        buyerUsername: buyerUsername || orderId || 'unknown',
+        status: 'not_found',
+        detail: 'No GameBoost conversation ID found for this buyer/order.'
+      });
+      continue;
+    }
+
+    let sendRes = null;
+    if (primaryTab?.id !== undefined) {
+      sendRes = await chrome.tabs.sendMessage(primaryTab.id, {
+        type: 'GAMEBOOST_SEND_SINGLE_MESSAGE',
+        requestId: crypto.randomUUID(),
+        chatId,
+        text
+      }).catch(() => null);
+    }
+    if (!sendRes?.success) {
+      sendRes = await sendGameboostMessageDirectlyFromBg(chatId, text);
+    }
+    if (sendRes?.success) {
+      results.push({
+        buyerUsername: buyerUsername || orderId || 'unknown',
+        status: 'sent',
+        detail: sendRes.messageId ? `Sent (${sendRes.messageId})` : 'Sent via TalkJS'
+      });
+    } else {
+      const errDetail = sendRes?.error || 'Could not send message via GameBoost TalkJS.';
+      results.push({
+        buyerUsername: buyerUsername || orderId || 'unknown',
+        status: 'failed',
+        detail: errDetail
+      });
+      if (/auth|token|expired/i.test(errDetail)) {
+        stopped = true;
+        break;
+      }
+    }
+  }
+  return { results, stopped };
+}
+
+async function handleGameboostSyncAll(senderTabId) {
+  const sessionRes = await syncGameboostSessionToLedger(undefined, { force: true, tabId: senderTabId });
+  const tabs = await getCandidateGameboostTabs(senderTabId);
+  const tab = tabs[0] || null;
+  let ordersFound = 0;
+  let ordersError = null;
+  if (tab?.id !== undefined) {
+    const syncRes = await chrome.tabs.sendMessage(tab.id, {
+      type: 'GAMEBOOST_SYNC_ORDERS_NOW'
+    }).catch(() => null);
+    if (syncRes?.ordersFound) ordersFound = Number(syncRes.ordersFound) || 0;
+    if (syncRes?.error) ordersError = syncRes.error;
+    if (Array.isArray(syncRes?.orders) && syncRes.orders.length > 0) {
+      await processGameboostOrdersPayload(syncRes.orders, tab.id, true, syncRes.eurToUsdRate);
     }
   }
   return {

@@ -103,19 +103,20 @@ export function ConfirmOrderCompletionDialog({
   open: boolean
   orderLabel: string
   isPlayerokOrder?: boolean
-  marketplace?: "playerok" | "u7buy" | null
+  marketplace?: "playerok" | "u7buy" | "gameboost" | null
   existingProofUrl?: string
   submitting?: boolean
   submitError?: string
   onCancel: () => void
   onConfirm: (submission: OrderCompletionSubmission) => void
 }) {
-  const effectiveMarketplace: "playerok" | "u7buy" | null =
+  const effectiveMarketplace: "playerok" | "u7buy" | "gameboost" | null =
     marketplace ?? (isPlayerokOrder ? "playerok" : null)
   const hasMarketplaceSync = effectiveMarketplace !== null
   const isU7buy = effectiveMarketplace === "u7buy"
-  const marketplaceLabel = isU7buy ? "U7BUY" : "PlayerOK"
-  const defaultMsg = isU7buy
+  const isGameboost = effectiveMarketplace === "gameboost"
+  const marketplaceLabel = isGameboost ? "GameBoost" : isU7buy ? "U7BUY" : "PlayerOK"
+  const defaultMsg = isU7buy || isGameboost
     ? DEFAULT_U7BUY_COMPLETION_MESSAGE
     : DEFAULT_PLAYEROK_COMPLETION_MESSAGE
 
@@ -370,6 +371,11 @@ export function ConfirmOrderCompletionDialog({
           {fileError && (
             <p role="alert" className="mt-2 text-xs font-bold text-destructive">
               {fileError}
+            </p>
+          )}
+          {isGameboost && syncPlayerok && !willHaveProof && (
+            <p role="note" className="mt-2 text-[11px] font-bold text-fee">
+              GameBoost requires a proof screenshot to mark an order as delivered (Done message can still be sent without one).
             </p>
           )}
         </div>

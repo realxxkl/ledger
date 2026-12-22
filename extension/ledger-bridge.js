@@ -13,6 +13,12 @@
   const U7BUY_OFFERS_RESPONSE_SOURCE = 'LEDGER_U7BUY_OFFERS_RESULT';
   const U7BUY_SEND_MESSAGES_REQUEST_SOURCE = 'LEDGER_U7BUY_SEND_MESSAGES_REQUEST';
   const U7BUY_SEND_MESSAGES_RESPONSE_SOURCE = 'LEDGER_U7BUY_SEND_MESSAGES_RESULT';
+  const GAMEBOOST_SYNC_SESSION_REQUEST_SOURCE = 'LEDGER_GAMEBOOST_SYNC_SESSION_REQUEST';
+  const GAMEBOOST_SYNC_SESSION_RESPONSE_SOURCE = 'LEDGER_GAMEBOOST_SYNC_SESSION_RESULT';
+  const GAMEBOOST_OFFERS_REQUEST_SOURCE = 'LEDGER_GAMEBOOST_OFFERS_REQUEST';
+  const GAMEBOOST_OFFERS_RESPONSE_SOURCE = 'LEDGER_GAMEBOOST_OFFERS_RESULT';
+  const GAMEBOOST_SEND_MESSAGES_REQUEST_SOURCE = 'LEDGER_GAMEBOOST_SEND_MESSAGES_REQUEST';
+  const GAMEBOOST_SEND_MESSAGES_RESPONSE_SOURCE = 'LEDGER_GAMEBOOST_SEND_MESSAGES_RESULT';
 
   document.documentElement.dataset.playerokBridge = '1';
 
@@ -259,6 +265,112 @@
       const error = chrome.runtime.lastError;
       window.postMessage({
         source: U7BUY_SEND_MESSAGES_RESPONSE_SOURCE,
+        requestId,
+        payload: error
+          ? { error: 'Could not reach the extension. Check that it is enabled and reloaded.' }
+          : response || { error: 'The extension returned no result.' }
+      }, window.location.origin);
+    });
+  });
+
+  window.addEventListener('message', (event) => {
+    if (
+      event.source !== window ||
+      event.origin !== window.location.origin ||
+      event.data?.source !== GAMEBOOST_SYNC_SESSION_REQUEST_SOURCE
+    ) {
+      return;
+    }
+
+    const { requestId } = event.data;
+    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(requestId)) {
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'LEDGER_GAMEBOOST_SYNC_SESSION'
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      window.postMessage({
+        source: GAMEBOOST_SYNC_SESSION_RESPONSE_SOURCE,
+        requestId,
+        payload: error
+          ? { error: 'Could not reach the extension. Check that it is enabled and reloaded.' }
+          : response || { error: 'The extension returned no result.' }
+      }, window.location.origin);
+    });
+  });
+
+  window.addEventListener('message', (event) => {
+    if (
+      event.source !== window ||
+      event.origin !== window.location.origin ||
+      event.data?.source !== GAMEBOOST_OFFERS_REQUEST_SOURCE
+    ) {
+      return;
+    }
+
+    const { requestId, action, payload } = event.data;
+    if (
+      typeof requestId !== 'string' ||
+      !/^[a-zA-Z0-9-]{1,100}$/.test(requestId) ||
+      !['detect', 'list', 'unlist', 'edit'].includes(action)
+    ) {
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'LEDGER_GAMEBOOST_OFFERS_ACTION',
+      action,
+      payload: payload && typeof payload === 'object' ? payload : {}
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      window.postMessage({
+        source: GAMEBOOST_OFFERS_RESPONSE_SOURCE,
+        requestId,
+        payload: error
+          ? { error: 'Could not reach the extension. Check that it is enabled and reloaded.' }
+          : response || { error: 'The extension returned no result.' }
+      }, window.location.origin);
+    });
+  });
+
+  window.addEventListener('message', (event) => {
+    if (
+      event.source !== window ||
+      event.origin !== window.location.origin ||
+      event.data?.source !== GAMEBOOST_SEND_MESSAGES_REQUEST_SOURCE
+    ) {
+      return;
+    }
+
+    const { requestId, recipients, message } = event.data;
+    if (
+      typeof requestId !== 'string' ||
+      !/^[a-zA-Z0-9-]{1,100}$/.test(requestId) ||
+      !Array.isArray(recipients) ||
+      recipients.length === 0 ||
+      recipients.length > 20 ||
+      recipients.some((recipient) =>
+        !recipient ||
+        typeof recipient.buyerUsername !== 'string' ||
+        !recipient.buyerUsername.trim()
+      ) ||
+      typeof message !== 'string' ||
+      !message.trim() ||
+      message.length > 2000
+    ) {
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'LEDGER_GAMEBOOST_SEND_MESSAGES',
+      recipients,
+      message
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      window.postMessage({
+        source: GAMEBOOST_SEND_MESSAGES_RESPONSE_SOURCE,
         requestId,
         payload: error
           ? { error: 'Could not reach the extension. Check that it is enabled and reloaded.' }

@@ -9,6 +9,10 @@ import {
   normalizeU7buyOrderId,
   sanitizePlatformChatId,
 } from "@/lib/u7buy-order-utils"
+import {
+  formatGameboostExternalOrderId,
+  normalizeGameboostOrderId,
+} from "@/lib/gameboost-order-utils"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -103,13 +107,17 @@ async function resolveItemStatus(rawItem: StatusQueryItem): Promise<OrderStatusR
   const hasOrderId = Number.isInteger(numericOrderId) && numericOrderId > 0
   const dealId =
     typeof rawItem?.dealId === "string" && rawItem.dealId.trim() ? rawItem.dealId.trim() : null
+  const requestedPlatform =
+    typeof rawItem?.platform === "string" ? rawItem.platform.trim().toLowerCase() : ""
+  const normalizedGbId =
+    dealId && (requestedPlatform === "gameboost" || /^gb:/i.test(dealId))
+      ? formatGameboostExternalOrderId(normalizeGameboostOrderId(dealId))
+      : ""
   const normalizedU7Id = dealId ? normalizeU7buyOrderId(dealId) : null
   const cleanChatId = sanitizePlatformChatId(typeof rawItem?.chatId === "string" ? rawItem.chatId : null)
   const rawBuyer =
     typeof rawItem?.buyerUsername === "string" ? rawItem.buyerUsername.trim() : ""
   const buyerUsername = rawBuyer && rawBuyer.toLowerCase() !== "buyer" ? rawBuyer : null
-  const requestedPlatform =
-    typeof rawItem?.platform === "string" ? rawItem.platform.trim().toLowerCase() : ""
 
   if (hasOrderId) {
     const rows = await db
@@ -128,11 +136,11 @@ async function resolveItemStatus(rawItem: StatusQueryItem): Promise<OrderStatusR
       .select(ENTRY_STATUS_SELECT)
       .from(entries)
       .where(
-        sql`LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${dealId}) OR LOWER(COALESCE(${entries.u7buyOrderId}, '')) = LOWER(${dealId}) OR (${normalizedU7Id || ""} <> '' AND (LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${normalizedU7Id || ""}) OR LOWER(COALESCE(${entries.u7buyOrderId}, '')) = LOWER(${normalizedU7Id || ""})))`,
+        sql`LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${dealId}) OR LOWER(COALESCE(${entries.u7buyOrderId}, '')) = LOWER(${dealId}) OR (${normalizedGbId} <> '' AND (LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${normalizedGbId}) OR LOWER(COALESCE(${entries.u7buyOrderId}, '')) = LOWER(${normalizedGbId}))) OR (${normalizedU7Id || ""} <> '' AND (LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${normalizedU7Id || ""}) OR LOWER(COALESCE(${entries.u7buyOrderId}, '')) = LOWER(${normalizedU7Id || ""})))`,
       )
       .orderBy(
         desc(
-          sql`CASE WHEN LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${dealId}) THEN 1 ELSE 0 END`,
+          sql`CASE WHEN LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${dealId}) THEN 2 WHEN (${normalizedGbId} <> '' AND LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${normalizedGbId})) THEN 1 ELSE 0 END`,
         ),
         desc(entries.createdAt),
         desc(entries.id),
@@ -158,16 +166,20 @@ async function resolveItemStatus(rawItem: StatusQueryItem): Promise<OrderStatusR
 
   if (buyerUsername) {
     const platformFilter =
-      requestedPlatform === "u7buy"
-        ? or(eq(entries.source, "u7buy"), eq(entries.platform, "U7Buy"))
-        : requestedPlatform === "playerok"
-          ? or(eq(entries.source, "playerok"), eq(entries.platform, "PO"))
-          : or(
-              eq(entries.source, "playerok"),
-              eq(entries.platform, "PO"),
-              eq(entries.source, "u7buy"),
-              eq(entries.platform, "U7Buy"),
-            )
+      requestedPlatform === "gameboost"
+        ? or(eq(entries.source, "gameboost"), eq(entries.platform, "GameBoost"))
+        : requestedPlatform === "u7buy"
+          ? or(eq(entries.source, "u7buy"), eq(entries.platform, "U7Buy"))
+          : requestedPlatform === "playerok"
+            ? or(eq(entries.source, "playerok"), eq(entries.platform, "PO"))
+            : or(
+                eq(entries.source, "playerok"),
+                eq(entries.platform, "PO"),
+                eq(entries.source, "u7buy"),
+                eq(entries.platform, "U7Buy"),
+                eq(entries.source, "gameboost"),
+                eq(entries.platform, "GameBoost"),
+              )
     let rows = await db
       .select(ENTRY_STATUS_SELECT)
       .from(entries)

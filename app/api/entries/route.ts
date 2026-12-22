@@ -15,6 +15,8 @@ import {
 } from "@/lib/playerok-fulfillment"
 import { fulfillOrderOnU7buy } from "@/lib/u7buy-fulfillment"
 import { isU7buyOrderRecord } from "@/lib/u7buy-order-utils"
+import { fulfillOrderOnGameboost } from "@/lib/gameboost-fulfillment"
+import { isGameboostOrderRecord } from "@/lib/gameboost-order-utils"
 import {
   isFulfilledOrCompletedStatus,
   isValidCardLast4,
@@ -481,24 +483,32 @@ export async function PATCH(req: NextRequest) {
     }
 
     const isU7 = isU7buyOrderRecord(result.source, result.platform)
+    const isGb = isGameboostOrderRecord(result.source, result.platform)
     let playerok: PlayerokFulfillmentResult | undefined
     if (result.markedCompleted && syncPlayerok) {
-      playerok = isU7
-        ? await fulfillOrderOnU7buy({
-            orderId: id,
-            ...(decodedImage ? { imageBuffer: decodedImage.buffer, mimeType: decodedImage.mimeType } : {}),
-            ...(decodedReceipt
-              ? { receiptBuffer: decodedReceipt.buffer, receiptMimeType: decodedReceipt.mimeType }
-              : {}),
-            ...(completionMessage ? { messageText: completionMessage } : {}),
-            allowWithoutImage: true,
-          })
-        : await fulfillOrderOnPlayerok({
+      playerok = isGb
+        ? await fulfillOrderOnGameboost({
             orderId: id,
             ...(decodedImage ? { imageBuffer: decodedImage.buffer, mimeType: decodedImage.mimeType } : {}),
             ...(completionMessage ? { messageText: completionMessage } : {}),
             allowWithoutImage: true,
           })
+        : isU7
+          ? await fulfillOrderOnU7buy({
+              orderId: id,
+              ...(decodedImage ? { imageBuffer: decodedImage.buffer, mimeType: decodedImage.mimeType } : {}),
+              ...(decodedReceipt
+                ? { receiptBuffer: decodedReceipt.buffer, receiptMimeType: decodedReceipt.mimeType }
+                : {}),
+              ...(completionMessage ? { messageText: completionMessage } : {}),
+              allowWithoutImage: true,
+            })
+          : await fulfillOrderOnPlayerok({
+              orderId: id,
+              ...(decodedImage ? { imageBuffer: decodedImage.buffer, mimeType: decodedImage.mimeType } : {}),
+              ...(completionMessage ? { messageText: completionMessage } : {}),
+              allowWithoutImage: true,
+            })
     }
 
     return NextResponse.json({
@@ -508,6 +518,7 @@ export async function PATCH(req: NextRequest) {
       ...(result.receiptImageUrl ? { receiptImageUrl: result.receiptImageUrl } : {}),
       ...(playerok ? { playerok } : {}),
       ...(isU7 && playerok ? { u7buy: playerok } : {}),
+      ...(isGb && playerok ? { gameboost: playerok } : {}),
     })
   } catch (err) {
     if (err instanceof HttpError) {

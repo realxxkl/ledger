@@ -40,6 +40,19 @@ export async function ensureOrderTrackingSchema() {
         user_agent text,
         updated_at timestamptz NOT NULL DEFAULT now()
       );
+      CREATE TABLE IF NOT EXISTS gameboost_session (
+        id serial PRIMARY KEY,
+        cookies text NOT NULL,
+        inertia_version text,
+        seller_id text,
+        seller_username text,
+        seller_chat_uid text,
+        talkjs_token text,
+        talkjs_token_exp numeric,
+        eur_to_usd_rate numeric,
+        user_agent text,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
       ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS device_auth_id text;
       ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS device_auth_secret text;
       ALTER TABLE epic_order_sessions ADD COLUMN IF NOT EXISTS token_client text;
