@@ -14,6 +14,9 @@ const nextConfig = {
   turbopack: {
     root: rootDir,
   },
+  outputFileTracingIncludes: {
+    "/api/**": ["./lib/fonts/**/*"],
+  },
 }
 
 export default nextConfig

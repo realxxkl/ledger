@@ -1,5 +1,69 @@
+import fs from "node:fs"
+import path from "node:path"
 import { ImageResponse } from "next/og"
 import type { ParsedGooglePlayReceipt } from "@/lib/google-receipt-parser"
+
+type FontOption = {
+  name: string
+  data: Buffer
+  weight: 400 | 700
+  style: "normal"
+}
+
+let cachedFonts: FontOption[] | null = null
+
+function getReceiptFonts(): FontOption[] {
+  if (cachedFonts !== null) return cachedFonts
+
+  let regular: Buffer | null = null
+  let bold: Buffer | null = null
+
+  const regularCandidates = [
+    path.join(process.cwd(), "lib", "fonts", "DejaVuSans.ttf"),
+    typeof __dirname === "string"
+      ? path.join(/*turbopackIgnore: true*/ __dirname, "fonts", "DejaVuSans.ttf")
+      : "",
+  ]
+  for (const p of regularCandidates) {
+    if (!p) continue
+    try {
+      if (fs.existsSync(/*turbopackIgnore: true*/ p)) {
+        regular = fs.readFileSync(/*turbopackIgnore: true*/ p)
+        break
+      }
+    } catch {
+      // Ignore unreadable path candidate
+    }
+  }
+
+  const boldCandidates = [
+    path.join(process.cwd(), "lib", "fonts", "DejaVuSans-Bold.ttf"),
+    typeof __dirname === "string"
+      ? path.join(/*turbopackIgnore: true*/ __dirname, "fonts", "DejaVuSans-Bold.ttf")
+      : "",
+  ]
+  for (const p of boldCandidates) {
+    if (!p) continue
+    try {
+      if (fs.existsSync(/*turbopackIgnore: true*/ p)) {
+        bold = fs.readFileSync(/*turbopackIgnore: true*/ p)
+        break
+      }
+    } catch {
+      // Ignore unreadable path candidate
+    }
+  }
+
+  const loaded: FontOption[] = []
+  if (regular) {
+    loaded.push({ name: "ReceiptSans", data: regular, weight: 400, style: "normal" })
+  }
+  if (bold) {
+    loaded.push({ name: "ReceiptSans", data: bold, weight: 700, style: "normal" })
+  }
+  cachedFonts = loaded
+  return loaded
+}
 
 function GooglePlayTriangleSvg({ size }: { size: number }) {
   return (
@@ -25,7 +89,7 @@ export async function renderGooglePlayReceiptPng(
   receipt: ParsedGooglePlayReceipt,
 ): Promise<Buffer> {
   const itemRows = receipt.items.slice(0, 8)
-  const fallbackRows = itemRows.length === 0 ? receipt.rawFallbackLines.slice(0, 6) : []
+  const fallbackRows = itemRows.length === 0 ? receipt.rawFallbackLines.slice(0, 5) : []
   const merchantName = (receipt.merchant || "Google Play").trim()
   const purchaseSentence =
     merchantName.toLowerCase() === "google play"
@@ -35,12 +99,14 @@ export async function renderGooglePlayReceiptPng(
     merchantName.toLowerCase() === "google play" ? "Google Play Help Centre" : merchantName
   const copyrightYear = resolveCopyrightYear(receipt.orderDate)
   const taxLabel = receipt.taxLabel || "VAT"
+  const fonts = getReceiptFonts()
+  const fontFamily = fonts.length > 0 ? "ReceiptSans, sans-serif" : "sans-serif"
 
-  const extraItemsHeight = Math.max(0, itemRows.length - 1) * 44
-  const extraFallbackHeight = fallbackRows.length * 22
-  const taxHeight = receipt.tax ? 28 : 0
-  const calculatedHeight = 820 + extraItemsHeight + extraFallbackHeight + taxHeight
-  const height = Math.max(820, Math.min(1200, calculatedHeight))
+  const extraItemsHeight = Math.max(0, itemRows.length - 1) * 40
+  const extraFallbackHeight = fallbackRows.length * 20
+  const taxHeight = receipt.tax ? 26 : 0
+  const calculatedHeight = 760 + extraItemsHeight + extraFallbackHeight + taxHeight
+  const height = Math.max(760, Math.min(1200, calculatedHeight))
 
   const response = new ImageResponse(
     (
@@ -48,23 +114,22 @@ export async function renderGooglePlayReceiptPng(
         style={{
           width: "100%",
           height: "100%",
-          backgroundColor: "#f3f3f3",
+          backgroundColor: "#f2f2f2",
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
           justifyContent: "flex-start",
-          padding: "24px 28px 36px 28px",
-          fontFamily: "sans-serif",
+          padding: "16px 32px 32px 20px",
+          fontFamily,
           color: "#4a4a4a",
         }}
       >
         <div
           style={{
-            width: "520px",
+            width: "516px",
             backgroundColor: "#ffffff",
-            border: "1px solid #e2e2e2",
-            boxShadow: "0 4px 14px rgba(0, 0, 0, 0.12)",
-            padding: "26px 40px 36px 40px",
+            boxShadow: "4px 6px 18px rgba(0, 0, 0, 0.20)",
+            padding: "22px 38px 36px 38px",
             display: "flex",
             flexDirection: "column",
           }}
@@ -75,9 +140,9 @@ export async function renderGooglePlayReceiptPng(
               display: "flex",
               flexDirection: "row",
               alignItems: "center",
-              paddingBottom: "16px",
+              paddingBottom: "14px",
               borderBottom: "1px solid #e6e6e6",
-              marginBottom: "22px",
+              marginBottom: "20px",
             }}
           >
             <GooglePlayTriangleSvg size={28} />
@@ -85,8 +150,8 @@ export async function renderGooglePlayReceiptPng(
               style={{
                 display: "flex",
                 fontSize: "21px",
-                fontWeight: 500,
-                color: "#6b6b6b",
+                fontWeight: 400,
+                color: "#6e6e6e",
                 marginLeft: "10px",
                 letterSpacing: "-0.2px",
               }}
@@ -101,7 +166,7 @@ export async function renderGooglePlayReceiptPng(
               display: "flex",
               fontSize: "30px",
               fontWeight: 400,
-              color: "#4a4a4a",
+              color: "#555555",
               marginBottom: "16px",
               letterSpacing: "-0.4px",
             }}
@@ -112,7 +177,8 @@ export async function renderGooglePlayReceiptPng(
           <div
             style={{
               display: "flex",
-              fontSize: "13.5px",
+              fontSize: "12.5px",
+              fontWeight: 400,
               color: "#4a4a4a",
               marginBottom: "18px",
               lineHeight: 1.45,
@@ -121,26 +187,26 @@ export async function renderGooglePlayReceiptPng(
             {purchaseSentence}
           </div>
 
-          {/* Order Meta (inline, no card) */}
+          {/* Order Meta (inline, bold labels matching Gmail template) */}
           <div
             style={{
               display: "flex",
               flexDirection: "column",
               marginBottom: "22px",
-              fontSize: "13.5px",
+              fontSize: "12.5px",
               color: "#4a4a4a",
-              lineHeight: 1.5,
+              lineHeight: 1.55,
             }}
           >
-            <div style={{ display: "flex", flexDirection: "row", marginBottom: "3px" }}>
+            <div style={{ display: "flex", flexDirection: "row", marginBottom: "2px" }}>
               <span style={{ fontWeight: 700, color: "#444444" }}>Order number:</span>
-              <span style={{ marginLeft: "5px", color: "#4a4a4a" }}>
+              <span style={{ fontWeight: 400, marginLeft: "5px", color: "#4a4a4a" }}>
                 {receipt.orderNumber || "Google Play Receipt"}
               </span>
             </div>
             <div style={{ display: "flex", flexDirection: "row" }}>
               <span style={{ fontWeight: 700, color: "#444444" }}>Order date:</span>
-              <span style={{ marginLeft: "5px", color: "#4a4a4a" }}>
+              <span style={{ fontWeight: 400, marginLeft: "5px", color: "#4a4a4a" }}>
                 {receipt.orderDate || "N/A"}
               </span>
             </div>
@@ -152,9 +218,9 @@ export async function renderGooglePlayReceiptPng(
               display: "flex",
               flexDirection: "row",
               justifyContent: "space-between",
-              borderBottom: "1px solid #e6e6e6",
-              paddingBottom: "9px",
-              fontSize: "13.5px",
+              borderBottom: "1px solid #d8d8d8",
+              paddingBottom: "8px",
+              fontSize: "12.5px",
               fontWeight: 700,
               color: "#444444",
             }}
@@ -174,14 +240,15 @@ export async function renderGooglePlayReceiptPng(
                     flexDirection: "row",
                     justifyContent: "space-between",
                     alignItems: "flex-start",
-                    paddingTop: "12px",
-                    paddingBottom: "12px",
+                    paddingTop: "11px",
+                    paddingBottom: "11px",
                     borderBottom: "1px solid #e6e6e6",
-                    fontSize: "13.5px",
+                    fontSize: "12.5px",
+                    fontWeight: 400,
                     color: "#4a4a4a",
                   }}
                 >
-                  <div style={{ display: "flex", maxWidth: "310px", lineHeight: 1.35 }}>
+                  <div style={{ display: "flex", maxWidth: "300px", lineHeight: 1.35 }}>
                     {item.name}
                   </div>
                   <div style={{ display: "flex", textAlign: "right", color: "#4a4a4a" }}>
@@ -195,10 +262,10 @@ export async function renderGooglePlayReceiptPng(
               style={{
                 display: "flex",
                 flexDirection: "column",
-                paddingTop: "12px",
-                paddingBottom: "12px",
+                paddingTop: "11px",
+                paddingBottom: "11px",
                 borderBottom: "1px solid #e6e6e6",
-                fontSize: "13px",
+                fontSize: "12.5px",
                 color: "#4a4a4a",
               }}
             >
@@ -209,7 +276,10 @@ export async function renderGooglePlayReceiptPng(
                   </div>
                 ))
               ) : (
-                <div style={{ display: "flex" }}>{merchantName} purchase</div>
+                <div style={{ display: "flex", justifyContent: "space-between", width: "100%" }}>
+                  <span>{`${merchantName} purchase`}</span>
+                  <span>{receipt.total || ""}</span>
+                </div>
               )}
             </div>
           )}
@@ -221,15 +291,16 @@ export async function renderGooglePlayReceiptPng(
               flexDirection: "column",
               alignItems: "flex-end",
               paddingTop: "10px",
-              paddingBottom: "12px",
+              paddingBottom: "11px",
               borderBottom: "1px solid #e6e6e6",
-              fontSize: "14px",
+              fontSize: "13px",
+              fontWeight: 400,
               color: "#4a4a4a",
             }}
           >
             <div style={{ display: "flex", flexDirection: "row", alignItems: "center" }}>
               <span style={{ color: "#4a4a4a" }}>Total:</span>
-              <span style={{ marginLeft: "6px", color: "#4a4a4a" }}>
+              <span style={{ marginLeft: "8px", color: "#4a4a4a" }}>
                 {receipt.total || "See email receipt"}
               </span>
             </div>
@@ -238,8 +309,8 @@ export async function renderGooglePlayReceiptPng(
                 style={{
                   display: "flex",
                   marginTop: "6px",
-                  fontSize: "13px",
-                  color: "#5f6368",
+                  fontSize: "12.5px",
+                  color: "#555555",
                 }}
               >
                 {`(Includes ${taxLabel} of ${receipt.tax})`}
@@ -258,11 +329,13 @@ export async function renderGooglePlayReceiptPng(
               paddingBottom: "11px",
               borderBottom: "1px solid #e6e6e6",
               marginBottom: "28px",
-              fontSize: "13.5px",
+              fontSize: "12.5px",
             }}
           >
             <span style={{ fontWeight: 700, color: "#444444" }}>Payment method:</span>
-            <span style={{ color: "#4a4a4a" }}>{receipt.paymentMethod || "Google Play"}</span>
+            <span style={{ fontWeight: 400, color: "#4a4a4a" }}>
+              {receipt.paymentMethod || "Google Play"}
+            </span>
           </div>
 
           {/* Questions? Visit Merchant */}
@@ -272,7 +345,7 @@ export async function renderGooglePlayReceiptPng(
               flexDirection: "row",
               flexWrap: "wrap",
               alignItems: "center",
-              fontSize: "13.5px",
+              fontSize: "12.5px",
               color: "#4a4a4a",
               marginBottom: "20px",
             }}
@@ -280,7 +353,7 @@ export async function renderGooglePlayReceiptPng(
             <span>Questions? Visit</span>
             <span
               style={{
-                color: "#1155cc",
+                color: "#0000ee",
                 textDecoration: "underline",
                 marginLeft: "4px",
               }}
@@ -303,16 +376,16 @@ export async function renderGooglePlayReceiptPng(
               marginBottom: "16px",
             }}
           >
-            <div style={{ display: "flex", marginLeft: "14px", marginRight: "20px" }}>
+            <div style={{ display: "flex", marginLeft: "14px", marginRight: "18px" }}>
               <GooglePlayTriangleSvg size={44} />
             </div>
             <div style={{ display: "flex", flexDirection: "column", flex: 1 }}>
               <div
                 style={{
                   display: "flex",
-                  fontSize: "14px",
+                  fontSize: "13px",
                   fontWeight: 700,
-                  color: "#4a4a4a",
+                  color: "#444444",
                   marginBottom: "5px",
                 }}
               >
@@ -323,13 +396,13 @@ export async function renderGooglePlayReceiptPng(
                   display: "flex",
                   flexDirection: "row",
                   flexWrap: "wrap",
-                  fontSize: "12px",
+                  fontSize: "11.5px",
                   color: "#5f6368",
                   lineHeight: 1.45,
                 }}
               >
-                <span>All your entertainment in one place, available everywhere. </span>
-                <span style={{ color: "#1a73e8", marginLeft: "4px" }}>Learn more &rsaquo;</span>
+                <span>All your entertainment in one place, available everywhere.</span>
+                <span style={{ color: "#1a73e8" }}>Learn more &rsaquo;</span>
               </div>
             </div>
           </div>
@@ -339,10 +412,10 @@ export async function renderGooglePlayReceiptPng(
             style={{
               display: "flex",
               flexDirection: "column",
-              fontSize: "11px",
+              fontSize: "10.5px",
               color: "#5f6368",
               lineHeight: 1.55,
-              marginBottom: "26px",
+              marginBottom: "24px",
             }}
           >
             <div style={{ display: "flex", flexDirection: "row", flexWrap: "wrap" }}>
@@ -366,7 +439,7 @@ export async function renderGooglePlayReceiptPng(
             style={{
               display: "flex",
               flexDirection: "column",
-              fontSize: "10.5px",
+              fontSize: "10px",
               color: "#666666",
               lineHeight: 1.5,
             }}
@@ -393,8 +466,9 @@ export async function renderGooglePlayReceiptPng(
       </div>
     ),
     {
-      width: 580,
+      width: 560,
       height,
+      ...(fonts.length > 0 ? { fonts } : {}),
     },
   )
 

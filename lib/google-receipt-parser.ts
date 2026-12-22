@@ -17,8 +17,41 @@ export type ParsedGooglePlayReceipt = {
 }
 
 const GPA_ORDER_RE = /\b(GPA\.\d{4}-\d{4}-\d{4}-\d{5}(?:\.\.\d+)?)\b/i
-const PRICE_VALUE_RE =
-  /(?:[£€$₽₹]|EGP|USD|EUR|GBP|RUB|TRY|TL|SAR|AED|BRL|CAD|AUD|PLN|UAH|JPY|KRW|ج\.م)\s*\d[\d.,\s]*|\d[\d.,\s]*\s*(?:[£€$₽₹]|EGP|USD|EUR|GBP|RUB|TRY|TL|SAR|AED|BRL|CAD|AUD|PLN|UAH|JPY|KRW|ج\.م)/i
+
+const BIDI_AND_INVISIBLE_RE = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g
+
+export function stripBidiChars(input: string): string {
+  return input
+    .replace(BIDI_AND_INVISIBLE_RE, "")
+    .replace(/[\u00A0\u202F]/g, " ")
+}
+
+export function normalizeDigitsForMatch(input: string): string {
+  return stripBidiChars(input)
+    .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0))
+    .replace(/\u066B/g, ".")
+    .replace(/\u066C/g, ",")
+}
+
+const CURRENCY_TOKEN =
+  "(?:[$€£₽₹₺₴₩¥₦₫₱฿₪₡₲]|EGP|L\\.E\\.|LE|USD|EUR|GBP|RUB|руб\\.?|TRY|TL|SAR|AED|KWD|QAR|BHD|OMR|JOD|LBP|IQD|BRL|R\\$|CAD|CA\\$|AUD|A\\$|NZD|NZ\\$|PLN|zł|UAH|JPY|KRW|INR|Rs\\.?|IDR|Rp|MYR|RM|SGD|S\\$|HKD|HK\\$|TWD|NT\\$|PHP|THB|VND|ZAR|CHF|SEK|NOK|DKK|CZK|HUF|RON|BGN|MXN|ARS|CLP|COP|PEN|ج\\.م\\.?|جم|ر\\.س\\.?|د\\.إ\\.?|د\\.ك|ر\\.ق|د\\.ب|ر\\.ع|د\\.أ)"
+
+const PRICE_PREFIX_RE = new RegExp(`(?:^|\\s)${CURRENCY_TOKEN}\\s*\\d[\\d.,\\s]*`, "i")
+const PRICE_SUFFIX_RE = new RegExp(`\\d[\\d.,\\s]*\\s*${CURRENCY_TOKEN}(?:$|\\s|[).,])`, "i")
+const BARE_DECIMAL_PRICE_RE = /^\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})$|^\d+[.,]\d{2}$/
+
+function isPriceValue(raw: string, allowBareDecimal = false): boolean {
+  const normalized = normalizeDigitsForMatch(raw).trim()
+  if (!normalized) return false
+  if (PRICE_PREFIX_RE.test(normalized) || PRICE_SUFFIX_RE.test(normalized)) {
+    return true
+  }
+  if (allowBareDecimal && BARE_DECIMAL_PRICE_RE.test(normalized)) {
+    return true
+  }
+  return false
+}
 
 export function decodeQuotedPrintable(input: string, charset = "utf-8"): string {
   const softUnwrapped = input.replace(/=\r?\n/g, "")
@@ -144,25 +177,57 @@ function collectMimeParts(raw: string, out: { html: string[]; plain: string[] })
 }
 
 function decodeHtmlEntities(raw: string): string {
-  return raw
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#0*39;/gi, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(parseInt(dec, 10)))
+  return stripBidiChars(
+    raw
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&rlm;|&lrm;/gi, "")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;|&#0*39;/gi, "'")
+      .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+        const cp = parseInt(hex, 16)
+        return Number.isFinite(cp) ? String.fromCodePoint(cp) : ""
+      })
+      .replace(/&#(\d+);/g, (_m, dec) => {
+        const cp = parseInt(dec, 10)
+        return Number.isFinite(cp) ? String.fromCodePoint(cp) : ""
+      }),
+  )
+}
+
+function cleanHtmlFragmentToText(fragment: string, preserveLineBreaks = false): string {
+  const withoutScripts = fragment
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+  const withBreaks = withoutScripts
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li|h[1-6])>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+  const decoded = decodeHtmlEntities(withBreaks)
+  if (!preserveLineBreaks) {
+    return decoded.replace(/\s+/g, " ").trim()
+  }
+  return decoded
+    .replace(/[ \t\f\v]+/g, " ")
+    .replace(/\s*\n\s*/g, "\n")
+    .replace(/\n{2,}/g, "\n")
+    .trim()
 }
 
 function stripTagsToText(html: string): string {
   return decodeHtmlEntities(
     html
+      .replace(/<!--[\s\S]*?-->/g, " ")
       .replace(/<style[\s\S]*?<\/style>/gi, " ")
       .replace(/<script[\s\S]*?<\/script>/gi, " ")
       .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<\/(p|div|tr|li|h[1-6])>/gi, "\n")
-      .replace(/<\/t[dh]>/gi, " | ")
+      .replace(/<\/t[dh]>\s*(?=<t[dh]\b)/gi, " | ")
+      .replace(/<\/t[dh]>/gi, "\n")
+      .replace(/<\/?(tr|table|tbody|thead|tfoot)\b[^>]*>/gi, "\n")
+      .replace(/<\/(p|div|li|h[1-6])>/gi, "\n")
       .replace(/<[^>]+>/g, " "),
   )
     .replace(/[ \t\f\v]+/g, " ")
@@ -171,42 +236,125 @@ function stripTagsToText(html: string): string {
     .trim()
 }
 
+type TableRowFrame = {
+  cells: string[]
+  hasNestedTable: boolean
+}
+
+/**
+ * Stack-based HTML table extractor so nested outer layout tables never
+ * cause `/<tr...>...</tr>/` regexes to swallow inner receipt rows.
+ */
 function extractTableRows(html: string): Array<string[]> {
+  const cleanedHtml = html
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+
   const rows: Array<string[]> = []
-  const trRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi
-  let trMatch: RegExpExecArray | null
-  while ((trMatch = trRe.exec(html)) !== null) {
-    const rowHtml = trMatch[1]
-    if (/<tr\b/i.test(rowHtml)) continue
-    const cells: string[] = []
-    const tdRe = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi
-    let tdMatch: RegExpExecArray | null
-    while ((tdMatch = tdRe.exec(rowHtml)) !== null) {
-      const cellText = decodeHtmlEntities(
-        tdMatch[1]
-          .replace(/<style[\s\S]*?<\/style>/gi, "")
-          .replace(/<script[\s\S]*?<\/script>/gi, "")
-          .replace(/<[^>]+>/g, " "),
-      )
-        .replace(/\s+/g, " ")
-        .trim()
-      if (cellText) cells.push(cellText)
+  const tagRe = /<\/?(?:table|tr|td|th)\b[^>]*>/gi
+  const trStack: TableRowFrame[] = []
+  let activeCell: { row: TableRowFrame; startIdx: number } | null = null
+
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(cleanedHtml)) !== null) {
+    const tagStr = m[0]
+    const tagNameMatch = tagStr.match(/^<\/?(table|tr|td|th)\b/i)
+    if (!tagNameMatch) continue
+    const tag = tagNameMatch[1].toLowerCase()
+    const isClose = tagStr.startsWith("</")
+
+    if (tag === "table") {
+      if (!isClose) {
+        if (trStack.length > 0) {
+          trStack[trStack.length - 1].hasNestedTable = true
+        }
+        // Any outer cell wrapping this nested table should not swallow inner markup as text.
+        if (activeCell) {
+          activeCell = null
+        }
+      }
+      continue
     }
-    if (cells.length >= 2) rows.push(cells)
+
+    if (tag === "tr") {
+      if (!isClose) {
+        if (trStack.length > 0) {
+          trStack[trStack.length - 1].hasNestedTable = true
+        }
+        trStack.push({ cells: [], hasNestedTable: false })
+        activeCell = null
+      } else {
+        if (activeCell) {
+          const text = cleanHtmlFragmentToText(
+            cleanedHtml.slice(activeCell.startIdx, m.index),
+            true,
+          )
+          activeCell.row.cells.push(text)
+          activeCell = null
+        }
+        const finished = trStack.pop()
+        if (finished && !finished.hasNestedTable) {
+          const nonEmpty = finished.cells.map((c) => c.trim()).filter(Boolean)
+          if (nonEmpty.length > 0) {
+            rows.push(nonEmpty)
+          }
+        }
+      }
+      continue
+    }
+
+    // td or th
+    if (!isClose) {
+      const currentRow = trStack[trStack.length - 1]
+      if (!currentRow) continue
+      if (activeCell && activeCell.row === currentRow) {
+        const text = cleanHtmlFragmentToText(
+          cleanedHtml.slice(activeCell.startIdx, m.index),
+          true,
+        )
+        currentRow.cells.push(text)
+      }
+      activeCell = { row: currentRow, startIdx: tagRe.lastIndex }
+    } else if (activeCell) {
+      const currentRow = trStack[trStack.length - 1]
+      if (currentRow && activeCell.row === currentRow) {
+        const text = cleanHtmlFragmentToText(
+          cleanedHtml.slice(activeCell.startIdx, m.index),
+          true,
+        )
+        currentRow.cells.push(text)
+      }
+      activeCell = null
+    }
   }
+
   return rows
 }
 
 function cleanValue(raw: string | null | undefined): string | null {
   if (!raw) return null
-  const s = raw.replace(/\s+/g, " ").trim()
-  return s || null
+  const s = stripBidiChars(raw)
+    .replace(/^[\s|:：\-]+/, "")
+    .replace(/[\s|]+$/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (!s || /^[\s|:.,\-]+$/.test(s)) return null
+  return s
 }
 
 function extractEmailFromHeader(raw: string | undefined): string | null {
   if (!raw) return null
   const match = raw.match(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/)
   return match ? match[0].trim() : null
+}
+
+function isReceiptChromeLine(line: string): boolean {
+  const clean = line.replace(/\s*\|\s*/g, " ").trim()
+  if (!clean || /^[\s|:.,\-]+$/.test(clean)) return true
+  return /^(?:Your Google Play Order Receipt|Thank you\.?$|You['’]?ve made a purchase|Order number\b|Order date\b|Account\b|Item\s*(?:Price)?$|Price$|Total\b|Tax\b|VAT\b|\(\s*Includes\s+(?:VAT|Tax)\b|Payment method\b|Questions\?\s*Visit\b|All your entertainment|Learn more\b|See your Google Play|View the Google Play|Need help\?|To find out more|Please do not reply|©\s*20\d{2}|Google Commerce|Google LLC|Google Play$|unsubscribe|privacy policy)/i.test(
+    clean,
+  )
 }
 
 export function parseGooglePlayReceipt(
@@ -223,33 +371,43 @@ export function parseGooglePlayReceipt(
   const parts = { html: [] as string[], plain: [] as string[] }
   collectMimeParts(rawStr, parts)
   const html = parts.html.join("\n")
-  const plainText = parts.plain.join("\n").trim() || (html ? stripTagsToText(html) : rawStr)
-  const combinedText = `${subject}\n${html ? stripTagsToText(html) : ""}\n${plainText}`
+  const htmlText = html ? stripTagsToText(html) : ""
+  const plainText = parts.plain.join("\n").trim() || htmlText || stripBidiChars(rawStr)
+  const combinedText = stripBidiChars(`${subject}\n${htmlText}\n${plainText}`)
+
   const lines = combinedText
     .split(/\r?\n/)
-    .map((l) => l.replace(/\s*\|\s*/g, " | ").replace(/\s+/g, " ").trim())
-    .filter(Boolean)
+    .map((l) =>
+      stripBidiChars(l)
+        .replace(/\s*\|\s*/g, " | ")
+        .replace(/\s+/g, " ")
+        .replace(/^\s*\|\s*|\s*\|\s*$/g, "")
+        .trim(),
+    )
+    .filter((l) => Boolean(l) && !/^\|+$/.test(l))
 
   const orderMatch = combinedText.match(GPA_ORDER_RE)
   const orderNumber = orderMatch ? orderMatch[1].trim() : null
 
   let orderDate: string | null = null
-  const dateLineMatch = combinedText.match(/(?:Order date|Дата заказа|Fecha del pedido)\s*[:\-]?\s*([^\n|]{4,60})/i)
+  const dateLineMatch = combinedText.match(
+    /(?:Order date|Дата заказа|Fecha del pedido)\s*[:\-]?\s*([^\n|]{4,60})/i,
+  )
   if (dateLineMatch?.[1]) {
     orderDate = cleanValue(dateLineMatch[1])
-  } else if (dateHeader) {
-    orderDate = dateHeader
   }
 
   let accountEmail = cleanValue(fallbackAccountEmail) || toEmail
-  const accMatch = combinedText.match(/(?:Account|Google account|Аккаунт)\s*[:\-]?\s*([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})/i)
+  const accMatch = combinedText.match(
+    /(?:Account|Google account|Аккаунт)\s*[:\-]?\s*([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})/i,
+  )
   if (accMatch?.[1] && !/googleplay-noreply@google\.com/i.test(accMatch[1])) {
     accountEmail = accMatch[1].trim()
   }
 
   let merchant = "Google Play"
   const purchaseFromMatch = combinedText.match(
-    /You['’]?ve made a purchase from\s+(.+?)\s+on Google Play/i,
+    /You['’]?ve made a purchase from\s+([^\n\r]+?)\s+on Google Play/i,
   )
   const epicMatch = combinedText.match(
     /(?:from|purchased .*? from)\s+(Epic Games(?:,?\s*Inc\.?)?|Fortnite)/i,
@@ -267,76 +425,163 @@ export function parseGooglePlayReceipt(
   let taxLabel: "VAT" | "Tax" | undefined = undefined
   let total: string | null = null
   let paymentMethod: string | null = null
+  let sawItemPriceHeader = false
 
-  const includesTaxMatch = combinedText.match(
-    /\(\s*Includes\s+(VAT|Tax)\s+of\s+([^)\r\n]+?)\s*\)/i,
-  )
-  if (includesTaxMatch?.[1] && includesTaxMatch?.[2]) {
-    taxLabel = /^vat$/i.test(includesTaxMatch[1]) ? "VAT" : "Tax"
-    const extracted = cleanValue(includesTaxMatch[2])
-    if (extracted && PRICE_VALUE_RE.test(extracted)) {
-      tax = extracted
+  const captureIncludesTax = (text: string) => {
+    const m = text.match(/\(\s*Includes\s+(VAT|Tax)\s+of\s+([^)\r\n]+?)\s*\)/i)
+    if (m?.[1] && m?.[2]) {
+      taxLabel = /^vat$/i.test(m[1]) ? "VAT" : "Tax"
+      const extracted = cleanValue(m[2])
+      if (extracted && isPriceValue(extracted, true)) {
+        tax = extracted
+      }
     }
   }
 
+  captureIncludesTax(combinedText)
+
   const seenItems = new Set<string>()
   const handlePair = (leftRaw: string, rightRaw: string) => {
-    const left = leftRaw.trim()
-    const right = rightRaw.trim()
+    const left = cleanValue(leftRaw.replace(/\n+/g, " ")) || ""
+    const right = cleanValue(rightRaw.replace(/\n+/g, " ")) || ""
     if (!left || !right) return
     const leftLower = left.toLowerCase()
 
-    if (/^(payment method|paid with|способ оплаты|método de pago)/i.test(leftLower)) {
+    if (/^(payment method|paid with|способ оплаты|método de pago)\b/i.test(leftLower)) {
       if (!paymentMethod) paymentMethod = right.slice(0, 80)
       return
     }
-    if (/^(order number|номер заказа|número de pedido)/i.test(leftLower)) return
-    if (/^(order date|дата заказа|fecha del pedido)/i.test(leftLower)) {
+    if (/^(order number|номер заказа|número de pedido)\b/i.test(leftLower)) return
+    if (/^(order date|дата заказа|fecha del pedido)\b/i.test(leftLower)) {
       if (!orderDate) orderDate = right.slice(0, 80)
       return
     }
-    if (/^(account|аккаунт)/i.test(leftLower)) return
+    if (/^(account|аккаунт)\b/i.test(leftLower)) return
+    if (/^(item|description|product|товар)$/i.test(leftLower) && /^(price|цена)$/i.test(right.toLowerCase())) {
+      sawItemPriceHeader = true
+      return
+    }
     if (/^(item|description|product|товар|price|цена)$/i.test(leftLower)) return
 
     if (/^(total|итого|всего)\b/i.test(leftLower)) {
-      const strippedTotal = right.replace(/\(\s*Includes\s+(?:VAT|Tax)\s+of\s+[^)]+\)/i, "").trim()
-      if (PRICE_VALUE_RE.test(strippedTotal)) {
+      captureIncludesTax(right)
+      const strippedTotal = cleanValue(
+        right.replace(/\(\s*Includes\s+(?:VAT|Tax)\s+of\s+[^)]+\)/i, ""),
+      )
+      if (strippedTotal && isPriceValue(strippedTotal, true)) {
         total = strippedTotal
-        return
       }
+      return
     }
-    if (/^(tax|vat|налог|ндс)\b/i.test(leftLower) && PRICE_VALUE_RE.test(right)) {
+    if (/^(tax|vat|налог|ндс)\b/i.test(leftLower) && isPriceValue(right, true)) {
       if (!taxLabel) taxLabel = /^vat\b/i.test(leftLower) ? "VAT" : "Tax"
       tax = right
       return
     }
     if (/^subtotal\b/i.test(leftLower)) return
+
     if (
-      PRICE_VALUE_RE.test(right) &&
+      isPriceValue(right, sawItemPriceHeader) &&
       left.length >= 2 &&
       left.length <= 160 &&
-      !/^total\b/i.test(leftLower)
+      !/^(total|tax|vat|subtotal|order|payment)\b/i.test(leftLower) &&
+      !isReceiptChromeLine(left)
     ) {
-      const key = `${left.toLowerCase()}\0${right.toLowerCase()}`
+      const normalizedItemName = left.replace(/\s+/g, " ").trim()
+      const key = `${normalizedItemName.toLowerCase()}\0${right.toLowerCase()}`
       if (!seenItems.has(key)) {
         seenItems.add(key)
-        items.push({ name: left, price: right })
+        items.push({ name: normalizedItemName, price: right })
+      }
+    }
+  }
+
+  const handleInlineLine = (rawLine: string, allowBarePrice = false) => {
+    const clean = stripBidiChars(rawLine).trim()
+    if (!clean) return
+    captureIncludesTax(clean)
+
+    const pmMatch = clean.match(
+      /^(?:Payment method|Paid with|Способ оплаты)\s*[:\-]\s*(.+)$/i,
+    )
+    if (pmMatch?.[1] && !paymentMethod) {
+      const val = cleanValue(pmMatch[1])
+      if (val) paymentMethod = val.slice(0, 80)
+      return
+    }
+
+    const totMatch = clean.match(
+      /^(?:Total|Итого|Всего)(?:\s*\([^)]*\))?\s*[:\-]?\s*(.+)$/i,
+    )
+    if (totMatch?.[1] && !total) {
+      const stripped = cleanValue(
+        totMatch[1].replace(/\(\s*Includes\s+(?:VAT|Tax)\s+of\s+[^)]+\)/i, ""),
+      )
+      if (stripped && isPriceValue(stripped, allowBarePrice || sawItemPriceHeader)) {
+        total = stripped
+        return
+      }
+    }
+
+    const taxMatch = clean.match(
+      /^(?:Tax|VAT|Налог|НДС)(?:\s*\([^)]*\))?\s*[:\-]?\s*(.+)$/i,
+    )
+    if (taxMatch?.[1] && !tax) {
+      const val = cleanValue(taxMatch[1])
+      if (val && isPriceValue(val, allowBarePrice || sawItemPriceHeader)) {
+        if (!taxLabel) taxLabel = /^vat\b/i.test(clean) ? "VAT" : "Tax"
+        tax = val
       }
     }
   }
 
   if (html) {
     for (const row of extractTableRows(html)) {
+      if (row.length === 1) {
+        const subLines = row[0].split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+        for (let k = 0; k < subLines.length; k++) {
+          const cur = subLines[k]
+          handleInlineLine(cur, sawItemPriceHeader)
+          if (k + 1 < subLines.length) {
+            const nxt = subLines[k + 1]
+            if (/^(?:Total|Итого|Всего)\s*[:\-]?$/i.test(cur) && !total) {
+              captureIncludesTax(nxt)
+              const stripped = cleanValue(
+                nxt.replace(/\(\s*Includes\s+(?:VAT|Tax)\s+of\s+[^)]+\)/i, ""),
+              )
+              if (stripped && isPriceValue(stripped, sawItemPriceHeader)) {
+                total = stripped
+              }
+            } else if (/^(?:Payment method|Paid with|Способ оплаты)\s*[:\-]?$/i.test(cur) && !paymentMethod) {
+              if (!isReceiptChromeLine(nxt)) {
+                const val = cleanValue(nxt)
+                if (val) paymentMethod = val.slice(0, 80)
+              }
+            } else if (/^(?:Order date|Дата заказа|Fecha del pedido)\s*[:\-]?$/i.test(cur) && !orderDate) {
+              if (!isReceiptChromeLine(nxt)) {
+                const val = cleanValue(nxt)
+                if (val) orderDate = val.slice(0, 80)
+              }
+            }
+          }
+        }
+        continue
+      }
       if (row.length === 2) {
         handlePair(row[0], row[1])
-      } else if (row.length >= 3) {
+      } else {
         handlePair(row.slice(0, -1).join(" "), row[row.length - 1])
       }
     }
   }
 
   if (items.length === 0 || !total || !paymentMethod) {
-    for (const line of lines) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (/^Item$/i.test(line) && i + 1 < lines.length && /^Price$/i.test(lines[i + 1])) {
+        sawItemPriceHeader = true
+      }
+
       if (line.includes("|")) {
         const segs = line.split("|").map((s) => s.trim()).filter(Boolean)
         if (segs.length >= 2) {
@@ -344,36 +589,82 @@ export function parseGooglePlayReceipt(
           continue
         }
       }
-      const pmMatch = line.match(/^(?:Payment method|Paid with|Способ оплаты)\s*[:\-]\s*(.+)$/i)
-      if (pmMatch?.[1] && !paymentMethod) {
-        paymentMethod = cleanValue(pmMatch[1])
-        continue
+
+      // Check 2+ spaces or tab-delimited columns in text/plain emails
+      const colMatch = line.match(/^(.+?)(?:\t+|\s{2,})(.+)$/)
+      if (colMatch?.[1] && colMatch?.[2]) {
+        const c1 = colMatch[1].trim()
+        const c2 = colMatch[2].trim()
+        if (
+          /^(?:Payment method|Total|Tax|VAT|Order date|Item)\b/i.test(c1) ||
+          isPriceValue(c2, sawItemPriceHeader)
+        ) {
+          handlePair(c1, c2)
+        }
       }
-      const totMatch = line.match(/^(?:Total|Итого|Всего)(?:\s*\([^)]*\))?\s*[:\-]?\s*(.+)$/i)
-      if (totMatch?.[1] && !total) {
-        const cleanedTot = cleanValue(
-          totMatch[1].replace(/\(\s*Includes\s+(?:VAT|Tax)\s+of\s+[^)]+\)/i, ""),
-        )
-        if (cleanedTot && PRICE_VALUE_RE.test(cleanedTot)) {
-          total = cleanedTot
+
+      handleInlineLine(line, true)
+
+      // Handle label-on-one-line, value-on-next-line layouts from narrow HTML/plaintext tables
+      if (i + 1 < lines.length) {
+        const nextLine = lines[i + 1]
+        if (/^(?:Payment method|Paid with|Способ оплаты)\s*[:\-]?$/i.test(line) && !paymentMethod) {
+          if (!isReceiptChromeLine(nextLine)) {
+            const val = cleanValue(nextLine)
+            if (val) paymentMethod = val.slice(0, 80)
+          }
+          continue
+        }
+        if (/^(?:Order date|Дата заказа|Fecha del pedido)\s*[:\-]?$/i.test(line) && !orderDate) {
+          if (!isReceiptChromeLine(nextLine)) {
+            const val = cleanValue(nextLine)
+            if (val) orderDate = val.slice(0, 80)
+          }
+          continue
+        }
+        if (/^(?:Total|Итого|Всего)\s*[:\-]?$/i.test(line) && !total) {
+          const stripped = cleanValue(
+            nextLine.replace(/\(\s*Includes\s+(?:VAT|Tax)\s+of\s+[^)]+\)/i, ""),
+          )
+          captureIncludesTax(nextLine)
+          if (stripped && isPriceValue(stripped, sawItemPriceHeader)) {
+            total = stripped
+          }
+          continue
+        }
+        if (/^(?:Tax|VAT|Налог|НДС)\s*[:\-]?$/i.test(line) && !tax) {
+          const val = cleanValue(nextLine)
+          if (val && isPriceValue(val, sawItemPriceHeader)) {
+            if (!taxLabel) taxLabel = /^vat\b/i.test(line) ? "VAT" : "Tax"
+            tax = val
+          }
+          continue
+        }
+        if (
+          items.length === 0 &&
+          !isReceiptChromeLine(line) &&
+          !isPriceValue(line, false) &&
+          isPriceValue(nextLine, sawItemPriceHeader) &&
+          line.length >= 2 &&
+          line.length <= 160
+        ) {
+          handlePair(line, nextLine)
           continue
         }
       }
-      const taxMatch = line.match(/^(?:Tax|VAT|Налог|НДС)(?:\s*\([^)]*\))?\s*[:\-]?\s*(.+)$/i)
-      if (taxMatch?.[1] && PRICE_VALUE_RE.test(taxMatch[1]) && !tax) {
-        if (!taxLabel) taxLabel = /^vat\b/i.test(line) ? "VAT" : "Tax"
-        tax = cleanValue(taxMatch[1])
-        continue
-      }
+
       if (items.length === 0) {
         const colonMatch = line.match(/^([^:]{3,120}):\s*(.+)$/)
-        if (colonMatch && PRICE_VALUE_RE.test(colonMatch[2])) {
+        if (colonMatch && isPriceValue(colonMatch[2], false)) {
           handlePair(colonMatch[1], colonMatch[2])
         }
       }
     }
   }
 
+  if (!orderDate && dateHeader) {
+    orderDate = dateHeader
+  }
   if (!total && items.length === 1) {
     total = items[0].price
   }
@@ -381,13 +672,8 @@ export function parseGooglePlayReceipt(
   const rawFallbackLines =
     items.length === 0
       ? lines
-          .filter(
-            (l) =>
-              l.length > 2 &&
-              l.length < 180 &&
-              !/unsubscribe|google llc|mountain view|do not reply|privacy policy/i.test(l),
-          )
-          .slice(0, 10)
+          .filter((l) => l.length > 2 && l.length < 180 && !isReceiptChromeLine(l))
+          .slice(0, 8)
       : []
 
   const keySeed =
