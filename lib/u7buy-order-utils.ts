@@ -312,7 +312,7 @@ export function mergeU7buyOrderUpdate(params: {
       : 0
   const resolvedOrderCostNum = existingOrderCost > 0 ? existingOrderCost : presetCostNum
   const resolvedOrderFeeNum =
-    incomingFeeValid && (params.incomingFeeUsd! > 0 || existingOrderFee === 0)
+    incomingFeeValid && (incomingAmountValid || params.incomingFeeUsd! > 0 || existingOrderFee === 0)
       ? params.incomingFeeUsd!
       : existingOrderFee
 

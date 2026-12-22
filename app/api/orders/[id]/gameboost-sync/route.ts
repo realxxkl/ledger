@@ -3,7 +3,8 @@ import { eq } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
-import { entries, presets } from "@/lib/db/schema"
+import { entries, feeConfig, presets } from "@/lib/db/schema"
+import { resolveOrderPlatformFee } from "@/lib/platform-fees"
 import { fetchGameboostOrderDetail } from "@/lib/gameboost-fulfillment"
 import {
   extractGameboostOrderFinancials,
@@ -77,8 +78,12 @@ export async function POST(
     const ord = detail.order as Record<string, unknown>
     const buyerObj =
       ord.buyer && typeof ord.buyer === "object" ? (ord.buyer as Record<string, unknown>) : null
-    const savedPresets = await db.select({ name: presets.name, cost: presets.cost }).from(presets)
+    const [savedPresets, savedFees] = await Promise.all([
+      db.select({ name: presets.name, cost: presets.cost }).from(presets),
+      db.select().from(feeConfig),
+    ])
     const financials = extractGameboostOrderFinancials(ord, detail.eurToUsdRate)
+    const resolvedFee = resolveOrderPlatformFee("gameboost", financials.amountUsd, savedFees, financials)
     const ts = parseGameboostTimestamp(ord.sold_at ?? ord.created_at)
     const waitingSince = ts.toISOString()
 
@@ -86,8 +91,8 @@ export async function POST(
       existing,
       incomingTitle: typeof ord.title === "string" ? ord.title : null,
       incomingAmountUsd: financials.amountUsd,
-      incomingFeeUsd: financials.feeUsd,
-      incomingFeePercent: financials.feePercent,
+      incomingFeeUsd: resolvedFee.feeUsd,
+      incomingFeePercent: resolvedFee.feePercent,
       incomingBuyerUsername: typeof buyerObj?.username === "string" ? buyerObj.username : null,
       incomingBuyerExternalId:
         buyerObj?.id !== undefined && buyerObj?.id !== null ? String(buyerObj.id) : null,

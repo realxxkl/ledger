@@ -3,8 +3,9 @@ import { desc, eq, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
-import { entries, presets } from "@/lib/db/schema"
+import { entries, feeConfig, presets } from "@/lib/db/schema"
 import { isFulfilledOrCompletedStatus, parseVbucksAmount } from "@/lib/bot-status"
+import { resolveOrderPlatformFee } from "@/lib/platform-fees"
 import {
   findMatchingPreset,
   getPresetCost,
@@ -129,7 +130,10 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const savedPresets = await db.select({ name: presets.name, cost: presets.cost }).from(presets)
+    const [savedPresets, savedFees] = await Promise.all([
+      db.select({ name: presets.name, cost: presets.cost }).from(presets),
+      db.select().from(feeConfig),
+    ])
     let synced = 0
     let updated = 0
     let skippedGhosts = 0
@@ -218,6 +222,7 @@ export async function POST(request: NextRequest) {
         commissionFee: detail?.commissionFee,
         commissionRate: detail?.commissionRate,
       })
+      const resolvedFee = resolveOrderPlatformFee("u7buy", financials.amountUsd, savedFees, financials)
       const timestamp = parseU7buyTimestamp(pickU7buyOrderTimestamp(mergedRaw))
       const waitingSince = timestamp.toISOString()
       const date = waitingSince.slice(0, 10)
@@ -228,8 +233,8 @@ export async function POST(request: NextRequest) {
           existing,
           incomingTitle,
           incomingAmountUsd: financials.amountUsd,
-          incomingFeeUsd: financials.feeUsd,
-          incomingFeePercent: financials.feePercent,
+          incomingFeeUsd: resolvedFee.feeUsd,
+          incomingFeePercent: resolvedFee.feePercent,
           incomingBuyerUsername: buyerUsername,
           incomingBuyerExternalId: buyerExternalId,
           incomingChatId: resolvedChatId,
@@ -254,7 +259,7 @@ export async function POST(request: NextRequest) {
         const costNum = Number(costStr) || 0
         const statusInfo = mapU7buyStatusCode(effectiveStatus, effectiveStatusName, flags)
         const amountStr = financials.amountUsd.toFixed(2)
-        const feeStr = financials.feeUsd.toFixed(2)
+        const feeStr = resolvedFee.feeUsd.toFixed(2)
         const isCompleted = isFulfilledOrCompletedStatus(statusInfo.ledgerStatus)
 
         await db.insert(entries).values({
@@ -264,13 +269,13 @@ export async function POST(request: NextRequest) {
           date,
           waitingSince,
           earned: statusInfo.isRefunded ? "0" : isCompleted ? amountStr : "0",
-          feePercent: String(financials.feePercent),
+          feePercent: String(resolvedFee.feePercent),
           feeAmt: statusInfo.isRefunded ? "0" : isCompleted ? feeStr : "0",
           paid: statusInfo.isRefunded ? "0" : isCompleted ? costStr : "0",
           profit: statusInfo.isRefunded
             ? "0"
             : isCompleted
-              ? (financials.amountUsd - costNum - financials.feeUsd).toFixed(2)
+              ? (financials.amountUsd - costNum - resolvedFee.feeUsd).toFixed(2)
               : "0",
           orderAmount: amountStr,
           orderCost: costStr,

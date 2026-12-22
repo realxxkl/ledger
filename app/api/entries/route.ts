@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { db } from "@/lib/db"
-import { botMedia, botSettings, entries, epicOrderSessions } from "@/lib/db/schema"
+import { botMedia, botSettings, entries, epicOrderSessions, feeConfig } from "@/lib/db/schema"
+import { resolveOrderPlatformFee } from "@/lib/platform-fees"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { hasUsableEpicSession } from "@/lib/epic-sessions"
 import {
@@ -424,13 +425,24 @@ export async function PATCH(req: NextRequest) {
           } else if (isFulfilledOrCompletedStatus(trimmedStatus)) {
             const orderAmount = Number(current[0].orderAmount ?? 0)
             const orderCost = Number(current[0].orderCost ?? 0)
-            const orderFee = Number(current[0].orderFee ?? 0)
+            let orderFee = Number(current[0].orderFee ?? 0)
+            const isGb = isGameboostOrderRecord(current[0].source, current[0].platform)
+            const isU7 = isU7buyOrderRecord(current[0].source, current[0].platform)
+            if ((isGb || isU7) && orderFee === 0 && orderAmount > 0) {
+              const savedFees = await tx.select().from(feeConfig)
+              const resolvedFee = resolveOrderPlatformFee(isGb ? "gameboost" : "u7buy", orderAmount, savedFees)
+              if (resolvedFee.feeUsd > 0) {
+                orderFee = resolvedFee.feeUsd
+                updates.orderFee = resolvedFee.feeUsd.toFixed(2)
+                updates.feePercent = String(resolvedFee.feePercent)
+              }
+            }
             updates.orderStatus = trimmedStatus
             if (orderAmount > 0 || orderCost > 0 || orderFee > 0) {
               updates.earned = String(orderAmount)
               updates.paid = String(orderCost)
               updates.feeAmt = String(orderFee)
-              updates.profit = String(orderAmount - orderCost - orderFee)
+              updates.profit = (orderAmount - orderCost - orderFee).toFixed(2)
             }
           } else {
             updates.orderStatus = trimmedStatus

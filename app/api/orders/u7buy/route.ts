@@ -3,8 +3,9 @@ import { desc, eq, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
-import { entries, presets } from "@/lib/db/schema"
+import { entries, feeConfig, presets } from "@/lib/db/schema"
 import { isFulfilledOrCompletedStatus, parseVbucksAmount } from "@/lib/bot-status"
+import { resolveOrderPlatformFee, type PlatformFeeRow } from "@/lib/platform-fees"
 import {
   findMatchingPreset,
   getPresetCost,
@@ -66,6 +67,7 @@ const EXISTING_ENTRY_SELECTION = {
 async function upsertSingleU7buyOrder(
   raw: Record<string, unknown>,
   savedPresets: Array<{ name: string; cost: string }>,
+  savedFees: PlatformFeeRow[] = [],
 ): Promise<{ status: "created" | "updated" | "skipped"; orderId?: string }> {
   const rawId =
     typeof raw.orderId === "string" || typeof raw.orderId === "number"
@@ -133,6 +135,7 @@ async function upsertSingleU7buyOrder(
     commissionFee: raw.commissionFee,
     commissionRate: raw.commissionRate,
   })
+  const resolvedFee = resolveOrderPlatformFee("u7buy", financials.amountUsd, savedFees, financials)
 
   const existingRows = await db
     .select(EXISTING_ENTRY_SELECTION)
@@ -152,8 +155,8 @@ async function upsertSingleU7buyOrder(
       existing,
       incomingTitle,
       incomingAmountUsd: financials.amountUsd,
-      incomingFeeUsd: financials.feeUsd,
-      incomingFeePercent: financials.feePercent,
+      incomingFeeUsd: resolvedFee.feeUsd,
+      incomingFeePercent: resolvedFee.feePercent,
       incomingBuyerUsername: buyerUsername,
       incomingBuyerExternalId: buyerExternalId,
       incomingChatId: chatId,
@@ -179,7 +182,7 @@ async function upsertSingleU7buyOrder(
   const costNum = Number(costStr) || 0
   const statusInfo = mapU7buyStatusCode(statusCode, statusName, flags)
   const amountStr = financials.amountUsd.toFixed(2)
-  const feeStr = financials.feeUsd.toFixed(2)
+  const feeStr = resolvedFee.feeUsd.toFixed(2)
   const isCompleted = isFulfilledOrCompletedStatus(statusInfo.ledgerStatus)
 
   await db.insert(entries).values({
@@ -189,13 +192,13 @@ async function upsertSingleU7buyOrder(
     date,
     waitingSince,
     earned: statusInfo.isRefunded ? "0" : isCompleted ? amountStr : "0",
-    feePercent: String(financials.feePercent),
+    feePercent: String(resolvedFee.feePercent),
     feeAmt: statusInfo.isRefunded ? "0" : isCompleted ? feeStr : "0",
     paid: statusInfo.isRefunded ? "0" : isCompleted ? costStr : "0",
     profit: statusInfo.isRefunded
       ? "0"
       : isCompleted
-        ? (financials.amountUsd - costNum - financials.feeUsd).toFixed(2)
+        ? (financials.amountUsd - costNum - resolvedFee.feeUsd).toFixed(2)
         : "0",
     orderAmount: amountStr,
     orderCost: costStr,
@@ -240,7 +243,10 @@ export async function POST(request: NextRequest) {
     }
 
     await ensureOrderTrackingSchema()
-    const savedPresets = await db.select({ name: presets.name, cost: presets.cost }).from(presets)
+    const [savedPresets, savedFees] = await Promise.all([
+      db.select({ name: presets.name, cost: presets.cost }).from(presets),
+      db.select().from(feeConfig),
+    ])
 
     const items: Record<string, unknown>[] = Array.isArray(body.orders)
       ? body.orders.filter(
@@ -253,7 +259,7 @@ export async function POST(request: NextRequest) {
     let updated = 0
     let skipped = 0
     for (const item of items.slice(0, 100)) {
-      const res = await upsertSingleU7buyOrder(item, savedPresets)
+      const res = await upsertSingleU7buyOrder(item, savedPresets, savedFees)
       if (res.status === "created") created += 1
       else if (res.status === "updated") updated += 1
       else skipped += 1

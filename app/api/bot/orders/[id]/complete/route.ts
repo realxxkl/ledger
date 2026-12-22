@@ -1,7 +1,8 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { eq } from "drizzle-orm"
 import { db } from "@/lib/db"
-import { entries } from "@/lib/db/schema"
+import { entries, feeConfig } from "@/lib/db/schema"
+import { resolveOrderPlatformFee } from "@/lib/platform-fees"
 import { ensureBotSchema } from "@/lib/db/ensure-bot-schema"
 import { requireBotAuth } from "@/lib/bot-auth"
 import {
@@ -183,9 +184,22 @@ export async function POST(
       mimeType: decodedImage.mimeType,
     })
 
+    const isU7 = isU7buyOrderRecord(existing.source, existing.platform)
+    const isGb = isGameboostOrderRecord(existing.source, existing.platform)
     const orderAmount = Number(existing.orderAmount ?? 0)
     const orderCost = Number(existing.orderCost ?? 0)
-    const orderFee = Number(existing.orderFee ?? 0)
+    let orderFee = Number(existing.orderFee ?? 0)
+    let resolvedFeePercent: string | undefined
+    let resolvedOrderFeeStr: string | undefined
+    if ((isGb || isU7) && orderFee === 0 && orderAmount > 0) {
+      const savedFees = await db.select().from(feeConfig)
+      const resolvedFee = resolveOrderPlatformFee(isGb ? "gameboost" : "u7buy", orderAmount, savedFees)
+      if (resolvedFee.feeUsd > 0) {
+        orderFee = resolvedFee.feeUsd
+        resolvedOrderFeeStr = resolvedFee.feeUsd.toFixed(2)
+        resolvedFeePercent = String(resolvedFee.feePercent)
+      }
+    }
     const hasFinancials = orderAmount > 0 || orderCost > 0 || orderFee > 0
 
     await db
@@ -195,19 +209,19 @@ export async function POST(
         proofImageUrl: saved.url,
         errorReason: null,
         ...(balanceResult.value !== null ? { vbucksAfter: balanceResult.value } : {}),
+        ...(resolvedOrderFeeStr !== undefined ? { orderFee: resolvedOrderFeeStr } : {}),
+        ...(resolvedFeePercent !== undefined ? { feePercent: resolvedFeePercent } : {}),
         ...(hasFinancials
           ? {
               earned: String(orderAmount),
               paid: String(orderCost),
               feeAmt: String(orderFee),
-              profit: String(orderAmount - orderCost - orderFee),
+              profit: (orderAmount - orderCost - orderFee).toFixed(2),
             }
           : {}),
       })
       .where(eq(entries.id, orderId))
 
-    const isU7 = isU7buyOrderRecord(existing.source, existing.platform)
-    const isGb = isGameboostOrderRecord(existing.source, existing.platform)
     const playerok = isGb
       ? await fulfillOrderOnGameboost({
           orderId,

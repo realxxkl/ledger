@@ -3,7 +3,8 @@ import { eq } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
-import { entries, presets } from "@/lib/db/schema"
+import { entries, feeConfig, presets } from "@/lib/db/schema"
+import { resolveOrderPlatformFee } from "@/lib/platform-fees"
 import { fetchU7buyOrderDetail } from "@/lib/u7buy-fulfillment"
 import {
   extractU7buyOrderFinancials,
@@ -118,14 +119,18 @@ export async function POST(
       commissionRate: detail.commissionRate,
     })
     const timestamp = parseU7buyTimestamp(pickU7buyOrderTimestamp(detail as Record<string, unknown>))
-    const savedPresets = await db.select({ name: presets.name, cost: presets.cost }).from(presets)
+    const [savedPresets, savedFees] = await Promise.all([
+      db.select({ name: presets.name, cost: presets.cost }).from(presets),
+      db.select().from(feeConfig),
+    ])
+    const resolvedFee = resolveOrderPlatformFee("u7buy", financials.amountUsd, savedFees, financials)
 
     const { updates } = mergeU7buyOrderUpdate({
       existing,
       incomingTitle: detail.productName || null,
       incomingAmountUsd: financials.amountUsd,
-      incomingFeeUsd: financials.feeUsd,
-      incomingFeePercent: financials.feePercent,
+      incomingFeeUsd: resolvedFee.feeUsd,
+      incomingFeePercent: resolvedFee.feePercent,
       incomingBuyerUsername: detail.memberName?.trim() || null,
       incomingBuyerExternalId: buyerMemberId || null,
       incomingChatId: chatId,

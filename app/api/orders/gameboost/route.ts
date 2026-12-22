@@ -3,8 +3,9 @@ import { desc, eq, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
-import { entries, presets } from "@/lib/db/schema"
+import { entries, feeConfig, presets } from "@/lib/db/schema"
 import { isFulfilledOrCompletedStatus, parseVbucksAmount } from "@/lib/bot-status"
+import { resolveOrderPlatformFee, type PlatformFeeRow } from "@/lib/platform-fees"
 import {
   findMatchingPreset,
   getPresetCost,
@@ -67,6 +68,7 @@ export async function upsertSingleGameboostOrder(
   raw: Record<string, unknown>,
   savedPresets: Array<{ name: string; cost: string }>,
   eurToUsdRate?: number | null,
+  savedFees: PlatformFeeRow[] = [],
 ): Promise<{ status: "created" | "updated" | "skipped"; externalOrderId?: string }> {
   const rawId =
     raw.id !== undefined && raw.id !== null
@@ -105,6 +107,7 @@ export async function upsertSingleGameboostOrder(
   const date = waitingSince.slice(0, 10)
 
   const financials = extractGameboostOrderFinancials(raw, eurToUsdRate)
+  const resolvedFee = resolveOrderPlatformFee("gameboost", financials.amountUsd, savedFees, financials)
 
   const existingRows = await db
     .select(EXISTING_ENTRY_SELECTION)
@@ -121,8 +124,8 @@ export async function upsertSingleGameboostOrder(
       existing,
       incomingTitle,
       incomingAmountUsd: financials.amountUsd,
-      incomingFeeUsd: financials.feeUsd,
-      incomingFeePercent: financials.feePercent,
+      incomingFeeUsd: resolvedFee.feeUsd,
+      incomingFeePercent: resolvedFee.feePercent,
       incomingBuyerUsername: buyerUsername,
       incomingBuyerExternalId: buyerExternalId,
       incomingChatId: chatId,
@@ -146,7 +149,7 @@ export async function upsertSingleGameboostOrder(
   const costNum = Number(costStr) || 0
   const statusInfo = mapGameboostStatus(incomingStatus)
   const amountStr = financials.amountUsd.toFixed(2)
-  const feeStr = financials.feeUsd.toFixed(2)
+  const feeStr = resolvedFee.feeUsd.toFixed(2)
   const isCompleted = isFulfilledOrCompletedStatus(statusInfo.ledgerStatus)
 
   await db.insert(entries).values({
@@ -156,13 +159,13 @@ export async function upsertSingleGameboostOrder(
     date,
     waitingSince,
     earned: statusInfo.isRefunded ? "0" : isCompleted ? amountStr : "0",
-    feePercent: String(financials.feePercent),
+    feePercent: String(resolvedFee.feePercent),
     feeAmt: statusInfo.isRefunded ? "0" : isCompleted ? feeStr : "0",
     paid: statusInfo.isRefunded ? "0" : isCompleted ? costStr : "0",
     profit: statusInfo.isRefunded
       ? "0"
       : isCompleted
-        ? (financials.amountUsd - costNum - financials.feeUsd).toFixed(2)
+        ? (financials.amountUsd - costNum - resolvedFee.feeUsd).toFixed(2)
         : "0",
     orderAmount: amountStr,
     orderCost: costStr,
@@ -207,8 +210,9 @@ export async function POST(request: NextRequest) {
     }
 
     await ensureOrderTrackingSchema()
-    const [savedPresets, gbSession] = await Promise.all([
+    const [savedPresets, savedFees, gbSession] = await Promise.all([
       db.select({ name: presets.name, cost: presets.cost }).from(presets),
+      db.select().from(feeConfig),
       getLatestGameboostSession(),
     ])
     const bodyRate = Number(body.eurToUsdRate)
@@ -226,7 +230,7 @@ export async function POST(request: NextRequest) {
     let updated = 0
     let skipped = 0
     for (const item of items.slice(0, 100)) {
-      const res = await upsertSingleGameboostOrder(item, savedPresets, eurToUsdRate)
+      const res = await upsertSingleGameboostOrder(item, savedPresets, eurToUsdRate, savedFees)
       if (res.status === "created") created += 1
       else if (res.status === "updated") updated += 1
       else skipped += 1
