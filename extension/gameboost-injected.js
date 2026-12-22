@@ -27,6 +27,7 @@
     'Invalid or expired code.',
     "I've sent a new 2FA verification code",
     'Please wait a moment — I am processing your top-up',
+    'Your top-up is currently being processed',
     'Done ✅',
     'Неверная почта. Пожалуйста',
     'Неверный пароль. Пожалуйста',

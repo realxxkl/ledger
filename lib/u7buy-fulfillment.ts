@@ -27,7 +27,7 @@ import {
 export const U7BUY_COMPLETION_MESSAGE =
   "Done ✅\nWe've logged out of your account and removed your data from our end 😊👍"
 export const U7BUY_AUTH_MESSAGE =
-  "Please wait a moment — I am processing your top-up ⌛\n\nNote: due to high system load, the top-up process may take up to 1 hour."
+  "Your top-up is currently being processed, you will be notified once it's finished⌛\n\nNote: Due to high system load, the top-up process may take longer than expected."
 
 export type U7buyOrderDetail = {
   orderId?: string | number
