@@ -327,6 +327,8 @@ export async function fulfillOrderOnGameboost(params: {
   messageText?: string
   allowWithoutImage?: boolean
   forceSendMessage?: boolean
+  dealCompletedExternally?: boolean
+  chatIdOverride?: string | null
 }): Promise<PlayerokFulfillmentResult> {
   const { orderId } = params
   let messageSent = false
@@ -365,13 +367,22 @@ export async function fulfillOrderOnGameboost(params: {
       }
     }
 
+    const alreadyDoneInDb =
+      Boolean(entry.playerokMessageSent) && Boolean(entry.playerokDealCompleted)
     messageSent = Boolean(entry.playerokMessageSent)
     dealCompleted = Boolean(entry.playerokDealCompleted)
     chatId = sanitizePlatformChatId(entry.chatId)
     const cleanOrderId = normalizeGameboostOrderId(entry.externalOrderId || entry.u7buyOrderId || "")
     dealId = cleanOrderId || null
 
-    if (messageSent && dealCompleted && !params.forceSendMessage) {
+    if (params.dealCompletedExternally) {
+      dealCompleted = true
+    }
+    if (!chatId && params.chatIdOverride) {
+      chatId = sanitizePlatformChatId(params.chatIdOverride)
+    }
+
+    if (alreadyDoneInDb && !params.forceSendMessage) {
       return { attempted: false, messageSent, dealCompleted, chatId, dealId, error: null }
     }
 

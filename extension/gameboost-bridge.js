@@ -165,6 +165,34 @@
         .catch(() => sendResponse({ error: 'Could not run GameBoost offers action.' }));
       return true;
     }
+    if (msg?.type === 'GAMEBOOST_FETCH_ORDER_DETAIL') {
+      relayWindowRpc(
+        'GAMEBOOST_FETCH_ORDER_DETAIL',
+        'GAMEBOOST_FETCH_ORDER_DETAIL_RESULT',
+        { requestId: msg.requestId, orderId: msg.orderId },
+        20000
+      )
+        .then(sendResponse)
+        .catch(() => sendResponse({ ok: false, error: 'Could not fetch GameBoost order detail.' }));
+      return true;
+    }
+    if (msg?.type === 'GAMEBOOST_COMPLETE_ORDER_SALE') {
+      relayWindowRpc(
+        'GAMEBOOST_COMPLETE_ORDER_SALE',
+        'GAMEBOOST_COMPLETE_ORDER_SALE_RESULT',
+        {
+          requestId: msg.requestId,
+          orderId: msg.orderId,
+          proofBase64: msg.proofBase64,
+          mimeType: msg.mimeType,
+          filename: msg.filename
+        },
+        45000
+      )
+        .then(sendResponse)
+        .catch(() => sendResponse({ ok: false, error: 'Could not complete GameBoost order sale.' }));
+      return true;
+    }
   });
 
   function getOrderIdFromUrl() {

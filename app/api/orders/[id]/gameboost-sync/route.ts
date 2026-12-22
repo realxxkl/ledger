@@ -10,6 +10,7 @@ import {
   extractGameboostOrderFinancials,
   isGameboostOrderRecord,
   mergeGameboostOrderUpdate,
+  normalizeGameboostOrderId,
   parseGameboostTimestamp,
 } from "@/lib/gameboost-order-utils"
 import { getLatestGameboostSession } from "@/lib/gameboost-session"
@@ -59,30 +60,63 @@ export async function POST(
       return NextResponse.json({ error: "Missing GameBoost order ID on entry" }, { status: 400 })
     }
 
+    const body = (await request.json().catch(() => null)) as {
+      order?: unknown
+      eurToUsdRate?: number | string | null
+    } | null
     const gbSession = await getLatestGameboostSession()
-    if (!gbSession) {
-      return NextResponse.json(
-        { error: "No GameBoost session saved on Ledger. Click [Sync GameBoost] in the extension first." },
-        { status: 400 },
-      )
+
+    let ord: Record<string, unknown>
+    let eurToUsdRate: number | null = gbSession?.eurToUsdRate ?? null
+
+    if (body?.order && typeof body.order === "object" && !Array.isArray(body.order)) {
+      const providedOrder = body.order as Record<string, unknown>
+      if (
+        providedOrder.id !== undefined &&
+        providedOrder.id !== null &&
+        String(providedOrder.id).trim() !== ""
+      ) {
+        const providedId = normalizeGameboostOrderId(String(providedOrder.id))
+        const expectedId = normalizeGameboostOrderId(extId)
+        if (providedId !== expectedId) {
+          return NextResponse.json(
+            { error: `GameBoost order ID mismatch (expected ${expectedId}, got ${providedId}).` },
+            { status: 400 },
+          )
+        }
+      }
+      ord = providedOrder
+      const bodyRate = Number(body.eurToUsdRate)
+      if (Number.isFinite(bodyRate) && bodyRate > 0) {
+        eurToUsdRate = bodyRate
+      }
+    } else {
+      if (!gbSession) {
+        return NextResponse.json(
+          { error: "No GameBoost session saved on Ledger. Click [Sync GameBoost] in the extension first." },
+          { status: 400 },
+        )
+      }
+
+      const detail = await fetchGameboostOrderDetail(gbSession, extId)
+      if (!detail.ok || !detail.order) {
+        return NextResponse.json(
+          { error: detail.error || "Could not load GameBoost order detail." },
+          { status: detail.authError ? 401 : 502 },
+        )
+      }
+
+      ord = detail.order as Record<string, unknown>
+      eurToUsdRate = detail.eurToUsdRate
     }
 
-    const detail = await fetchGameboostOrderDetail(gbSession, extId)
-    if (!detail.ok || !detail.order) {
-      return NextResponse.json(
-        { error: detail.error || "Could not load GameBoost order detail." },
-        { status: detail.authError ? 401 : 502 },
-      )
-    }
-
-    const ord = detail.order as Record<string, unknown>
     const buyerObj =
       ord.buyer && typeof ord.buyer === "object" ? (ord.buyer as Record<string, unknown>) : null
     const [savedPresets, savedFees] = await Promise.all([
       db.select({ name: presets.name, cost: presets.cost }).from(presets),
       db.select().from(feeConfig),
     ])
-    const financials = extractGameboostOrderFinancials(ord, detail.eurToUsdRate)
+    const financials = extractGameboostOrderFinancials(ord, eurToUsdRate)
     const resolvedFee = resolveOrderPlatformFee("gameboost", financials.amountUsd, savedFees, financials)
     const ts = parseGameboostTimestamp(ord.sold_at ?? ord.created_at)
     const waitingSince = ts.toISOString()

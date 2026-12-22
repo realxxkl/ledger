@@ -16,8 +16,10 @@ import {
   type OrderSortOption,
 } from "@/lib/order-sort"
 import {
+  hasGameboostOrderRelay,
   isMarketplaceSessionErrorMessage,
   requestExtensionCookieSync,
+  requestGameboostOrderDetail,
   requestGameboostSessionSync,
   requestU7buySessionSync,
 } from "@/lib/playerok-extension-bridge"
@@ -158,6 +160,28 @@ export function OrderDetail({ orderId }: { orderId: string }) {
     setSyncNotice("")
     setSyncError("")
     try {
+      let extErr: string | undefined
+      if (isGb && hasGameboostOrderRelay() && order.u7buyOrderId) {
+        const extRes = await requestGameboostOrderDetail(order.u7buyOrderId)
+        if (extRes.ok && extRes.order) {
+          const relayRes = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              order: extRes.order,
+              eurToUsdRate: extRes.eurToUsdRate ?? null,
+            }),
+          })
+          const relayPayload = await relayRes.json().catch(() => ({}))
+          if (!relayRes.ok || !relayPayload?.ok) {
+            throw new Error(relayPayload?.error || `Sync failed (HTTP ${relayRes.status})`)
+          }
+          setSyncNotice(relayPayload.message || `Order details synced from ${label}.`)
+          await mutate()
+          return
+        }
+        extErr = extRes.error
+      }
       let response = await fetch(endpoint, { method: "POST" })
       let payload = await response.json().catch(() => ({}))
       if ((!response.ok || !payload?.ok) && isMarketplaceSessionErrorMessage(payload?.error)) {
@@ -172,7 +196,7 @@ export function OrderDetail({ orderId }: { orderId: string }) {
         }
       }
       if (!response.ok || !payload?.ok) {
-        throw new Error(payload?.error || `Sync failed (HTTP ${response.status})`)
+        throw new Error(extErr || payload?.error || `Sync failed (HTTP ${response.status})`)
       }
       setSyncNotice(payload.message || `Order details synced from ${label}.`)
       await mutate()

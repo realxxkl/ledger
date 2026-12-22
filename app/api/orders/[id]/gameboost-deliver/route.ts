@@ -62,6 +62,8 @@ export async function POST(
     let decodedImage: { buffer: Buffer; mimeType: SupportedImageMimeType } | null = null
     let allowWithoutImage = false
     let forceSendMessage = false
+    let dealCompletedByExtension = false
+    let chatIdFromExtension: string | null = null
     let messageText: string | undefined
 
     if (contentType.toLowerCase().includes("multipart/form-data")) {
@@ -73,7 +75,7 @@ export async function POST(
       allowWithoutImage = allowVal === "true" || allowVal === "1"
       const forceVal = form.get("forceSendMessage")
       forceSendMessage = forceVal === "true" || forceVal === "1"
-      const msgVal = form.get("messageText")
+      const msgVal = form.get("messageText") ?? form.get("completionMessage")
       if (typeof msgVal === "string" && msgVal.trim()) messageText = msgVal.trim()
 
       for (const field of ["proof", "screenshot", "file", "image"]) {
@@ -87,8 +89,18 @@ export async function POST(
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
       allowWithoutImage = Boolean(body.allowWithoutImage)
       forceSendMessage = Boolean(body.forceSendMessage)
-      if (typeof body.messageText === "string" && body.messageText.trim()) {
-        messageText = body.messageText.trim()
+      dealCompletedByExtension = body.dealCompletedByExtension === true
+      if (typeof body.chatId === "string" && body.chatId.trim()) {
+        chatIdFromExtension = body.chatId.trim()
+      }
+      const rawMsg =
+        typeof body.messageText === "string" && body.messageText.trim()
+          ? body.messageText
+          : typeof body.completionMessage === "string" && body.completionMessage.trim()
+            ? body.completionMessage
+            : null
+      if (rawMsg) {
+        messageText = rawMsg.trim()
       }
       if (typeof body.proofBase64 === "string" && body.proofBase64.trim()) {
         decodedImage = decodeBase64Image(body.proofBase64)
@@ -113,6 +125,8 @@ export async function POST(
       ...(messageText ? { messageText } : {}),
       allowWithoutImage,
       forceSendMessage: Boolean(forceSendMessage || decodedImage),
+      ...(dealCompletedByExtension ? { dealCompletedExternally: true } : {}),
+      ...(chatIdFromExtension ? { chatIdOverride: chatIdFromExtension } : {}),
     })
 
     if (result.error && (!result.messageSent || !result.dealCompleted)) {

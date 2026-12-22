@@ -450,6 +450,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((err) => sendResponse({ ok: false, error: err?.message || 'GameBoost session sync failed.' }));
     return true;
   }
+  if (message?.type === 'LEDGER_GAMEBOOST_SYNC_ORDER') {
+    if (!isLedgerSender(sender)) {
+      sendResponse({ ok: false, error: 'GameBoost order sync requests are only accepted from the Ledger app.' });
+      return false;
+    }
+    handleGameboostSyncOrder(message.orderId)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || 'GameBoost order sync failed.' }));
+    return true;
+  }
+  if (message?.type === 'LEDGER_GAMEBOOST_SYNC_ORDERS') {
+    if (!isLedgerSender(sender)) {
+      sendResponse({ ok: false, error: 'GameBoost orders sync requests are only accepted from the Ledger app.' });
+      return false;
+    }
+    handleGameboostSyncOrders()
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || 'GameBoost orders sync failed.' }));
+    return true;
+  }
+  if (message?.type === 'LEDGER_GAMEBOOST_COMPLETE_SALE') {
+    if (!isLedgerSender(sender)) {
+      sendResponse({ ok: false, error: 'GameBoost completion requests are only accepted from the Ledger app.' });
+      return false;
+    }
+    handleGameboostCompleteSale(message.payload)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || 'GameBoost completion failed.' }));
+    return true;
+  }
   if (message?.type === 'LEDGER_GAMEBOOST_OFFERS_ACTION') {
     if (!isLedgerSender(sender)) {
       sendResponse({ error: 'GameBoost offer requests are only accepted from the Ledger app.' });
@@ -3628,6 +3658,277 @@ async function handleGameboostSyncAll(senderTabId) {
     session: sessionRes,
     ordersFound,
     error: ordersError || (!sessionRes?.ok ? sessionRes?.error : undefined)
+  };
+}
+
+function bgParseGameboostInertiaHtml(html) {
+  if (!html || typeof html !== 'string') return null;
+  const scriptMatch = html.match(/<script[^>]*data-page=["']app["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (scriptMatch?.[1]) {
+    try {
+      return JSON.parse(scriptMatch[1].trim());
+    } catch {}
+  }
+  const divMatch = html.match(/<div[^>]*id=["']app["'][^>]*data-page=["']([^"']+)["']/i);
+  if (divMatch?.[1]) {
+    try {
+      const unescaped = divMatch[1]
+        .replace(/&quot;/g, '"')
+        .replace(/&#039;/g, "'")
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+      return JSON.parse(unescaped);
+    } catch {}
+  }
+  return null;
+}
+
+async function bgPersistGameboostMetaFromPage(page) {
+  if (!page || typeof page !== 'object') return;
+  const props = page.props && typeof page.props === 'object' ? page.props : null;
+  const authUser = props?.auth && typeof props.auth === 'object' ? props.auth.user : null;
+  const rates = props?.exchange_rates && typeof props.exchange_rates === 'object' ? props.exchange_rates : null;
+  const eurToUsd = Number(rates?.eur_to_usd);
+  await saveGameboostMeta({
+    inertiaVersion: typeof page.version === 'string' ? page.version : undefined,
+    sellerId: authUser?.id !== undefined && authUser?.id !== null ? String(authUser.id).trim() : undefined,
+    sellerUsername: typeof authUser?.username === 'string' ? authUser.username.trim() : undefined,
+    sellerChatUid: authUser?.chat_id !== undefined && authUser?.chat_id !== null ? String(authUser.chat_id).trim() : undefined,
+    talkjsToken: typeof authUser?.chat_token === 'string' ? authUser.chat_token.trim() : undefined,
+    eurToUsdRate: Number.isFinite(eurToUsd) && eurToUsd > 0 ? eurToUsd : undefined
+  }).catch(() => {});
+}
+
+async function bgGameboostInertiaGet(path, partialComponent, partialData) {
+  const meta = await loadGameboostMeta();
+  const url = path.startsWith('http')
+    ? path
+    : `https://partner.gameboost.com${path.startsWith('/') ? path : `/${path}`}`;
+  const headers = {
+    Accept: 'text/html, application/xhtml+xml',
+    'X-Inertia': 'true',
+    'X-Requested-With': 'XMLHttpRequest'
+  };
+  if (meta.inertiaVersion) {
+    headers['X-Inertia-Version'] = meta.inertiaVersion;
+  }
+  const xsrfCookie = await chrome.cookies.get({
+    url: 'https://partner.gameboost.com/',
+    name: 'XSRF-TOKEN'
+  }).catch(() => null);
+  if (xsrfCookie?.value) {
+    try {
+      headers['X-XSRF-TOKEN'] = decodeURIComponent(xsrfCookie.value);
+    } catch {
+      headers['X-XSRF-TOKEN'] = xsrfCookie.value;
+    }
+  }
+  if (partialComponent && partialData) {
+    headers['X-Inertia-Partial-Component'] = partialComponent;
+    headers['X-Inertia-Partial-Data'] = partialData;
+  }
+
+  let resp;
+  try {
+    resp = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      headers,
+      cache: 'no-store'
+    });
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Network error reaching GameBoost.' };
+  }
+
+  if (resp.status === 409) {
+    const htmlResp = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store'
+    }).catch(() => null);
+    if (!htmlResp || !htmlResp.ok) {
+      return { ok: false, error: `GameBoost Inertia version mismatch (409). Open partner.gameboost.com and retry.` };
+    }
+    const html = await htmlResp.text().catch(() => '');
+    const page = bgParseGameboostInertiaHtml(html);
+    if (!page) {
+      return { ok: false, error: 'Could not parse GameBoost HTML page after 409.' };
+    }
+    await bgPersistGameboostMetaFromPage(page);
+    return { ok: true, page };
+  }
+
+  if (!resp.ok) {
+    return {
+      ok: false,
+      error: resp.status === 401 || resp.status === 403
+        ? `GameBoost returned HTTP ${resp.status}. Open partner.gameboost.com in a Chrome tab and retry.`
+        : `GameBoost HTTP ${resp.status}`
+    };
+  }
+
+  const text = await resp.text().catch(() => '');
+  const trimmed = text.trim();
+  if (trimmed.startsWith('<')) {
+    const page = bgParseGameboostInertiaHtml(trimmed);
+    if (!page) {
+      return { ok: false, error: 'GameBoost returned HTML/Cloudflare page. Open partner.gameboost.com and retry.' };
+    }
+    await bgPersistGameboostMetaFromPage(page);
+    return { ok: true, page };
+  }
+
+  let page = null;
+  try {
+    page = trimmed ? JSON.parse(trimmed) : null;
+  } catch {
+    return { ok: false, error: 'Invalid GameBoost Inertia JSON.' };
+  }
+  if (!page) {
+    return { ok: false, error: 'Empty GameBoost Inertia response.' };
+  }
+  await bgPersistGameboostMetaFromPage(page);
+  return { ok: true, page };
+}
+
+async function handleGameboostSyncOrder(orderId) {
+  const cleanId = String(orderId || '').replace(/^gb:/i, '').replace(/^#/, '').trim();
+  if (!cleanId) {
+    return { ok: false, error: 'Missing GameBoost order ID.' };
+  }
+  const tabs = await getCandidateGameboostTabs();
+  let lastError = null;
+  for (const tab of tabs) {
+    if (tab?.id === undefined) continue;
+    try {
+      const res = await chrome.tabs.sendMessage(tab.id, {
+        type: 'GAMEBOOST_FETCH_ORDER_DETAIL',
+        requestId: crypto.randomUUID(),
+        orderId: cleanId
+      });
+      if (res?.ok && res.order) {
+        syncGameboostSessionToLedger(undefined, { auto: true }).catch(() => {});
+        return {
+          ok: true,
+          order: res.order,
+          eurToUsdRate: res.eurToUsdRate ?? null
+        };
+      }
+      if (res?.error) lastError = res.error;
+    } catch {}
+  }
+
+  const fallback = await bgGameboostInertiaGet(`/currencies/orders/${encodeURIComponent(cleanId)}`);
+  if (fallback.ok && fallback.page?.props?.currencyOrder) {
+    const meta = await loadGameboostMeta();
+    const rateRaw = Number(fallback.page.props?.exchange_rates?.eur_to_usd);
+    syncGameboostSessionToLedger(undefined, { auto: true }).catch(() => {});
+    return {
+      ok: true,
+      order: fallback.page.props.currencyOrder,
+      eurToUsdRate: Number.isFinite(rateRaw) && rateRaw > 0 ? rateRaw : meta.eurToUsdRate ?? null
+    };
+  }
+
+  return {
+    ok: false,
+    error:
+      fallback.error ||
+      lastError ||
+      (tabs.length > 0
+        ? 'Reload your partner.gameboost.com tab and retry.'
+        : 'Open partner.gameboost.com in a Chrome tab and retry.')
+  };
+}
+
+async function handleGameboostSyncOrders() {
+  const tabs = await getCandidateGameboostTabs();
+  let lastError = null;
+  for (const tab of tabs) {
+    if (tab?.id === undefined) continue;
+    try {
+      const res = await chrome.tabs.sendMessage(tab.id, {
+        type: 'GAMEBOOST_SYNC_ORDERS_NOW'
+      });
+      if (res?.ok && Array.isArray(res.orders)) {
+        syncGameboostSessionToLedger(undefined, { auto: true }).catch(() => {});
+        return {
+          ok: true,
+          orders: res.orders,
+          ordersFound: res.orders.length,
+          eurToUsdRate: res.eurToUsdRate ?? null
+        };
+      }
+      if (res?.error) lastError = res.error;
+    } catch {}
+  }
+
+  const fallback = await bgGameboostInertiaGet(
+    '/top-ups/orders?page=1&per_page=50&sort=-sold_at',
+    'dashboard/currencies/orders/index/page',
+    'currencyOrders,exchange_rates'
+  );
+  if (fallback.ok) {
+    const orders = Array.isArray(fallback.page?.props?.currencyOrders?.data)
+      ? fallback.page.props.currencyOrders.data
+      : [];
+    const meta = await loadGameboostMeta();
+    const rateRaw = Number(fallback.page?.props?.exchange_rates?.eur_to_usd);
+    syncGameboostSessionToLedger(undefined, { auto: true }).catch(() => {});
+    return {
+      ok: true,
+      orders,
+      ordersFound: orders.length,
+      eurToUsdRate: Number.isFinite(rateRaw) && rateRaw > 0 ? rateRaw : meta.eurToUsdRate ?? null
+    };
+  }
+
+  return {
+    ok: false,
+    error:
+      fallback.error ||
+      lastError ||
+      (tabs.length > 0
+        ? 'Reload your partner.gameboost.com tab and retry.'
+        : 'Open partner.gameboost.com in a Chrome tab and retry.')
+  };
+}
+
+async function handleGameboostCompleteSale(payload) {
+  const cleanId = String(payload?.orderId || '').replace(/^gb:/i, '').replace(/^#/, '').trim();
+  if (!cleanId) {
+    return { ok: false, error: 'Missing GameBoost order ID.' };
+  }
+  const tabs = await getCandidateGameboostTabs();
+  if (tabs.length === 0) {
+    return {
+      ok: false,
+      error: 'Open partner.gameboost.com in a Chrome tab and retry.'
+    };
+  }
+  let lastError = null;
+  for (const tab of tabs) {
+    if (tab?.id === undefined) continue;
+    try {
+      const res = await chrome.tabs.sendMessage(tab.id, {
+        type: 'GAMEBOOST_COMPLETE_ORDER_SALE',
+        requestId: crypto.randomUUID(),
+        orderId: cleanId,
+        proofBase64: payload?.proofBase64 || '',
+        mimeType: payload?.mimeType || 'image/png',
+        filename: payload?.filename || `proof-${cleanId}.png`
+      });
+      if (res && typeof res === 'object' && res.ok === true) {
+        return res;
+      }
+      if (res?.error) lastError = res.error;
+    } catch {}
+  }
+  return {
+    ok: false,
+    error: lastError || 'Reload your partner.gameboost.com tab and retry.'
   };
 }
 

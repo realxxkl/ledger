@@ -193,6 +193,208 @@ export function requestU7buyMessages(
   })
 }
 
+export function hasGameboostOrderRelay(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    document.documentElement?.dataset?.gameboostOrderRelay === "1"
+  )
+}
+
+export function blobToBase64Payload(blob: Blob): Promise<{ base64: string; mimeType: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : ""
+      const base64 = result.replace(/^data:[^;]+;base64,/i, "")
+      if (!base64) {
+        reject(new Error("Could not encode proof screenshot."))
+        return
+      }
+      resolve({
+        base64,
+        mimeType: blob.type || "image/png",
+      })
+    }
+    reader.onerror = () => reject(new Error("Could not read proof screenshot."))
+    reader.readAsDataURL(blob)
+  })
+}
+
+export function requestGameboostOrderDetail(orderId: string): Promise<{
+  ok: boolean
+  order?: Record<string, unknown>
+  eurToUsdRate?: number | null
+  error?: string
+}> {
+  if (!hasGameboostOrderRelay()) {
+    return Promise.resolve({ ok: false, error: "Reload the Chrome extension (v1.2.2+) and refresh this page." })
+  }
+  return new Promise((resolve) => {
+    const requestId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+    const timeout = window.setTimeout(() => {
+      window.removeEventListener("message", handleMessage)
+      resolve({ ok: false, error: "Timed out waiting for extension GameBoost order fetch." })
+    }, 25000)
+
+    const handleMessage = (event: MessageEvent) => {
+      if (
+        event.source !== window ||
+        event.origin !== window.location.origin ||
+        event.data?.source !== "LEDGER_GAMEBOOST_SYNC_ORDER_RESULT" ||
+        event.data?.requestId !== requestId
+      ) {
+        return
+      }
+      window.clearTimeout(timeout)
+      window.removeEventListener("message", handleMessage)
+      const payload = event.data.payload
+      if (!payload || typeof payload !== "object") {
+        resolve({ ok: false, error: "Invalid extension response." })
+        return
+      }
+      resolve(payload as { ok: boolean; order?: Record<string, unknown>; eurToUsdRate?: number | null; error?: string })
+    }
+
+    window.addEventListener("message", handleMessage)
+    window.postMessage(
+      {
+        source: "LEDGER_GAMEBOOST_SYNC_ORDER_REQUEST",
+        requestId,
+        orderId,
+      },
+      window.location.origin,
+    )
+  })
+}
+
+export function requestGameboostOrdersSync(): Promise<{
+  ok: boolean
+  orders?: Array<Record<string, unknown>>
+  ordersFound?: number
+  eurToUsdRate?: number | null
+  error?: string
+}> {
+  if (!hasGameboostOrderRelay()) {
+    return Promise.resolve({ ok: false, error: "Reload the Chrome extension (v1.2.2+) and refresh this page." })
+  }
+  return new Promise((resolve) => {
+    const requestId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+    const timeout = window.setTimeout(() => {
+      window.removeEventListener("message", handleMessage)
+      resolve({ ok: false, error: "Timed out waiting for extension GameBoost orders sync." })
+    }, 30000)
+
+    const handleMessage = (event: MessageEvent) => {
+      if (
+        event.source !== window ||
+        event.origin !== window.location.origin ||
+        event.data?.source !== "LEDGER_GAMEBOOST_SYNC_ORDERS_RESULT" ||
+        event.data?.requestId !== requestId
+      ) {
+        return
+      }
+      window.clearTimeout(timeout)
+      window.removeEventListener("message", handleMessage)
+      const payload = event.data.payload
+      if (!payload || typeof payload !== "object") {
+        resolve({ ok: false, error: "Invalid extension response." })
+        return
+      }
+      resolve(
+        payload as {
+          ok: boolean
+          orders?: Array<Record<string, unknown>>
+          ordersFound?: number
+          eurToUsdRate?: number | null
+          error?: string
+        },
+      )
+    }
+
+    window.addEventListener("message", handleMessage)
+    window.postMessage(
+      {
+        source: "LEDGER_GAMEBOOST_SYNC_ORDERS_REQUEST",
+        requestId,
+      },
+      window.location.origin,
+    )
+  })
+}
+
+export function requestGameboostCompleteSale(payload: {
+  orderId: string
+  proofBase64: string
+  mimeType: string
+  filename: string
+}): Promise<{
+  ok: boolean
+  dealCompleted?: boolean
+  alreadyCompleted?: boolean
+  chatId?: string | null
+  error?: string
+}> {
+  if (!hasGameboostOrderRelay()) {
+    return Promise.resolve({ ok: false, error: "Reload the Chrome extension (v1.2.2+) and refresh this page." })
+  }
+  return new Promise((resolve) => {
+    const requestId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+    const timeout = window.setTimeout(() => {
+      window.removeEventListener("message", handleMessage)
+      resolve({ ok: false, error: "Timed out waiting for extension GameBoost order completion." })
+    }, 45000)
+
+    const handleMessage = (event: MessageEvent) => {
+      if (
+        event.source !== window ||
+        event.origin !== window.location.origin ||
+        event.data?.source !== "LEDGER_GAMEBOOST_COMPLETE_SALE_RESULT" ||
+        event.data?.requestId !== requestId
+      ) {
+        return
+      }
+      window.clearTimeout(timeout)
+      window.removeEventListener("message", handleMessage)
+      const resPayload = event.data.payload
+      if (!resPayload || typeof resPayload !== "object") {
+        resolve({ ok: false, error: "Invalid extension response." })
+        return
+      }
+      resolve(
+        resPayload as {
+          ok: boolean
+          dealCompleted?: boolean
+          alreadyCompleted?: boolean
+          chatId?: string | null
+          error?: string
+        },
+      )
+    }
+
+    window.addEventListener("message", handleMessage)
+    window.postMessage(
+      {
+        source: "LEDGER_GAMEBOOST_COMPLETE_SALE_REQUEST",
+        requestId,
+        payload,
+      },
+      window.location.origin,
+    )
+  })
+}
+
 export function requestGameboostSessionSync(): Promise<{ ok: boolean; error?: string }> {
   if (
     typeof window === "undefined" ||

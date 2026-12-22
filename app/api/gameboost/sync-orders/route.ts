@@ -23,36 +23,54 @@ export async function POST(request: NextRequest) {
     }
 
     await ensureOrderTrackingSchema()
+    const body = (await request.json().catch(() => null)) as {
+      orders?: unknown
+      eurToUsdRate?: number | string | null
+    } | null
     const gbSession = await getLatestGameboostSession()
-    if (!gbSession) {
-      return NextResponse.json(
-        { error: "No GameBoost session saved on Ledger. Open partner.gameboost.com and click [Sync GameBoost] in the extension." },
-        { status: 400 },
+
+    let rows: Array<Record<string, unknown>> = []
+    let eurToUsdRate: number | null = gbSession?.eurToUsdRate ?? null
+
+    if (body && Array.isArray(body.orders)) {
+      rows = body.orders.filter(
+        (row): row is Record<string, unknown> => Boolean(row && typeof row === "object" && !Array.isArray(row)),
       )
+      const bodyRate = Number(body.eurToUsdRate)
+      if (Number.isFinite(bodyRate) && bodyRate > 0) {
+        eurToUsdRate = bodyRate
+      }
+    } else {
+      if (!gbSession) {
+        return NextResponse.json(
+          { error: "No GameBoost session saved on Ledger. Open partner.gameboost.com and click [Sync GameBoost] in the extension." },
+          { status: 400 },
+        )
+      }
+
+      const res = await gameboostInertiaGet<{
+        currencyOrders?: { data?: Array<Record<string, unknown>> }
+        exchange_rates?: { eur_to_usd?: number | string }
+      }>(gbSession, "/top-ups/orders?page=1&per_page=50&sort=-sold_at", {
+        partialComponent: "dashboard/currencies/orders/index/page",
+        partialData: "currencyOrders,exchange_rates",
+        referer: "https://partner.gameboost.com/top-ups/orders",
+      })
+
+      if (!res.ok) {
+        return NextResponse.json(
+          { error: res.error || "Could not fetch GameBoost orders." },
+          { status: res.authError ? 401 : 502 },
+        )
+      }
+
+      rows = Array.isArray(res.props?.currencyOrders?.data)
+        ? res.props!.currencyOrders!.data
+        : []
+      const eurRateRaw = Number(res.props?.exchange_rates?.eur_to_usd)
+      eurToUsdRate =
+        Number.isFinite(eurRateRaw) && eurRateRaw > 0 ? eurRateRaw : gbSession.eurToUsdRate
     }
-
-    const res = await gameboostInertiaGet<{
-      currencyOrders?: { data?: Array<Record<string, unknown>> }
-      exchange_rates?: { eur_to_usd?: number | string }
-    }>(gbSession, "/top-ups/orders?page=1&per_page=50&sort=-sold_at", {
-      partialComponent: "dashboard/currencies/orders/index/page",
-      partialData: "currencyOrders,exchange_rates",
-      referer: "https://partner.gameboost.com/top-ups/orders",
-    })
-
-    if (!res.ok) {
-      return NextResponse.json(
-        { error: res.error || "Could not fetch GameBoost orders." },
-        { status: res.authError ? 401 : 502 },
-      )
-    }
-
-    const rows = Array.isArray(res.props?.currencyOrders?.data)
-      ? res.props!.currencyOrders!.data
-      : []
-    const eurRateRaw = Number(res.props?.exchange_rates?.eur_to_usd)
-    const eurToUsdRate =
-      Number.isFinite(eurRateRaw) && eurRateRaw > 0 ? eurRateRaw : gbSession.eurToUsdRate
 
     const [savedPresets, savedFees] = await Promise.all([
       db.select({ name: presets.name, cost: presets.cost }).from(presets),

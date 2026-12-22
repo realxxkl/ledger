@@ -4,11 +4,21 @@ import { type ChangeEvent, useEffect, useRef, useState } from "react"
 import { Check, Copy, Download, Eye, ImagePlus, LoaderCircle, Send, X } from "lucide-react"
 import { prepareProofFile } from "@/components/confirm-order-completion-dialog"
 import {
+  blobToBase64Payload,
+  hasGameboostOrderRelay,
   isMarketplaceSessionErrorMessage,
   requestExtensionCookieSync,
+  requestGameboostCompleteSale,
   requestGameboostSessionSync,
   requestU7buySessionSync,
 } from "@/lib/playerok-extension-bridge"
+
+function extensionFromMime(mimeType?: string): string {
+  const clean = (mimeType || "").toLowerCase()
+  if (clean.includes("jpeg") || clean.includes("jpg")) return "jpg"
+  if (clean.includes("webp")) return "webp"
+  return "png"
+}
 
 async function convertBlobToPng(blob: Blob): Promise<Blob> {
   if (blob.type === "image/png") return blob
@@ -42,6 +52,7 @@ async function convertBlobToPng(blob: Blob): Promise<Blob> {
 export function ProofViewer({
   proofImageUrl,
   orderLabel,
+  externalOrderId,
   vbucksAfter,
   orderId,
   isPlayerokOrder,
@@ -53,6 +64,7 @@ export function ProofViewer({
 }: {
   proofImageUrl?: string
   orderLabel: string
+  externalOrderId?: string
   vbucksAfter?: number
   orderId?: string
   isPlayerokOrder?: boolean
@@ -136,6 +148,74 @@ export function ProofViewer({
       ? `${marketplaceLabel}: Deal marked, message not sent`
       : `${marketplaceLabel}: Not delivered yet`
 
+  async function tryGameboostExtensionCompleteSale(
+    proofSource: Blob | string | undefined,
+    messageAlreadySent: boolean,
+    allowWithoutImage: boolean,
+    forceMsg: boolean,
+  ): Promise<
+    | { handled: false }
+    | { handled: true; ok: true; response: Response; payload: Record<string, unknown> }
+    | { handled: true; ok: false; error: string }
+  > {
+    if (!orderId || !deliverEndpoint || !isGameboost || !hasGameboostOrderRelay()) {
+      return { handled: false }
+    }
+    let proofBlob: Blob | null = null
+    if (proofSource instanceof Blob) {
+      proofBlob = proofSource
+    } else if (typeof proofSource === "string" && proofSource.trim()) {
+      const imgResp = await fetch(proofSource).catch(() => null)
+      if (imgResp?.ok) {
+        proofBlob = await imgResp.blob().catch(() => null)
+      }
+    }
+    if (!proofBlob) {
+      return { handled: false }
+    }
+    if (!messageAlreadySent) {
+      await requestGameboostSessionSync().catch(() => null)
+    }
+    let encoded: { base64: string; mimeType: string }
+    try {
+      encoded = await blobToBase64Payload(proofBlob)
+    } catch (err) {
+      return {
+        handled: true,
+        ok: false,
+        error: err instanceof Error ? err.message : "Could not read proof screenshot.",
+      }
+    }
+    const rawId = externalOrderId || orderLabel || orderId
+    const cleanId = rawId.replace(/^gb:/i, "").replace(/^#/, "").trim() || orderId
+    const filename = `proof-${cleanId}.${extensionFromMime(encoded.mimeType)}`
+    const saleRes = await requestGameboostCompleteSale({
+      orderId: rawId,
+      proofBase64: encoded.base64,
+      mimeType: encoded.mimeType,
+      filename,
+    })
+    if (!saleRes.ok) {
+      return {
+        handled: true,
+        ok: false,
+        error: saleRes.error || "Could not complete order on GameBoost via extension.",
+      }
+    }
+    const finalRes = await fetch(deliverEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dealCompletedByExtension: true,
+        ...(saleRes.chatId ? { chatId: saleRes.chatId } : {}),
+        allowWithoutImage,
+        forceSendMessage: forceMsg,
+      }),
+    })
+    const finalPayload = (await finalRes.json().catch(() => ({}))) as Record<string, unknown>
+    return { handled: true, ok: true, response: finalRes, payload: finalPayload }
+  }
+
   async function handleDeliverToPlayerok() {
     if (!orderId || !deliverEndpoint || sendingToPlayerok || uploadingProof) return
     setSendingToPlayerok(true)
@@ -148,14 +228,41 @@ export function ProofViewer({
       })
       let payload = await response.json().catch(() => ({}))
       if ((!response.ok || payload?.error) && isMarketplaceSessionErrorMessage(payload?.error)) {
-        const synced = await syncSessionForMarketplace()
-        if (synced.ok) {
-          response = await fetch(deliverEndpoint, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ allowWithoutImage: !proofImageUrl }),
-          })
-          payload = await response.json().catch(() => ({}))
+        if (isGameboost && !payload?.dealCompleted && hasGameboostOrderRelay()) {
+          const relayed = await tryGameboostExtensionCompleteSale(
+            proofImageUrl,
+            Boolean(payload?.messageSent ?? playerokMessageSent),
+            !proofImageUrl,
+            false,
+          )
+          if (relayed.handled) {
+            if (!relayed.ok) {
+              await onChange?.()
+              throw new Error(relayed.error)
+            }
+            response = relayed.response
+            payload = relayed.payload
+          } else {
+            const synced = await syncSessionForMarketplace()
+            if (synced.ok) {
+              response = await fetch(deliverEndpoint, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ allowWithoutImage: !proofImageUrl }),
+              })
+              payload = await response.json().catch(() => ({}))
+            }
+          }
+        } else {
+          const synced = await syncSessionForMarketplace()
+          if (synced.ok) {
+            response = await fetch(deliverEndpoint, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ allowWithoutImage: !proofImageUrl }),
+            })
+            payload = await response.json().catch(() => ({}))
+          }
         }
       }
       await onChange?.()
@@ -191,16 +298,45 @@ export function ProofViewer({
       let response = await sendFormData()
       let payload = await response.json().catch(() => ({}))
       if ((!response.ok || payload?.error) && isMarketplaceSessionErrorMessage(payload?.error)) {
-        const synced = await syncSessionForMarketplace()
-        if (synced.ok) {
-          response = payload?.proofImageUrl
-            ? await fetch(deliverEndpoint, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ allowWithoutImage: false, forceSendMessage: true }),
-              })
-            : await sendFormData()
-          payload = await response.json().catch(() => ({}))
+        if (isGameboost && !payload?.dealCompleted && hasGameboostOrderRelay()) {
+          const relayed = await tryGameboostExtensionCompleteSale(
+            prepared,
+            Boolean(payload?.messageSent ?? playerokMessageSent),
+            false,
+            true,
+          )
+          if (relayed.handled) {
+            if (!relayed.ok) {
+              await onChange?.()
+              throw new Error(relayed.error)
+            }
+            response = relayed.response
+            payload = relayed.payload
+          } else {
+            const synced = await syncSessionForMarketplace()
+            if (synced.ok) {
+              response = payload?.proofImageUrl
+                ? await fetch(deliverEndpoint, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ allowWithoutImage: false, forceSendMessage: true }),
+                  })
+                : await sendFormData()
+              payload = await response.json().catch(() => ({}))
+            }
+          }
+        } else {
+          const synced = await syncSessionForMarketplace()
+          if (synced.ok) {
+            response = payload?.proofImageUrl
+              ? await fetch(deliverEndpoint, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ allowWithoutImage: false, forceSendMessage: true }),
+                })
+              : await sendFormData()
+            payload = await response.json().catch(() => ({}))
+          }
         }
       }
       await onChange?.()

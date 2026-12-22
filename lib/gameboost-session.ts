@@ -410,11 +410,17 @@ export async function gameboostInertiaGet<T = Record<string, unknown>>(
   }
 
   if (response.status === 401 || response.status === 403) {
+    const isCloudflare =
+      response.status === 403 &&
+      (Boolean(response.headers.get("server")?.toLowerCase().includes("cloudflare")) ||
+        Boolean(response.headers.get("cf-ray")))
     return {
       ok: false,
       status: response.status,
       props: null,
-      error: `GameBoost blocked or unauthorized (${response.status}). Sync GameBoost in the extension and retry.`,
+      error: isCloudflare
+        ? "GameBoost blocked server request via Cloudflare (403). Reload the Chrome extension (v1.2.2+) and keep partner.gameboost.com open, then retry."
+        : `GameBoost blocked or unauthorized (${response.status}). Sync GameBoost in the extension and retry.`,
       authError: true,
     }
   }
@@ -655,6 +661,10 @@ export async function gameboostApiMutate<T = Record<string, unknown>>(
   }
 
   if (response.status === 401 || response.status === 403 || response.status === 419) {
+    const isCloudflare =
+      response.status === 403 &&
+      (Boolean(response.headers.get("server")?.toLowerCase().includes("cloudflare")) ||
+        Boolean(response.headers.get("cf-ray")))
     return {
       ok: false,
       status: response.status,
@@ -662,7 +672,9 @@ export async function gameboostApiMutate<T = Record<string, unknown>>(
       error:
         response.status === 419
           ? "GameBoost CSRF/XSRF token expired (419). Sync GameBoost in the extension and retry."
-          : `GameBoost session blocked or unauthorized (${response.status}). Sync GameBoost in the extension and retry.`,
+          : isCloudflare
+            ? "GameBoost blocked server request via Cloudflare (403). Reload the Chrome extension (v1.2.2+) and keep partner.gameboost.com open, then retry."
+            : `GameBoost session blocked or unauthorized (${response.status}). Sync GameBoost in the extension and retry.`,
       authError: true,
     }
   }

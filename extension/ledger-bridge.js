@@ -21,6 +21,7 @@
   const GAMEBOOST_SEND_MESSAGES_RESPONSE_SOURCE = 'LEDGER_GAMEBOOST_SEND_MESSAGES_RESULT';
 
   document.documentElement.dataset.playerokBridge = '1';
+  document.documentElement.dataset.gameboostOrderRelay = '1';
 
   window.addEventListener('message', (event) => {
     if (
@@ -375,6 +376,102 @@
         payload: error
           ? { error: 'Could not reach the extension. Check that it is enabled and reloaded.' }
           : response || { error: 'The extension returned no result.' }
+      }, window.location.origin);
+    });
+  });
+
+  window.addEventListener('message', (event) => {
+    if (
+      event.source !== window ||
+      event.origin !== window.location.origin ||
+      event.data?.source !== 'LEDGER_GAMEBOOST_SYNC_ORDER_REQUEST'
+    ) {
+      return;
+    }
+
+    const { requestId, orderId } = event.data;
+    if (
+      typeof requestId !== 'string' ||
+      !/^[a-zA-Z0-9-]{1,100}$/.test(requestId) ||
+      typeof orderId !== 'string' ||
+      !orderId.trim()
+    ) {
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'LEDGER_GAMEBOOST_SYNC_ORDER',
+      orderId: orderId.trim()
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      window.postMessage({
+        source: 'LEDGER_GAMEBOOST_SYNC_ORDER_RESULT',
+        requestId,
+        payload: error
+          ? { ok: false, error: 'Could not reach the extension. Check that it is enabled and reloaded.' }
+          : response || { ok: false, error: 'The extension returned no result.' }
+      }, window.location.origin);
+    });
+  });
+
+  window.addEventListener('message', (event) => {
+    if (
+      event.source !== window ||
+      event.origin !== window.location.origin ||
+      event.data?.source !== 'LEDGER_GAMEBOOST_SYNC_ORDERS_REQUEST'
+    ) {
+      return;
+    }
+
+    const { requestId } = event.data;
+    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(requestId)) {
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'LEDGER_GAMEBOOST_SYNC_ORDERS'
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      window.postMessage({
+        source: 'LEDGER_GAMEBOOST_SYNC_ORDERS_RESULT',
+        requestId,
+        payload: error
+          ? { ok: false, error: 'Could not reach the extension. Check that it is enabled and reloaded.' }
+          : response || { ok: false, error: 'The extension returned no result.' }
+      }, window.location.origin);
+    });
+  });
+
+  window.addEventListener('message', (event) => {
+    if (
+      event.source !== window ||
+      event.origin !== window.location.origin ||
+      event.data?.source !== 'LEDGER_GAMEBOOST_COMPLETE_SALE_REQUEST'
+    ) {
+      return;
+    }
+
+    const { requestId, payload } = event.data;
+    if (
+      typeof requestId !== 'string' ||
+      !/^[a-zA-Z0-9-]{1,100}$/.test(requestId) ||
+      !payload ||
+      typeof payload !== 'object'
+    ) {
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'LEDGER_GAMEBOOST_COMPLETE_SALE',
+      payload
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      window.postMessage({
+        source: 'LEDGER_GAMEBOOST_COMPLETE_SALE_RESULT',
+        requestId,
+        payload: error
+          ? { ok: false, error: 'Could not reach the extension. Check that it is enabled and reloaded.' }
+          : response || { ok: false, error: 'The extension returned no result.' }
       }, window.location.origin);
     });
   });

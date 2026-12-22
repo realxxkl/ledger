@@ -25,10 +25,14 @@ import {
   type OrderSortOption,
 } from "@/lib/order-sort"
 import {
+  blobToBase64Payload,
+  hasGameboostOrderRelay,
   isMarketplaceSessionErrorMessage,
   isPlayerokCookieErrorMessage,
   requestExtensionCookieSync,
+  requestGameboostCompleteSale,
   requestGameboostMessages,
+  requestGameboostOrdersSync,
   requestGameboostSessionSync,
   requestU7buyMessages,
   requestU7buySessionSync,
@@ -593,6 +597,30 @@ export function PendingOrders({
     setServerSyncNotice("")
     setServerSyncError("")
     try {
+      let extErr: string | undefined
+      if (hasGameboostOrderRelay()) {
+        const extRes = await requestGameboostOrdersSync()
+        if (extRes.ok && Array.isArray(extRes.orders)) {
+          const relayRes = await fetch("/api/gameboost/sync-orders", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              orders: extRes.orders,
+              eurToUsdRate: extRes.eurToUsdRate ?? null,
+            }),
+          })
+          const relayData = await relayRes.json().catch(() => ({}))
+          if (!relayRes.ok) {
+            throw new Error(relayData.error || `Server error (HTTP ${relayRes.status})`)
+          }
+          setServerSyncNotice(
+            relayData.message || `GameBoost sync completed (${relayData.ordersFound ?? 0} scanned, ${relayData.created ?? 0} new, ${relayData.updated ?? 0} updated).`,
+          )
+          await onChange()
+          return
+        }
+        extErr = extRes.error
+      }
       let response = await fetch("/api/gameboost/sync-orders", { method: "POST" })
       let data = await response.json().catch(() => ({}))
       if (!response.ok && isMarketplaceSessionErrorMessage(data?.error)) {
@@ -603,7 +631,9 @@ export function PendingOrders({
         }
       }
       if (!response.ok) {
-        throw new Error(data.error || `Server error (HTTP ${response.status})`)
+        const serverErr = typeof data.error === "string" ? data.error : ""
+        const preferExtErr = Boolean(extErr && /cloudflare|403/i.test(serverErr))
+        throw new Error((preferExtErr ? extErr : serverErr) || extErr || `Server error (HTTP ${response.status})`)
       }
       setServerSyncNotice(
         data.message || `GameBoost sync completed (${data.ordersFound ?? 0} scanned, ${data.created ?? 0} new, ${data.updated ?? 0} updated).`,
@@ -1172,42 +1202,134 @@ export function PendingOrders({
           | { attempted?: boolean; messageSent?: boolean; dealCompleted?: boolean; error?: string | null }
           | undefined
         if (pk?.attempted && pk?.error && isMarketplaceSessionErrorMessage(pk.error)) {
-          const synced = isGb
-            ? await requestGameboostSessionSync()
-            : isU7
-              ? await requestU7buySessionSync()
-              : await requestExtensionCookieSync({ refreshFirst: true })
-          if (synced.ok) {
-            const allowWithoutImage = !(completion?.proofFile || result?.proofImageUrl || order.proofImageUrl)
-            const retryEndpoint = isGb
-              ? `/api/orders/${order.id}/gameboost-deliver`
-              : isU7
-                ? `/api/orders/${order.id}/u7buy-deliver`
-                : `/api/orders/${order.id}/playerok-deliver`
-            const retryRes = await fetch(
-              retryEndpoint,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  allowWithoutImage,
-                  ...(completion?.completionMessage?.trim()
-                    ? { completionMessage: completion.completionMessage.trim() }
-                    : {}),
-                }),
-              },
-            ).catch(() => null)
-            if (retryRes) {
-              const retryPayload = await retryRes.json().catch(() => null)
-              if (retryPayload && typeof retryPayload === "object") {
-                pk = retryPayload as {
-                  attempted?: boolean
-                  messageSent?: boolean
-                  dealCompleted?: boolean
-                  error?: string | null
+          const allowWithoutImage = !(completion?.proofFile || result?.proofImageUrl || order.proofImageUrl)
+          if (isGb && !pk.dealCompleted && hasGameboostOrderRelay() && order.u7buyOrderId) {
+            let proofBlob: Blob | null = completion?.proofFile ?? null
+            if (!proofBlob) {
+              const proofUrl = result?.proofImageUrl || order.proofImageUrl
+              if (proofUrl) {
+                const imgResp = await fetch(proofUrl).catch(() => null)
+                if (imgResp?.ok) {
+                  proofBlob = await imgResp.blob().catch(() => null)
                 }
               }
-              await onChange()
+            }
+            if (proofBlob) {
+              if (!pk.messageSent) {
+                await requestGameboostSessionSync().catch(() => null)
+              }
+              try {
+                const encoded = await blobToBase64Payload(proofBlob)
+                const cleanId = order.u7buyOrderId.replace(/^gb:/i, "").replace(/^#/, "").trim() || order.id
+                const ext = encoded.mimeType.toLowerCase().includes("jpeg")
+                  ? "jpg"
+                  : encoded.mimeType.toLowerCase().includes("webp")
+                    ? "webp"
+                    : "png"
+                const saleRes = await requestGameboostCompleteSale({
+                  orderId: order.u7buyOrderId,
+                  proofBase64: encoded.base64,
+                  mimeType: encoded.mimeType,
+                  filename: `proof-${cleanId}.${ext}`,
+                })
+                if (saleRes.ok) {
+                  const retryRes = await fetch(`/api/orders/${order.id}/gameboost-deliver`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      dealCompletedByExtension: true,
+                      ...(saleRes.chatId ? { chatId: saleRes.chatId } : {}),
+                      allowWithoutImage,
+                      ...(completion?.completionMessage?.trim()
+                        ? { completionMessage: completion.completionMessage.trim() }
+                        : {}),
+                    }),
+                  }).catch(() => null)
+                  if (retryRes) {
+                    const retryPayload = await retryRes.json().catch(() => null)
+                    if (retryPayload && typeof retryPayload === "object") {
+                      pk = retryPayload as {
+                        attempted?: boolean
+                        messageSent?: boolean
+                        dealCompleted?: boolean
+                        error?: string | null
+                      }
+                    }
+                    await onChange()
+                  }
+                } else {
+                  pk = { ...pk, error: saleRes.error || pk.error }
+                }
+              } catch (relayErr) {
+                pk = {
+                  ...pk,
+                  error: relayErr instanceof Error ? relayErr.message : pk.error,
+                }
+              }
+            } else {
+              const synced = await requestGameboostSessionSync()
+              if (synced.ok) {
+                const retryRes = await fetch(`/api/orders/${order.id}/gameboost-deliver`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    allowWithoutImage,
+                    ...(completion?.completionMessage?.trim()
+                      ? { completionMessage: completion.completionMessage.trim() }
+                      : {}),
+                  }),
+                }).catch(() => null)
+                if (retryRes) {
+                  const retryPayload = await retryRes.json().catch(() => null)
+                  if (retryPayload && typeof retryPayload === "object") {
+                    pk = retryPayload as {
+                      attempted?: boolean
+                      messageSent?: boolean
+                      dealCompleted?: boolean
+                      error?: string | null
+                    }
+                  }
+                  await onChange()
+                }
+              }
+            }
+          } else {
+            const synced = isGb
+              ? await requestGameboostSessionSync()
+              : isU7
+                ? await requestU7buySessionSync()
+                : await requestExtensionCookieSync({ refreshFirst: true })
+            if (synced.ok) {
+              const retryEndpoint = isGb
+                ? `/api/orders/${order.id}/gameboost-deliver`
+                : isU7
+                  ? `/api/orders/${order.id}/u7buy-deliver`
+                  : `/api/orders/${order.id}/playerok-deliver`
+              const retryRes = await fetch(
+                retryEndpoint,
+                {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    allowWithoutImage,
+                    ...(completion?.completionMessage?.trim()
+                      ? { completionMessage: completion.completionMessage.trim() }
+                      : {}),
+                  }),
+                },
+              ).catch(() => null)
+              if (retryRes) {
+                const retryPayload = await retryRes.json().catch(() => null)
+                if (retryPayload && typeof retryPayload === "object") {
+                  pk = retryPayload as {
+                    attempted?: boolean
+                    messageSent?: boolean
+                    dealCompleted?: boolean
+                    error?: string | null
+                  }
+                }
+                await onChange()
+              }
             }
           }
         }
@@ -1960,6 +2082,7 @@ export function PendingOrders({
                     <ProofViewer
                       proofImageUrl={order.proofImageUrl}
                       orderLabel={order.u7buyOrderId || order.id}
+                      externalOrderId={order.u7buyOrderId}
                       vbucksAfter={order.vbucksAfter}
                       orderId={order.id}
                       isPlayerokOrder={isPlayerokEntry(order)}

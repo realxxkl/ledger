@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Playerok, U7BUY & GameBoost Ledger Bridge",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Syncs Playerok, U7BUY & GameBoost offers and orders with the Ledger, runs Epic Auth, and sends reviewed buyer messages.",
   "permissions": [
     "storage",

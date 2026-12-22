@@ -730,6 +730,30 @@
     emitSessionCaptured(false);
   }, 1500);
 
+  function parseInertiaHtmlPage(html) {
+    if (!html || typeof html !== 'string') return null;
+    const scriptMatch = html.match(/<script[^>]*data-page=["']app["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (scriptMatch?.[1]) {
+      try {
+        return JSON.parse(scriptMatch[1].trim());
+      } catch {}
+    }
+    const divMatch = html.match(/<div[^>]*id=["']app["'][^>]*data-page=["']([^"']+)["']/i);
+    if (divMatch?.[1]) {
+      try {
+        const unescaped = divMatch[1]
+          .replace(/&quot;/g, '"')
+          .replace(/&#039;/g, "'")
+          .replace(/&#39;/g, "'")
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&amp;/g, '&');
+        return JSON.parse(unescaped);
+      } catch {}
+    }
+    return null;
+  }
+
   async function gbInertiaGet(path, partialComponent, partialData) {
     const headers = {
       Accept: 'text/html, application/xhtml+xml',
@@ -751,9 +775,8 @@
     if (resp.status === 409) {
       const htmlResp = await nativeFetch(path, { method: 'GET', credentials: 'same-origin' });
       const html = await htmlResp.text().catch(() => '');
-      const m = html.match(/<script[^>]*data-page=["']app["'][^>]*>([\s\S]*?)<\/script>/i);
-      if (m?.[1]) {
-        const page = JSON.parse(m[1].trim());
+      const page = parseInertiaHtmlPage(html);
+      if (page) {
         ingestInertiaPageObject(page);
         return { ok: true, page };
       }
@@ -762,10 +785,167 @@
     if (!resp.ok) {
       return { ok: false, error: `GameBoost HTTP ${resp.status}` };
     }
-    const page = await resp.json().catch(() => null);
+    const rawText = await resp.text().catch(() => '');
+    const trimmed = rawText.trim();
+    if (trimmed.startsWith('<')) {
+      const page = parseInertiaHtmlPage(trimmed);
+      if (page) {
+        ingestInertiaPageObject(page);
+        return { ok: true, page };
+      }
+      return { ok: false, error: 'GameBoost returned HTML instead of Inertia JSON.' };
+    }
+    let page = null;
+    try {
+      page = trimmed ? JSON.parse(trimmed) : null;
+    } catch {
+      return { ok: false, error: 'Invalid GameBoost Inertia JSON' };
+    }
     if (!page) return { ok: false, error: 'Invalid GameBoost Inertia JSON' };
     ingestInertiaPageObject(page);
     return { ok: true, page };
+  }
+
+  async function gbUploadDirectMedia(proofBase64, mimeType, filename) {
+    const cleanMime = String(mimeType || 'image/png').trim() || 'image/png';
+    const cleanName = String(filename || 'proof.png').trim() || 'proof.png';
+    const rawB64 = String(proofBase64 || '').trim().replace(/^data:[^;]+;base64,/i, '');
+    if (!rawB64) {
+      return { ok: false, error: 'Missing proof screenshot data.' };
+    }
+    let binStr = '';
+    try {
+      binStr = atob(rawB64);
+    } catch {
+      return { ok: false, error: 'Invalid proof screenshot base64 payload.' };
+    }
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+
+    const jsonHeaders = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest'
+    };
+    const xsrf = getXsrfToken();
+    if (xsrf) jsonHeaders['X-XSRF-TOKEN'] = xsrf;
+
+    const initResp = await nativeFetch('/direct-uploads', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        purpose: 'temporary-media',
+        file_name: cleanName,
+        content_type: cleanMime,
+        size: bytes.byteLength,
+        width: null,
+        height: null,
+        disk: null,
+        asset_type: null,
+        game: null
+      })
+    });
+    if (!initResp.ok) {
+      const errTxt = await initResp.text().catch(() => '');
+      return {
+        ok: false,
+        error: `GameBoost direct upload init failed (HTTP ${initResp.status})${errTxt ? `: ${errTxt.slice(0, 140)}` : ''}`
+      };
+    }
+    const initData = await initResp.json().catch(() => null);
+    const uuid = initData?.uuid ? String(initData.uuid).trim() : '';
+    if (!uuid) {
+      return { ok: false, error: 'GameBoost direct upload init returned no uuid.' };
+    }
+
+    let completeBody = {};
+    if (Array.isArray(initData?.multipart?.parts) && initData.multipart.parts.length > 0) {
+      const partSize = Number(initData.multipart.part_size) || 5 * 1024 * 1024;
+      const completedParts = [];
+      for (const part of initData.multipart.parts) {
+        const partNumber = Number(part.part_number);
+        const start = (partNumber - 1) * partSize;
+        const slice = bytes.subarray(start, Math.min(start + partSize, bytes.byteLength));
+        const putResp = await nativeFetch(part.url, {
+          method: 'PUT',
+          body: slice
+        });
+        if (!putResp.ok) {
+          return {
+            ok: false,
+            error: `GameBoost multipart proof upload failed (part ${partNumber}, HTTP ${putResp.status}).`
+          };
+        }
+        const etag = putResp.headers.get('etag') || '';
+        completedParts.push({ part_number: partNumber, etag });
+      }
+      completeBody = { parts: completedParts };
+    } else if (initData?.url) {
+      const forbiddenHeaderRe = /^(host|content-length|origin|referer|user-agent|connection|sec-|proxy-)/i;
+      const putHeaders = {};
+      if (initData.headers && typeof initData.headers === 'object') {
+        for (const [k, v] of Object.entries(initData.headers)) {
+          if (forbiddenHeaderRe.test(k)) continue;
+          if (v !== undefined && v !== null) putHeaders[k] = String(v);
+        }
+      }
+      if (!Object.keys(putHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+        putHeaders['Content-Type'] = cleanMime;
+      }
+      const putResp = await nativeFetch(initData.url, {
+        method: 'PUT',
+        headers: putHeaders,
+        body: bytes
+      });
+      if (!putResp.ok) {
+        return {
+          ok: false,
+          error: `GameBoost presigned proof upload failed (HTTP ${putResp.status}).`
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        error: 'GameBoost direct upload returned neither presigned URL nor multipart parts.'
+      };
+    }
+
+    const completeResp = await nativeFetch(`/direct-uploads/${encodeURIComponent(uuid)}/complete`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: jsonHeaders,
+      body: JSON.stringify(completeBody)
+    });
+    if (!completeResp.ok) {
+      const errTxt = await completeResp.text().catch(() => '');
+      return {
+        ok: false,
+        error: `GameBoost direct upload finalize failed (HTTP ${completeResp.status})${errTxt ? `: ${errTxt.slice(0, 140)}` : ''}`
+      };
+    }
+    const completeData = await completeResp.json().catch(() => null);
+    if (!completeData?.url) {
+      return { ok: false, error: 'GameBoost direct upload finalize returned no media URL.' };
+    }
+    const ext = completeData.extension || cleanName.split('.').pop() || 'png';
+    return {
+      ok: true,
+      media: {
+        uuid: completeData.uuid || uuid,
+        name: completeData.name || cleanName,
+        extension: ext,
+        size: completeData.size ?? bytes.byteLength,
+        url: completeData.url,
+        preview_url: completeData.preview_url || completeData.url,
+        custom_properties:
+          completeData.custom_properties && typeof completeData.custom_properties === 'object'
+            ? completeData.custom_properties
+            : {}
+      }
+    };
   }
 
   async function gbMutate(path, method, body) {
@@ -1229,6 +1409,132 @@
           error: err?.message || 'GameBoost offer action failed.'
         });
       }
+      return;
+    }
+
+    if (msg.source === 'GAMEBOOST_FETCH_ORDER_DETAIL') {
+      try {
+        const cleanId = String(msg.orderId || '').replace(/^gb:/i, '').replace(/^#/, '').trim();
+        if (!cleanId) {
+          postResult('GAMEBOOST_FETCH_ORDER_DETAIL_RESULT', requestId, {
+            ok: false,
+            error: 'Missing GameBoost order ID.'
+          });
+          return;
+        }
+        const res = await gbInertiaGet(`/currencies/orders/${encodeURIComponent(cleanId)}`);
+        const order = res.page?.props?.currencyOrder;
+        if (!res.ok || !order) {
+          postResult('GAMEBOOST_FETCH_ORDER_DETAIL_RESULT', requestId, {
+            ok: false,
+            error: res.error || 'Could not load GameBoost order detail.'
+          });
+          return;
+        }
+        postResult('GAMEBOOST_FETCH_ORDER_DETAIL_RESULT', requestId, {
+          ok: true,
+          order,
+          eurToUsdRate: state.eurToUsdRate
+        });
+      } catch (err) {
+        postResult('GAMEBOOST_FETCH_ORDER_DETAIL_RESULT', requestId, {
+          ok: false,
+          error: err?.message || 'Could not load GameBoost order detail.'
+        });
+      }
+      return;
+    }
+
+    if (msg.source === 'GAMEBOOST_COMPLETE_ORDER_SALE') {
+      try {
+        const cleanId = String(msg.orderId || '').replace(/^gb:/i, '').replace(/^#/, '').trim();
+        if (!cleanId) {
+          postResult('GAMEBOOST_COMPLETE_ORDER_SALE_RESULT', requestId, {
+            ok: false,
+            error: 'Missing GameBoost order ID.'
+          });
+          return;
+        }
+        const detailRes = await gbInertiaGet(`/currencies/orders/${encodeURIComponent(cleanId)}`);
+        const order = detailRes.page?.props?.currencyOrder;
+        if (!detailRes.ok) {
+          postResult('GAMEBOOST_COMPLETE_ORDER_SALE_RESULT', requestId, {
+            ok: false,
+            error: detailRes.error || 'Could not load GameBoost order before completion.'
+          });
+          return;
+        }
+        const chatId =
+          order?.conversation_id !== undefined && order?.conversation_id !== null
+            ? String(order.conversation_id).trim() || null
+            : null;
+        const remoteStatus = String(order?.status || '').trim().toLowerCase();
+        if (remoteStatus === 'delivered' || remoteStatus === 'completed') {
+          postResult('GAMEBOOST_COMPLETE_ORDER_SALE_RESULT', requestId, {
+            ok: true,
+            dealCompleted: true,
+            alreadyCompleted: true,
+            chatId
+          });
+          return;
+        }
+        if (!msg.proofBase64) {
+          postResult('GAMEBOOST_COMPLETE_ORDER_SALE_RESULT', requestId, {
+            ok: false,
+            error: 'GameBoost requires a proof screenshot to mark an order as delivered.'
+          });
+          return;
+        }
+        const uploadRes = await gbUploadDirectMedia(
+          msg.proofBase64,
+          msg.mimeType || 'image/png',
+          msg.filename || `proof-${cleanId}.png`
+        );
+        if (!uploadRes.ok) {
+          postResult('GAMEBOOST_COMPLETE_ORDER_SALE_RESULT', requestId, {
+            ok: false,
+            error: uploadRes.error || 'Proof upload failed.'
+          });
+          return;
+        }
+        const media = uploadRes.media;
+        const completeRes = await gbMutate(
+          `/currencies/orders/${encodeURIComponent(cleanId)}/complete-sale`,
+          'POST',
+          {
+            completion_proof: {
+              [media.uuid]: {
+                uuid: media.uuid,
+                name: media.name,
+                order: 0,
+                custom_properties: media.custom_properties || {},
+                preview_url: media.preview_url || media.url,
+                original_url: media.url,
+                extension: media.extension,
+                size: media.size
+              }
+            }
+          }
+        );
+        if (!completeRes.ok) {
+          postResult('GAMEBOOST_COMPLETE_ORDER_SALE_RESULT', requestId, {
+            ok: false,
+            error: completeRes.error || 'Mark delivered failed.'
+          });
+          return;
+        }
+        postResult('GAMEBOOST_COMPLETE_ORDER_SALE_RESULT', requestId, {
+          ok: true,
+          dealCompleted: true,
+          chatId
+        });
+      } catch (err) {
+        postResult('GAMEBOOST_COMPLETE_ORDER_SALE_RESULT', requestId, {
+          ok: false,
+          error: err?.message || 'GameBoost completion failed.'
+        });
+      }
+      return;
     }
   });
 })();
