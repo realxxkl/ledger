@@ -3,7 +3,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react"
 import Link from "next/link"
 import { Check, LoaderCircle, MessageCircle, PackageCheck, Plus, RefreshCw, Search } from "lucide-react"
-import type { Entry } from "@/lib/types"
+import type { Entry, LedgerSettings } from "@/lib/types"
 import { currency, formatWaitingSince } from "@/lib/types"
 import {
   ConfirmOrderCompletionDialog,
@@ -349,6 +349,7 @@ export function PendingOrders({
   onChange,
   focusedOrderId,
   defaultOrderSort,
+  settings,
 }: {
   entries: Entry[]
   presets: { id: string; name: string; cost: number }[]
@@ -357,6 +358,7 @@ export function PendingOrders({
   onChange: () => void | Promise<unknown>
   focusedOrderId?: string
   defaultOrderSort?: OrderSortOption
+  settings?: LedgerSettings
 }) {
   const [productName, setProductName] = useState("")
   const [platform, setPlatform] = useState("")
@@ -1151,6 +1153,12 @@ export function PendingOrders({
         }
         if (completion.receiptFile) {
           formData.append("receipt", completion.receiptFile)
+        }
+        if (completion.googleReceiptUid) {
+          formData.append("googleReceiptUid", completion.googleReceiptUid)
+        }
+        if (completion.googleReceiptKey) {
+          formData.append("googleReceiptKey", completion.googleReceiptKey)
         }
         response = await fetch("/api/entries", {
           method: "PATCH",
@@ -2078,9 +2086,12 @@ export function PendingOrders({
                     />
                   )}
                   {(order.proofImageUrl ||
+                    order.receiptImageUrl ||
                     ((isPlayerokEntry(order) || isU7buyEntry(order) || isGameboostEntry(order)) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
                     <ProofViewer
                       proofImageUrl={order.proofImageUrl}
+                      receiptImageUrl={order.receiptImageUrl}
+                      hasActiveReceiptAccount={Boolean(settings?.activeReceiptEmail)}
                       orderLabel={order.u7buyOrderId || order.id}
                       externalOrderId={order.u7buyOrderId}
                       vbucksAfter={order.vbucksAfter}
@@ -2110,6 +2121,9 @@ export function PendingOrders({
         isPlayerokOrder={completionConfirmOrder ? isPlayerokEntry(completionConfirmOrder) : false}
         marketplace={completionConfirmOrder ? entryMarketplace(completionConfirmOrder) : null}
         existingProofUrl={completionConfirmOrder?.proofImageUrl}
+        existingReceiptUrl={completionConfirmOrder?.receiptImageUrl}
+        autoReceiptEnabled={settings?.autoReceiptEnabled}
+        activeReceiptEmail={settings?.activeReceiptEmail ?? null}
         submitting={Boolean(completionConfirmOrder && updatingOrderId === completionConfirmOrder.id)}
         submitError={completionConfirmOrder ? error : ""}
         onCancel={() => {

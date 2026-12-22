@@ -31,9 +31,31 @@ export async function ensureBotSchema() {
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS bot_lock_error_image_url text;
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS bot_lock_order_id integer;
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS next_order_sort text NOT NULL DEFAULT 'newest';
+      ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS auto_receipt_enabled boolean NOT NULL DEFAULT true;
       INSERT INTO bot_settings (id, bot_queue_locked)
       VALUES (1, false)
       ON CONFLICT (id) DO NOTHING;
+      CREATE TABLE IF NOT EXISTS google_receipt_accounts (
+        id serial PRIMARY KEY,
+        email text NOT NULL UNIQUE,
+        app_password_enc text NOT NULL,
+        is_active boolean NOT NULL DEFAULT false,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE TABLE IF NOT EXISTS claimed_google_receipts (
+        id serial PRIMARY KEY,
+        account_email text NOT NULL,
+        receipt_key text NOT NULL,
+        imap_uid text,
+        message_id text,
+        order_id integer REFERENCES entries(id) ON DELETE SET NULL,
+        subject text,
+        receipt_date text,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS claimed_google_receipts_account_key_unique
+        ON claimed_google_receipts (account_email, receipt_key);
       CREATE TABLE IF NOT EXISTS bot_media (
         id text PRIMARY KEY,
         order_id integer REFERENCES entries(id) ON DELETE SET NULL,

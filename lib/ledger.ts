@@ -1,5 +1,5 @@
 import { db } from "@/lib/db"
-import { entries, withdrawals, feeConfig, presets, epicOrderSessions, botSettings } from "@/lib/db/schema"
+import { entries, withdrawals, feeConfig, presets, epicOrderSessions, botSettings, googleReceiptAccounts } from "@/lib/db/schema"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { isEpicDeviceAuthClientKey } from "@/lib/epic-clients"
 import { normalizeOrderSort } from "@/lib/order-sort"
@@ -23,15 +23,22 @@ export async function getLedger() {
     await db.insert(presets).values(DEFAULT_PRESETS)
   }
 
-  const [entryRows, withdrawalRows, feeRows, finalPresets, epicSessionRows, botSettingsRows] = await Promise.all([
+  const [entryRows, withdrawalRows, feeRows, finalPresets, epicSessionRows, botSettingsRows, receiptAccountRows] = await Promise.all([
     db.select().from(entries).orderBy(desc(entries.createdAt)),
     db.select().from(withdrawals).orderBy(desc(withdrawals.createdAt)),
     db.select().from(feeConfig),
     presetRows.length === 0 ? db.select().from(presets) : Promise.resolve(presetRows),
     db.select({ orderId: epicOrderSessions.orderId, displayName: epicOrderSessions.displayName, accountId: epicOrderSessions.accountId, authLink: epicOrderSessions.authLink, authLinkExpiresAt: epicOrderSessions.authLinkExpiresAt, authUserCode: epicOrderSessions.authUserCode, authDeviceCode: epicOrderSessions.authDeviceCode, refreshToken: epicOrderSessions.refreshToken, accessToken: epicOrderSessions.accessToken, deviceAuthId: epicOrderSessions.deviceAuthId, deviceAuthSecret: epicOrderSessions.deviceAuthSecret, deviceAuthClient: epicOrderSessions.deviceAuthClient, updatedAt: epicOrderSessions.updatedAt, expiresAt: epicOrderSessions.expiresAt }).from(epicOrderSessions),
     db.select().from(botSettings).where(eq(botSettings.id, 1)).limit(1),
+    db.select({
+      id: googleReceiptAccounts.id,
+      email: googleReceiptAccounts.email,
+      isActive: googleReceiptAccounts.isActive,
+      updatedAt: googleReceiptAccounts.updatedAt,
+    }).from(googleReceiptAccounts).orderBy(desc(googleReceiptAccounts.isActive), desc(googleReceiptAccounts.updatedAt)),
   ])
   const botSettingsRow = botSettingsRows[0]
+  const activeReceiptAccount = receiptAccountRows.find((a) => a.isActive) ?? receiptAccountRows[0] ?? null
 
   const feeConfigObj: Record<string, { name: string; percent: number; flat: number }> = {}
   for (const f of feeRows) {
@@ -119,6 +126,14 @@ export async function getLedger() {
     },
     settings: {
       nextOrderSort: normalizeOrderSort(botSettingsRow?.nextOrderSort),
+      autoReceiptEnabled: botSettingsRow?.autoReceiptEnabled ?? true,
+      activeReceiptEmail: activeReceiptAccount?.email ?? null,
+      receiptAccounts: receiptAccountRows.map((a) => ({
+        id: String(a.id),
+        email: a.email,
+        isActive: Boolean(a.isActive),
+        updatedAt: a.updatedAt?.toISOString(),
+      })),
     },
   }
 }

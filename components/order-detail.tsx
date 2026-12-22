@@ -417,6 +417,8 @@ export function OrderDetail({ orderId }: { orderId: string }) {
           presets={data.servicePresets}
           feeConfig={data.feeConfig}
           epicSessions={data.epicSessions}
+          defaultOrderSort={data.settings?.nextOrderSort}
+          settings={data.settings}
           focusedOrderId={order.id}
           onChange={() => mutate()}
         />

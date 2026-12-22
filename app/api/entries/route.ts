@@ -19,6 +19,11 @@ import { isU7buyOrderRecord } from "@/lib/u7buy-order-utils"
 import { fulfillOrderOnGameboost } from "@/lib/gameboost-fulfillment"
 import { isGameboostOrderRecord } from "@/lib/gameboost-order-utils"
 import {
+  autoDetectAndAttachGoogleReceiptForOrder,
+  getActiveGoogleReceiptAccount,
+  markGoogleReceiptClaimed,
+} from "@/lib/google-receipts"
+import {
   isFulfilledOrCompletedStatus,
   isValidCardLast4,
   isValidGameLoginLink,
@@ -241,6 +246,14 @@ export async function PATCH(req: NextRequest) {
       typeof b?.completionMessage === "string" && b.completionMessage.trim()
         ? b.completionMessage.trim()
         : undefined
+    const googleReceiptUid =
+      typeof b?.googleReceiptUid === "string" && /^\d+$/.test(b.googleReceiptUid.trim())
+        ? b.googleReceiptUid.trim()
+        : null
+    const googleReceiptKey =
+      typeof b?.googleReceiptKey === "string" && b.googleReceiptKey.trim()
+        ? b.googleReceiptKey.trim()
+        : null
 
     if (!Number.isInteger(id) || id <= 0) {
       return NextResponse.json({ error: "Missing or invalid entry id" }, { status: 400 })
@@ -313,7 +326,7 @@ export async function PATCH(req: NextRequest) {
       if (decodedReceipt) {
         savedReceipt = await saveBotMedia({
           orderId: id,
-          kind: "proof",
+          kind: "receipt",
           buffer: decodedReceipt.buffer,
           mimeType: decodedReceipt.mimeType,
         })
@@ -325,6 +338,7 @@ export async function PATCH(req: NextRequest) {
       markedCompleted: boolean
       proofImageUrl: string | null
       receiptImageUrl: string | null
+      hadReceiptBefore: boolean
       source: string | null
       platform: string
     }
@@ -344,6 +358,7 @@ export async function PATCH(req: NextRequest) {
             packCombination: entries.packCombination,
             cardLast4: entries.cardLast4,
             gameLoginLink: entries.gameLoginLink,
+            receiptImageUrl: entries.receiptImageUrl,
           })
           .from(entries)
           .where(eq(entries.id, id))
@@ -480,6 +495,7 @@ export async function PATCH(req: NextRequest) {
             orderStatus !== undefined && isFulfilledOrCompletedStatus(String(orderStatus).trim()),
           proofImageUrl: savedProof?.url ?? null,
           receiptImageUrl: savedReceipt?.url ?? null,
+          hadReceiptBefore: Boolean(current[0].receiptImageUrl),
           source: current[0].source ?? null,
           platform: current[0].platform,
         }
@@ -494,8 +510,44 @@ export async function PATCH(req: NextRequest) {
       throw txErr
     }
 
+    if (decodedReceipt && googleReceiptUid) {
+      try {
+        const activeAccount = await getActiveGoogleReceiptAccount()
+        if (activeAccount) {
+          await markGoogleReceiptClaimed({
+            accountEmail: activeAccount.email,
+            receiptKey: googleReceiptKey || `uid:${googleReceiptUid}`,
+            imapUid: googleReceiptUid,
+            orderId: id,
+          })
+        }
+      } catch (claimErr) {
+        console.warn(`[Receipts] Could not mark Google receipt UID ${googleReceiptUid} claimed for order ${id}:`, claimErr)
+      }
+    }
+
     const isU7 = isU7buyOrderRecord(result.source, result.platform)
     const isGb = isGameboostOrderRecord(result.source, result.platform)
+    let resolvedReceiptBuffer = decodedReceipt?.buffer
+    let resolvedReceiptMimeType = decodedReceipt?.mimeType
+    let resolvedReceiptImageUrl = result.receiptImageUrl
+
+    if (result.markedCompleted && isU7 && !decodedReceipt && !result.hadReceiptBefore) {
+      try {
+        const autoReceipt = await autoDetectAndAttachGoogleReceiptForOrder(id, {
+          requireEnabled: true,
+          maxAgeMinutes: 360,
+        })
+        if (autoReceipt.ok) {
+          resolvedReceiptBuffer = autoReceipt.buffer
+          resolvedReceiptMimeType = autoReceipt.mimeType
+          resolvedReceiptImageUrl = autoReceipt.url
+        }
+      } catch (autoErr) {
+        console.warn(`[Receipts] Auto Google receipt detection failed for order ${id}:`, autoErr)
+      }
+    }
+
     let playerok: PlayerokFulfillmentResult | undefined
     if (result.markedCompleted && syncPlayerok) {
       playerok = isGb
@@ -509,8 +561,8 @@ export async function PATCH(req: NextRequest) {
           ? await fulfillOrderOnU7buy({
               orderId: id,
               ...(decodedImage ? { imageBuffer: decodedImage.buffer, mimeType: decodedImage.mimeType } : {}),
-              ...(decodedReceipt
-                ? { receiptBuffer: decodedReceipt.buffer, receiptMimeType: decodedReceipt.mimeType }
+              ...(resolvedReceiptBuffer
+                ? { receiptBuffer: resolvedReceiptBuffer, receiptMimeType: resolvedReceiptMimeType }
                 : {}),
               ...(completionMessage ? { messageText: completionMessage } : {}),
               allowWithoutImage: true,
@@ -527,7 +579,7 @@ export async function PATCH(req: NextRequest) {
       ok: true,
       queueUnlocked: result.queueUnlocked,
       proofImageUrl: result.proofImageUrl,
-      ...(result.receiptImageUrl ? { receiptImageUrl: result.receiptImageUrl } : {}),
+      ...(resolvedReceiptImageUrl ? { receiptImageUrl: resolvedReceiptImageUrl } : {}),
       ...(playerok ? { playerok } : {}),
       ...(isU7 && playerok ? { u7buy: playerok } : {}),
       ...(isGb && playerok ? { gameboost: playerok } : {}),

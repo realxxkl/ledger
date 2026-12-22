@@ -283,6 +283,7 @@ export default function Page() {
                   feeConfig={data.feeConfig}
                   epicSessions={data.epicSessions}
                   defaultOrderSort={data.settings?.nextOrderSort}
+                  settings={data.settings}
                   onChange={refresh}
                 />
               )}

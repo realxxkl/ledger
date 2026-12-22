@@ -18,13 +18,17 @@ export async function GET(request: NextRequest) {
 
     await ensureBotSchema()
     const rows = await db
-      .select({ nextOrderSort: botSettings.nextOrderSort })
+      .select({
+        nextOrderSort: botSettings.nextOrderSort,
+        autoReceiptEnabled: botSettings.autoReceiptEnabled,
+      })
       .from(botSettings)
       .where(eq(botSettings.id, 1))
       .limit(1)
 
     return NextResponse.json({
       nextOrderSort: normalizeOrderSort(rows[0]?.nextOrderSort),
+      autoReceiptEnabled: rows[0]?.autoReceiptEnabled ?? true,
     })
   } catch (err) {
     console.error("[Ledger] GET /api/settings failed:", err)
@@ -50,32 +54,66 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "Settings object is required" }, { status: 400 })
     }
 
-    const nextOrderSort = (body as Record<string, unknown>).nextOrderSort
-    if (!isOrderSortOption(nextOrderSort)) {
+    const record = body as Record<string, unknown>
+    const hasNextOrderSort = Object.prototype.hasOwnProperty.call(record, "nextOrderSort")
+    const hasAutoReceiptEnabled = Object.prototype.hasOwnProperty.call(record, "autoReceiptEnabled")
+
+    if (!hasNextOrderSort && !hasAutoReceiptEnabled) {
       return NextResponse.json(
-        { error: `nextOrderSort must be one of: ${ORDER_SORT_OPTIONS.join(", ")}` },
+        { error: "Provide nextOrderSort and/or autoReceiptEnabled to update." },
         { status: 400 },
       )
     }
 
+    let nextOrderSort: string | undefined
+    if (hasNextOrderSort) {
+      if (!isOrderSortOption(record.nextOrderSort)) {
+        return NextResponse.json(
+          { error: `nextOrderSort must be one of: ${ORDER_SORT_OPTIONS.join(", ")}` },
+          { status: 400 },
+        )
+      }
+      nextOrderSort = record.nextOrderSort
+    }
+
+    let autoReceiptEnabled: boolean | undefined
+    if (hasAutoReceiptEnabled) {
+      if (typeof record.autoReceiptEnabled !== "boolean") {
+        return NextResponse.json(
+          { error: "autoReceiptEnabled must be a boolean." },
+          { status: 400 },
+        )
+      }
+      autoReceiptEnabled = record.autoReceiptEnabled
+    }
+
     await ensureBotSchema()
     const now = new Date()
-    await db
+    const [saved] = await db
       .insert(botSettings)
       .values({
         id: 1,
-        nextOrderSort,
+        ...(nextOrderSort !== undefined ? { nextOrderSort } : {}),
+        ...(autoReceiptEnabled !== undefined ? { autoReceiptEnabled } : {}),
         updatedAt: now,
       })
       .onConflictDoUpdate({
         target: botSettings.id,
         set: {
-          nextOrderSort,
+          ...(nextOrderSort !== undefined ? { nextOrderSort } : {}),
+          ...(autoReceiptEnabled !== undefined ? { autoReceiptEnabled } : {}),
           updatedAt: now,
         },
       })
+      .returning({
+        nextOrderSort: botSettings.nextOrderSort,
+        autoReceiptEnabled: botSettings.autoReceiptEnabled,
+      })
 
-    return NextResponse.json({ nextOrderSort })
+    return NextResponse.json({
+      nextOrderSort: normalizeOrderSort(saved?.nextOrderSort),
+      autoReceiptEnabled: saved?.autoReceiptEnabled ?? true,
+    })
   } catch (err) {
     console.error("[Ledger] PATCH /api/settings failed:", err)
     return NextResponse.json({ error: "Failed to save settings" }, { status: 500 })

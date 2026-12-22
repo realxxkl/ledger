@@ -72,7 +72,7 @@ export async function readUploadedImage(file: Blob): Promise<{ buffer: Buffer; m
 
 export async function saveBotMedia(input: {
   orderId: number | null
-  kind: "proof" | "error"
+  kind: "proof" | "receipt" | "error"
   buffer: Buffer
   mimeType: SupportedImageMimeType
 }): Promise<{ id: string; url: string }> {

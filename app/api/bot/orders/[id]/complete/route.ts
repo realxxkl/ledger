@@ -16,11 +16,14 @@ import { fulfillOrderOnU7buy } from "@/lib/u7buy-fulfillment"
 import { isU7buyOrderRecord } from "@/lib/u7buy-order-utils"
 import { fulfillOrderOnGameboost } from "@/lib/gameboost-fulfillment"
 import { isGameboostOrderRecord } from "@/lib/gameboost-order-utils"
+import { autoDetectAndAttachGoogleReceiptForOrder } from "@/lib/google-receipts"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
 
 const FILE_FIELD_NAMES = ["proof", "file", "screenshot", "image", "proof_image"]
+const RECEIPT_FILE_FIELD_NAMES = ["receipt", "receiptFile", "paymentReceipt", "receipt_image"]
+const RECEIPT_BASE64_FIELD_NAMES = ["receipt_base64", "receiptBase64", "receipt_image"]
 const BASE64_FIELD_NAMES = [
   "screenshot_base64",
   "proof_base64",
@@ -85,6 +88,7 @@ export async function POST(
     }
 
     let decodedImage: { buffer: Buffer; mimeType: SupportedImageMimeType } | null = null
+    let decodedReceipt: { buffer: Buffer; mimeType: SupportedImageMimeType } | null = null
     let rawBalance: unknown = undefined
     const contentType = request.headers.get("content-type") ?? ""
 
@@ -107,11 +111,20 @@ export async function POST(
         }
       }
       if (!uploadedBlob) {
-        for (const [, value] of form.entries()) {
-          if (value instanceof Blob) {
+        for (const [key, value] of form.entries()) {
+          if (value instanceof Blob && !RECEIPT_FILE_FIELD_NAMES.includes(key)) {
             uploadedBlob = value
             break
           }
+        }
+      }
+
+      let uploadedReceiptBlob: Blob | null = null
+      for (const fieldName of RECEIPT_FILE_FIELD_NAMES) {
+        const candidate = form.get(fieldName)
+        if (candidate instanceof Blob && candidate.size > 0) {
+          uploadedReceiptBlob = candidate
+          break
         }
       }
 
@@ -123,6 +136,17 @@ export async function POST(
             const candidate = form.get(fieldName)
             if (typeof candidate === "string" && candidate.trim()) {
               decodedImage = decodeBase64Image(candidate)
+              break
+            }
+          }
+        }
+        if (uploadedReceiptBlob) {
+          decodedReceipt = await readUploadedImage(uploadedReceiptBlob)
+        } else {
+          for (const fieldName of RECEIPT_BASE64_FIELD_NAMES) {
+            const candidate = form.get(fieldName)
+            if (typeof candidate === "string" && candidate.trim()) {
+              decodedReceipt = decodeBase64Image(candidate)
               break
             }
           }
@@ -166,6 +190,21 @@ export async function POST(
       } else if (rawBase64 !== undefined) {
         return NextResponse.json({ error: "Proof screenshot must be a valid base64 image string" }, { status: 400 })
       }
+
+      for (const fieldName of RECEIPT_BASE64_FIELD_NAMES) {
+        const rawReceipt = body[fieldName]
+        if (typeof rawReceipt === "string" && rawReceipt.trim()) {
+          try {
+            decodedReceipt = decodeBase64Image(rawReceipt)
+          } catch (imgErr) {
+            return NextResponse.json(
+              { error: imgErr instanceof Error ? imgErr.message : "Invalid receipt screenshot" },
+              { status: 400 },
+            )
+          }
+          break
+        }
+      }
     }
 
     if (!decodedImage) {
@@ -183,6 +222,16 @@ export async function POST(
       buffer: decodedImage.buffer,
       mimeType: decodedImage.mimeType,
     })
+
+    let savedReceipt: { id: string; url: string } | null = null
+    if (decodedReceipt) {
+      savedReceipt = await saveBotMedia({
+        orderId,
+        kind: "receipt",
+        buffer: decodedReceipt.buffer,
+        mimeType: decodedReceipt.mimeType,
+      })
+    }
 
     const isU7 = isU7buyOrderRecord(existing.source, existing.platform)
     const isGb = isGameboostOrderRecord(existing.source, existing.platform)
@@ -207,6 +256,7 @@ export async function POST(
       .set({
         orderStatus: "FULFILLED",
         proofImageUrl: saved.url,
+        ...(savedReceipt ? { receiptImageUrl: savedReceipt.url } : {}),
         errorReason: null,
         ...(balanceResult.value !== null ? { vbucksAfter: balanceResult.value } : {}),
         ...(resolvedOrderFeeStr !== undefined ? { orderFee: resolvedOrderFeeStr } : {}),
@@ -222,6 +272,27 @@ export async function POST(
       })
       .where(eq(entries.id, orderId))
 
+    let receiptBuffer = decodedReceipt?.buffer
+    let receiptMimeType = decodedReceipt?.mimeType
+    let receiptImageUrl = savedReceipt?.url ?? null
+
+    if (isU7 && !receiptBuffer) {
+      try {
+        const autoReceipt = await autoDetectAndAttachGoogleReceiptForOrder(orderId, {
+          requireEnabled: true,
+          waitIfNoneMs: 4000,
+          maxAgeMinutes: 20,
+        })
+        if (autoReceipt.ok) {
+          receiptBuffer = autoReceipt.buffer
+          receiptMimeType = autoReceipt.mimeType
+          receiptImageUrl = autoReceipt.url
+        }
+      } catch (receiptErr) {
+        console.warn(`[Bot] Auto Google receipt lookup skipped for order ${orderId}:`, receiptErr)
+      }
+    }
+
     const playerok = isGb
       ? await fulfillOrderOnGameboost({
           orderId,
@@ -233,6 +304,7 @@ export async function POST(
             orderId,
             imageBuffer: decodedImage.buffer,
             mimeType: decodedImage.mimeType,
+            ...(receiptBuffer ? { receiptBuffer, receiptMimeType } : {}),
           })
         : await fulfillOrderOnPlayerok({
             orderId,
@@ -245,6 +317,7 @@ export async function POST(
       order_id: String(orderId),
       status: "FULFILLED",
       proof_image_url: saved.url,
+      ...(receiptImageUrl ? { receipt_image_url: receiptImageUrl } : {}),
       final_vbucks_balance: balanceResult.value,
       playerok,
       ...(isU7 ? { u7buy: playerok } : {}),

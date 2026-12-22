@@ -169,7 +169,7 @@ export async function POST(
     if (decodedReceipt) {
       const saved = await saveBotMedia({
         orderId,
-        kind: "proof",
+        kind: "receipt",
         buffer: decodedReceipt.buffer,
         mimeType: decodedReceipt.mimeType,
       })
@@ -183,7 +183,7 @@ export async function POST(
       ...(decodedReceipt ? { receiptBuffer: decodedReceipt.buffer, receiptMimeType: decodedReceipt.mimeType } : {}),
       ...(completionMessage ? { messageText: completionMessage } : {}),
       allowWithoutImage,
-      forceSendMessage: Boolean(decodedProof || decodedReceipt) || forceSendMessage,
+      forceSendMessage: Boolean(decodedProof) || forceSendMessage,
     })
 
     if (!result.attempted) {

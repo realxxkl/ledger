@@ -214,8 +214,32 @@ export const botSettings = pgTable("bot_settings", {
   botLockErrorImageUrl: text("bot_lock_error_image_url"),
   botLockOrderId: integer("bot_lock_order_id"),
   nextOrderSort: text("next_order_sort").notNull().default("newest"),
+  autoReceiptEnabled: boolean("auto_receipt_enabled").notNull().default(true),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
+
+export const googleReceiptAccounts = pgTable("google_receipt_accounts", {
+  id: serial("id").primaryKey(),
+  email: text("email").notNull().unique(),
+  appPasswordEnc: text("app_password_enc").notNull(),
+  isActive: boolean("is_active").notNull().default(false),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
+export const claimedGoogleReceipts = pgTable("claimed_google_receipts", {
+  id: serial("id").primaryKey(),
+  accountEmail: text("account_email").notNull(),
+  receiptKey: text("receipt_key").notNull(),
+  imapUid: text("imap_uid"),
+  messageId: text("message_id"),
+  orderId: integer("order_id").references(() => entries.id, { onDelete: "set null" }),
+  subject: text("subject"),
+  receiptDate: text("receipt_date"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => ({
+  accountKeyUnique: uniqueIndex("claimed_google_receipts_account_key_unique").on(table.accountEmail, table.receiptKey),
+}))
 
 export const botMedia = pgTable("bot_media", {
   id: text("id").primaryKey(),

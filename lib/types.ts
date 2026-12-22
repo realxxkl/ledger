@@ -2,8 +2,18 @@ import type { OrderSortOption } from "@/lib/order-sort"
 
 export type { OrderSortOption }
 
+export type GoogleReceiptAccountInfo = {
+  id: string
+  email: string
+  isActive: boolean
+  updatedAt?: string
+}
+
 export type LedgerSettings = {
   nextOrderSort: OrderSortOption
+  autoReceiptEnabled?: boolean
+  activeReceiptEmail?: string | null
+  receiptAccounts?: GoogleReceiptAccountInfo[]
 }
 
 export type Entry = {

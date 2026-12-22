@@ -1,8 +1,8 @@
 "use client"
 
-import { useRef, useState } from "react"
-import { Plus, Trash2, Download, Upload, LoaderCircle, Check } from "lucide-react"
-import type { LedgerData } from "@/lib/types"
+import { useEffect, useRef, useState } from "react"
+import { Plus, Trash2, Download, Upload, LoaderCircle, Check, Mail, RefreshCw, Eye, X, Receipt } from "lucide-react"
+import type { GoogleReceiptAccountInfo, LedgerData } from "@/lib/types"
 import { currency } from "@/lib/types"
 import { apiSend } from "@/lib/use-ledger"
 import {
@@ -25,11 +25,438 @@ export function SettingsPanel({ data, onChange }: { data: LedgerData; onChange: 
       <div className="flex flex-col gap-6">
         <FeesSection data={data} onChange={onChange} />
         <OrderNavigationSection data={data} onChange={onChange} />
+        <GoogleReceiptDetectorSection data={data} onChange={onChange} />
       </div>
       <div className="flex flex-col gap-6">
         <PresetsSection data={data} onChange={onChange} />
         <BackupSection data={data} onChange={onChange} />
       </div>
+    </div>
+  )
+}
+
+type RecentGoogleReceipt = {
+  uid: string
+  subject: string
+  date: string
+  messageId: string | null
+  claimed: boolean
+  orderId: number | null
+}
+
+function GoogleReceiptDetectorSection({ data, onChange }: { data: LedgerData; onChange: () => void | Promise<unknown> }) {
+  const [accounts, setAccounts] = useState<GoogleReceiptAccountInfo[]>(data.settings?.receiptAccounts ?? [])
+  const [autoEnabled, setAutoEnabled] = useState<boolean>(data.settings?.autoReceiptEnabled ?? true)
+  const [email, setEmail] = useState("")
+  const [appPassword, setAppPassword] = useState("")
+  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [notice, setNotice] = useState("")
+  const [error, setError] = useState("")
+  const [receipts, setReceipts] = useState<RecentGoogleReceipt[]>([])
+  const [loadingReceipts, setLoadingReceipts] = useState(false)
+  const [receiptsLoadedOnce, setReceiptsLoadedOnce] = useState(false)
+  const [previewReceipt, setPreviewReceipt] = useState<RecentGoogleReceipt | null>(null)
+  const previewDialogRef = useRef<HTMLDialogElement>(null)
+
+  useEffect(() => {
+    setAccounts(data.settings?.receiptAccounts ?? [])
+  }, [data.settings?.receiptAccounts])
+
+  useEffect(() => {
+    if (typeof data.settings?.autoReceiptEnabled === "boolean") {
+      setAutoEnabled(data.settings.autoReceiptEnabled)
+    }
+  }, [data.settings?.autoReceiptEnabled])
+
+  useEffect(() => {
+    const dialog = previewDialogRef.current
+    if (!dialog) return
+    if (previewReceipt && !dialog.open) dialog.showModal()
+    if (!previewReceipt && dialog.open) dialog.close()
+  }, [previewReceipt])
+
+  const activeAccount = accounts.find((a) => a.isActive) ?? accounts[0] ?? null
+
+  const applyServerState = (payload: {
+    accounts?: GoogleReceiptAccountInfo[]
+    autoReceiptEnabled?: boolean
+  }) => {
+    if (Array.isArray(payload.accounts)) setAccounts(payload.accounts)
+    if (typeof payload.autoReceiptEnabled === "boolean") setAutoEnabled(payload.autoReceiptEnabled)
+  }
+
+  const handleToggleAuto = async () => {
+    const next = !autoEnabled
+    setBusyAction("toggle")
+    setError("")
+    setNotice("")
+    try {
+      const res = await fetch("/api/receipts/google/accounts", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ autoReceiptEnabled: next }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.error || "Could not update auto-receipt setting.")
+      applyServerState(payload)
+      await onChange()
+      setNotice(next ? "Automatic Google Play receipt detection enabled." : "Automatic Google Play receipt detection paused.")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update auto-receipt setting.")
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleSaveAccount = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!email.trim() || !appPassword.trim()) return
+    setBusyAction("save")
+    setError("")
+    setNotice("")
+    try {
+      const res = await fetch("/api/receipts/google/accounts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: email.trim(),
+          appPassword: appPassword.replace(/\s+/g, "").trim(),
+          setActive: true,
+        }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.error || "Could not verify or save Gmail account.")
+      applyServerState(payload)
+      setEmail("")
+      setAppPassword("")
+      await onChange()
+      const count = typeof payload.totalReceipts === "number" ? payload.totalReceipts : null
+      setNotice(
+        count !== null
+          ? `Verified and saved active account (${count} Google Play receipt${count === 1 ? "" : "s"} found).`
+          : "Verified and saved active Google receipt account.",
+      )
+      setReceipts([])
+      setReceiptsLoadedOnce(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not verify or save Gmail account.")
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleSetActive = async (acc: GoogleReceiptAccountInfo) => {
+    setBusyAction(`active:${acc.id}`)
+    setError("")
+    setNotice("")
+    try {
+      const res = await fetch("/api/receipts/google/accounts", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activeId: Number(acc.id) }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.error || "Could not switch active Google account.")
+      applyServerState(payload)
+      await onChange()
+      setNotice(`Switched active receipt account to ${acc.email}.`)
+      setReceipts([])
+      setReceiptsLoadedOnce(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not switch active Google account.")
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleDeleteAccount = async (acc: GoogleReceiptAccountInfo) => {
+    setBusyAction(`delete:${acc.id}`)
+    setError("")
+    setNotice("")
+    try {
+      const res = await fetch(`/api/receipts/google/accounts?id=${encodeURIComponent(acc.id)}`, {
+        method: "DELETE",
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.error || "Could not delete Google account.")
+      applyServerState(payload)
+      await onChange()
+      setNotice(`Removed ${acc.email}.`)
+      setReceipts([])
+      setReceiptsLoadedOnce(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not delete Google account.")
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleRefreshReceipts = async () => {
+    if (!activeAccount) return
+    setLoadingReceipts(true)
+    setError("")
+    setNotice("")
+    try {
+      const res = await fetch("/api/receipts/google?limit=15")
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.error || "Could not load Google Play receipts.")
+      setReceipts(Array.isArray(payload.receipts) ? payload.receipts : [])
+      setReceiptsLoadedOnce(true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load Google Play receipts.")
+    } finally {
+      setLoadingReceipts(false)
+    }
+  }
+
+  return (
+    <div className="border-2 border-border bg-card">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b-2 border-border px-5 py-4">
+        <div>
+          <h2 className="font-display text-xl font-black uppercase tracking-tight">Google Play Receipt Detector</h2>
+          <p className="mt-1 text-xs uppercase tracking-wider text-muted-foreground">
+            Connect Gmail (IMAP App Password) to auto-render and attach receipts on U7BUY orders.
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={autoEnabled}
+          disabled={busyAction === "toggle"}
+          onClick={handleToggleAuto}
+          className={`inline-flex items-center gap-2 border-2 px-3 py-1.5 text-[10px] font-black uppercase tracking-wider transition-colors disabled:opacity-50 ${
+            autoEnabled
+              ? "border-positive bg-positive/15 text-positive"
+              : "border-border bg-background text-muted-foreground hover:border-primary hover:text-primary"
+          }`}
+        >
+          {busyAction === "toggle" ? (
+            <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          ) : (
+            <Receipt className="size-3" aria-hidden="true" />
+          )}
+          {autoEnabled ? "Auto-Attach: ON" : "Auto-Attach: OFF"}
+        </button>
+      </div>
+
+      <form onSubmit={handleSaveAccount} className="grid grid-cols-1 gap-3 border-b-2 border-border p-5">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <input
+            type="email"
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="Gmail address (e.g. store@gmail.com)"
+            className={inputCls}
+          />
+          <input
+            type="password"
+            required
+            value={appPassword}
+            onChange={(e) => setAppPassword(e.target.value)}
+            placeholder="16-char Google App Password"
+            className={inputCls}
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-[11px] text-muted-foreground">
+            Requires 2-Step Verification and a Google App Password from{" "}
+            <a
+              href="https://myaccount.google.com/apppasswords"
+              target="_blank"
+              rel="noreferrer"
+              className="font-bold text-primary underline"
+            >
+              myaccount.google.com/apppasswords
+            </a>
+            . Spaces are stripped automatically.
+          </p>
+          <button type="submit" disabled={busyAction !== null} className={primaryBtn}>
+            {busyAction === "save" ? (
+              <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            ) : (
+              <Mail className="size-4" aria-hidden="true" />
+            )}
+            {busyAction === "save" ? "Verifying…" : "Verify & Save"}
+          </button>
+        </div>
+      </form>
+
+      {notice && (
+        <p className="border-b border-border bg-positive/10 px-5 py-2.5 text-xs font-bold text-positive" role="status">
+          {notice}
+        </p>
+      )}
+      {error && (
+        <p className="border-b border-border bg-destructive/10 px-5 py-2.5 text-xs font-bold text-destructive" role="alert">
+          {error}
+        </p>
+      )}
+
+      <div className="border-b-2 border-border p-5">
+        <p className="text-[10px] font-black uppercase tracking-[0.16em] text-muted-foreground">
+          Saved Google Accounts ({accounts.length})
+        </p>
+        {accounts.length === 0 ? (
+          <p className="mt-3 text-xs uppercase tracking-wider text-muted-foreground">
+            No Google receipt account added yet.
+          </p>
+        ) : (
+          <ul className="mt-3 divide-y divide-border border border-border bg-background/40">
+            {accounts.map((acc) => (
+              <li key={acc.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate font-bold text-foreground">{acc.email}</span>
+                  {acc.isActive && (
+                    <span className="border border-positive/60 bg-positive/15 px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-positive">
+                      Active
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {!acc.isActive && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => handleSetActive(acc)}
+                      className="border border-border bg-background px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-foreground hover:border-primary hover:text-primary disabled:opacity-50"
+                    >
+                      {busyAction === `active:${acc.id}` ? "Switching…" : "Set Active"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => handleDeleteAccount(acc)}
+                    className="p-1.5 text-muted-foreground transition-colors hover:text-negative disabled:opacity-50"
+                    aria-label={`Delete ${acc.email}`}
+                  >
+                    {busyAction === `delete:${acc.id}` ? (
+                      <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                    ) : (
+                      <Trash2 className="size-3.5" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {activeAccount && (
+        <div className="p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-[10px] font-black uppercase tracking-[0.16em] text-muted-foreground">
+                Recent Google Play Receipts
+              </p>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                Reading read-only from <span className="font-bold text-foreground">{activeAccount.email}</span>
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={loadingReceipts}
+              onClick={handleRefreshReceipts}
+              className="inline-flex items-center gap-1.5 border-2 border-border bg-background px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-foreground hover:border-primary hover:text-primary disabled:opacity-50"
+            >
+              {loadingReceipts ? (
+                <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="size-3" aria-hidden="true" />
+              )}
+              {loadingReceipts ? "Loading…" : "Refresh"}
+            </button>
+          </div>
+
+          {receipts.length === 0 ? (
+            <p className="mt-3 text-xs text-muted-foreground">
+              {receiptsLoadedOnce
+                ? "No Google Play receipt emails found in this inbox."
+                : "Click Refresh to inspect the latest receipts from this Google account."}
+            </p>
+          ) : (
+            <ul className="mt-3 max-h-72 divide-y divide-border overflow-y-auto border border-border bg-background/40">
+              {receipts.map((item) => (
+                <li key={item.uid} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate font-bold text-foreground">{item.subject}</span>
+                      <span
+                        className={`border px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider ${
+                          item.claimed
+                            ? "border-border bg-muted text-muted-foreground"
+                            : "border-positive/60 bg-positive/10 text-positive"
+                        }`}
+                      >
+                        {item.claimed
+                          ? item.orderId
+                            ? `Claimed #${item.orderId}`
+                            : "Claimed"
+                          : "Unclaimed"}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 truncate text-[10px] text-muted-foreground">
+                      {item.date || "Unknown date"} · UID {item.uid}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewReceipt(item)}
+                    className="inline-flex items-center gap-1 border border-border bg-background px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-foreground hover:border-primary hover:text-primary"
+                  >
+                    <Eye className="size-3" aria-hidden="true" />
+                    Preview PNG
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {previewReceipt && (
+        <dialog
+          ref={previewDialogRef}
+          onCancel={(e) => {
+            e.preventDefault()
+            setPreviewReceipt(null)
+          }}
+          className="m-auto max-h-[90vh] w-[calc(100%-2rem)] max-w-xl border-2 border-primary bg-card p-0 text-foreground shadow-2xl backdrop:bg-background/85 backdrop:backdrop-blur-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-border px-4 py-3">
+            <span className="truncate text-xs font-black uppercase tracking-wider text-primary">
+              Google Receipt · UID {previewReceipt.uid}
+            </span>
+            <div className="flex items-center gap-2">
+              <a
+                href={`/api/receipts/google/${encodeURIComponent(previewReceipt.uid)}/image`}
+                download={`google-receipt-${previewReceipt.uid}.png`}
+                className="inline-flex items-center gap-1.5 border border-border px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-foreground hover:border-primary hover:text-primary"
+              >
+                <Download className="size-3" aria-hidden="true" />
+                Download
+              </a>
+              <button
+                type="button"
+                onClick={() => setPreviewReceipt(null)}
+                className="border border-border p-1 text-muted-foreground hover:border-primary hover:text-foreground"
+                aria-label="Close receipt preview"
+              >
+                <X className="size-4" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+          <div className="overflow-y-auto p-4">
+            <img
+              src={`/api/receipts/google/${encodeURIComponent(previewReceipt.uid)}/image`}
+              alt={`Google Play receipt preview UID ${previewReceipt.uid}`}
+              className="mx-auto w-full max-w-md border border-border bg-white object-contain"
+            />
+          </div>
+        </dialog>
+      )}
     </div>
   )
 }

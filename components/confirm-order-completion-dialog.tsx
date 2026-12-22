@@ -1,6 +1,6 @@
 "use client"
 
-import { ImagePlus, LoaderCircle, Trash2 } from "lucide-react"
+import { ImagePlus, LoaderCircle, Receipt, Trash2 } from "lucide-react"
 import { type ChangeEvent, type ClipboardEvent, type DragEvent, useCallback, useEffect, useRef, useState } from "react"
 
 export const DEFAULT_PLAYEROK_COMPLETION_MESSAGE =
@@ -11,8 +11,30 @@ export const DEFAULT_U7BUY_COMPLETION_MESSAGE =
 export type OrderCompletionSubmission = {
   proofFile: File | null
   receiptFile?: File | null
+  googleReceiptUid?: string | null
+  googleReceiptKey?: string | null
   syncPlayerok: boolean
   completionMessage: string
+}
+
+type RecentReceiptOption = {
+  uid: string
+  subject: string
+  date: string
+  claimed: boolean
+  orderId: number | null
+}
+
+function dataUrlToFile(dataUrl: string, filename: string): File {
+  const parts = dataUrl.split(",")
+  const mimeMatch = parts[0]?.match(/data:([^;]+);base64/i)
+  const mimeType = mimeMatch?.[1] || "image/png"
+  const bin = atob(parts[1] || "")
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i)
+  }
+  return new File([bytes], filename, { type: mimeType })
 }
 
 const ALLOWED_PROOF_TYPES = new Set(["image/png", "image/jpeg", "image/webp"])
@@ -95,6 +117,9 @@ export function ConfirmOrderCompletionDialog({
   isPlayerokOrder = false,
   marketplace,
   existingProofUrl,
+  existingReceiptUrl,
+  autoReceiptEnabled = false,
+  activeReceiptEmail = null,
   submitting = false,
   submitError = "",
   onCancel,
@@ -105,6 +130,9 @@ export function ConfirmOrderCompletionDialog({
   isPlayerokOrder?: boolean
   marketplace?: "playerok" | "u7buy" | "gameboost" | null
   existingProofUrl?: string
+  existingReceiptUrl?: string
+  autoReceiptEnabled?: boolean
+  activeReceiptEmail?: string | null
   submitting?: boolean
   submitError?: string
   onCancel: () => void
@@ -127,11 +155,19 @@ export function ConfirmOrderCompletionDialog({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [receiptFile, setReceiptFile] = useState<File | null>(null)
   const [receiptPreviewUrl, setReceiptPreviewUrl] = useState<string | null>(null)
+  const [googleReceiptUid, setGoogleReceiptUid] = useState<string | null>(null)
+  const [googleReceiptKey, setGoogleReceiptKey] = useState<string | null>(null)
+  const [pasteTarget, setPasteTarget] = useState<"proof" | "receipt" | null>(null)
+  const [fetchingReceipt, setFetchingReceipt] = useState(false)
+  const [recentPickerOpen, setRecentPickerOpen] = useState(false)
+  const [loadingRecent, setLoadingRecent] = useState(false)
+  const [recentReceipts, setRecentReceipts] = useState<RecentReceiptOption[]>([])
   const [fileError, setFileError] = useState("")
   const [receiptError, setReceiptError] = useState("")
   const [syncPlayerok, setSyncPlayerok] = useState(hasMarketplaceSync)
   const [completionMessage, setCompletionMessage] = useState(defaultMsg)
   const [dragActive, setDragActive] = useState(false)
+  const [receiptDragActive, setReceiptDragActive] = useState(false)
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -145,9 +181,15 @@ export function ConfirmOrderCompletionDialog({
     if (!open) return
     setProofFile(null)
     setReceiptFile(null)
+    setGoogleReceiptUid(null)
+    setGoogleReceiptKey(null)
+    setPasteTarget(null)
+    setRecentPickerOpen(false)
+    setRecentReceipts([])
     setFileError("")
     setReceiptError("")
     setDragActive(false)
+    setReceiptDragActive(false)
     setSyncPlayerok(hasMarketplaceSync)
     setCompletionMessage(defaultMsg)
     if (fileInputRef.current) fileInputRef.current.value = ""
@@ -195,10 +237,35 @@ export function ConfirmOrderCompletionDialog({
     try {
       const prepared = await prepareProofFile(file)
       setReceiptFile(prepared)
+      setGoogleReceiptUid(null)
+      setGoogleReceiptKey(null)
     } catch (err) {
       setReceiptError(err instanceof Error ? err.message : "Could not attach receipt screenshot.")
     }
   }, [])
+
+  const applyPastedFile = useCallback(
+    (pastedFile: File) => {
+      if (!isU7buy) {
+        void handleSelectedFile(pastedFile)
+        return
+      }
+      if (pasteTarget === "receipt") {
+        void handleSelectedReceipt(pastedFile)
+        return
+      }
+      if (pasteTarget === "proof") {
+        void handleSelectedFile(pastedFile)
+        return
+      }
+      if (!proofFile && !existingProofUrl) {
+        void handleSelectedFile(pastedFile)
+      } else {
+        void handleSelectedReceipt(pastedFile)
+      }
+    },
+    [isU7buy, pasteTarget, proofFile, existingProofUrl, handleSelectedFile, handleSelectedReceipt],
+  )
 
   useEffect(() => {
     if (!open) return
@@ -210,11 +277,62 @@ export function ConfirmOrderCompletionDialog({
       const pastedFile = imageItem.getAsFile()
       if (!pastedFile) return
       event.preventDefault()
-      void handleSelectedFile(pastedFile)
+      applyPastedFile(pastedFile)
     }
     window.addEventListener("paste", handleWindowPaste)
     return () => window.removeEventListener("paste", handleWindowPaste)
-  }, [open, handleSelectedFile])
+  }, [open, applyPastedFile])
+
+  async function handleFetchGoogleReceipt(uid?: string) {
+    if (fetchingReceipt || submitting) return
+    setFetchingReceipt(true)
+    setReceiptError("")
+    try {
+      const res = await fetch("/api/receipts/google", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "fetch_latest",
+          ...(uid ? { uid } : {}),
+        }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok || !payload?.ok || typeof payload.imageBase64 !== "string") {
+        throw new Error(payload?.error || "Could not fetch Google Play receipt.")
+      }
+      const fname = `google-receipt-${payload.orderNumber || payload.uid || "latest"}.png`
+      const file = dataUrlToFile(payload.imageBase64, fname)
+      setReceiptFile(file)
+      setGoogleReceiptUid(typeof payload.uid === "string" ? payload.uid : null)
+      setGoogleReceiptKey(typeof payload.receiptKey === "string" ? payload.receiptKey : null)
+      setRecentPickerOpen(false)
+    } catch (err) {
+      setReceiptError(err instanceof Error ? err.message : "Could not fetch Google Play receipt.")
+    } finally {
+      setFetchingReceipt(false)
+    }
+  }
+
+  async function handleToggleRecentPicker() {
+    if (recentPickerOpen) {
+      setRecentPickerOpen(false)
+      return
+    }
+    setRecentPickerOpen(true)
+    setLoadingRecent(true)
+    setReceiptError("")
+    try {
+      const res = await fetch("/api/receipts/google?limit=12")
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.error || "Could not load recent Google Play receipts.")
+      setRecentReceipts(Array.isArray(payload.receipts) ? payload.receipts : [])
+    } catch (err) {
+      setReceiptError(err instanceof Error ? err.message : "Could not load recent Google Play receipts.")
+      setRecentPickerOpen(false)
+    } finally {
+      setLoadingRecent(false)
+    }
+  }
 
   function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
     const selected = event.target.files?.[0]
@@ -230,6 +348,14 @@ export function ConfirmOrderCompletionDialog({
     void handleSelectedFile(dropped)
   }
 
+  function handleReceiptDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault()
+    setReceiptDragActive(false)
+    if (submitting) return
+    const dropped = event.dataTransfer?.files?.[0]
+    void handleSelectedReceipt(dropped)
+  }
+
   function handleDialogPaste(event: ClipboardEvent<HTMLDialogElement>) {
     const items = event.clipboardData?.items
     if (!items) return
@@ -238,17 +364,21 @@ export function ConfirmOrderCompletionDialog({
     const pastedFile = imageItem.getAsFile()
     if (!pastedFile) return
     event.preventDefault()
-    void handleSelectedFile(pastedFile)
+    event.stopPropagation()
+    applyPastedFile(pastedFile)
   }
 
   if (!open) return null
 
   const willHaveProof = Boolean(proofFile || existingProofUrl)
+  const willHaveReceipt = Boolean(receiptFile || existingReceiptUrl)
   const helperText = hasMarketplaceSync
     ? syncPlayerok
-      ? willHaveProof
-        ? `Marks completed on the ledger, uploads this screenshot, sends your done message to the buyer on ${marketplaceLabel}, and marks the ${marketplaceLabel} deal as delivered.`
-        : `Marks completed on the ledger, sends your done message to the buyer on ${marketplaceLabel}, and marks the ${marketplaceLabel} deal as delivered (no screenshot attached).`
+      ? isU7buy
+        ? `Marks completed on the ledger, uploads In-Game Proof and Payment Receipt, sends your done message on U7BUY, and marks the deal delivered.`
+        : willHaveProof
+          ? `Marks completed on the ledger, uploads this screenshot, sends your done message to the buyer on ${marketplaceLabel}, and marks the ${marketplaceLabel} deal as delivered.`
+          : `Marks completed on the ledger, sends your done message to the buyer on ${marketplaceLabel}, and marks the ${marketplaceLabel} deal as delivered (no screenshot attached).`
       : "This updates the ledger only; the saved Epic session will remain available."
     : `Mark ${orderLabel} as completed? This updates the ledger; the saved Epic session will remain available.`
 
@@ -262,7 +392,9 @@ export function ConfirmOrderCompletionDialog({
         event.preventDefault()
         if (!submitting) onCancel()
       }}
-      className="m-auto max-h-[90vh] w-[calc(100%-2rem)] max-w-lg overflow-y-auto border-2 border-border bg-card p-0 text-foreground shadow-2xl backdrop:bg-background/80 backdrop:backdrop-blur-sm"
+      className={`m-auto max-h-[90vh] w-[calc(100%-2rem)] ${
+        isU7buy ? "max-w-2xl" : "max-w-lg"
+      } overflow-y-auto border-2 border-border bg-card p-0 text-foreground shadow-2xl backdrop:bg-background/80 backdrop:backdrop-blur-sm`}
     >
       <div className="border-b-2 border-border p-5 sm:p-6">
         <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-primary">Confirm order update</p>
@@ -273,110 +405,334 @@ export function ConfirmOrderCompletionDialog({
           {helperText}
         </p>
 
-        <div className="mt-4">
-          <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-            Proof screenshot (optional)
-          </p>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp"
-            disabled={submitting}
-            onChange={handleFileChange}
-            className="hidden"
-          />
+        <div className={`mt-4 ${isU7buy ? "grid grid-cols-1 gap-4 sm:grid-cols-2" : ""}`}>
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                {isU7buy ? "1. In-Game Proof Screenshot" : "Proof screenshot (optional)"}
+              </p>
+              {isU7buy && pasteTarget === "proof" && (
+                <span className="border border-primary/60 bg-primary/10 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider text-primary">
+                  Paste target
+                </span>
+              )}
+            </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              disabled={submitting}
+              onChange={handleFileChange}
+              className="hidden"
+            />
 
-          {previewUrl && proofFile ? (
-            <div className="mt-2 flex items-center gap-3 border-2 border-positive/50 bg-positive/5 p-3">
-              <img
-                src={previewUrl}
-                alt="Attached proof screenshot preview"
-                className="h-16 w-28 shrink-0 border border-border bg-background object-cover"
-              />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-bold text-foreground">{proofFile.name}</p>
-                <p className="mt-0.5 text-[10px] uppercase tracking-wider text-muted-foreground">
-                  {(proofFile.size / 1024).toFixed(0)} KB · Ready to send
-                </p>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="border border-border bg-background px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-foreground hover:border-primary hover:text-primary disabled:opacity-50"
-                  >
-                    Replace
-                  </button>
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => {
-                      setProofFile(null)
-                      setFileError("")
-                    }}
-                    className="inline-flex items-center gap-1 border border-border bg-background px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground hover:border-destructive hover:text-destructive disabled:opacity-50"
-                  >
-                    <Trash2 className="size-3" aria-hidden="true" />
-                    Remove
-                  </button>
+            {previewUrl && proofFile ? (
+              <div
+                onClick={() => setPasteTarget("proof")}
+                className={`mt-2 flex items-center gap-3 border-2 p-3 ${
+                  isU7buy && pasteTarget === "proof"
+                    ? "border-primary bg-primary/5"
+                    : "border-positive/50 bg-positive/5"
+                }`}
+              >
+                <img
+                  src={previewUrl}
+                  alt="Attached proof screenshot preview"
+                  className="h-16 w-24 shrink-0 border border-border bg-background object-cover"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-xs font-bold text-foreground">{proofFile.name}</p>
+                  <p className="mt-0.5 text-[10px] uppercase tracking-wider text-muted-foreground">
+                    {(proofFile.size / 1024).toFixed(0)} KB · Ready
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setPasteTarget("proof")
+                        fileInputRef.current?.click()
+                      }}
+                      className="border border-border bg-background px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-foreground hover:border-primary hover:text-primary disabled:opacity-50"
+                    >
+                      Replace
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setProofFile(null)
+                        setFileError("")
+                      }}
+                      className="inline-flex items-center gap-1 border border-border bg-background px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground hover:border-destructive hover:text-destructive disabled:opacity-50"
+                    >
+                      <Trash2 className="size-3" aria-hidden="true" />
+                      Remove
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          ) : (
-            <div
-              role="button"
-              tabIndex={submitting ? -1 : 0}
-              onClick={() => {
-                if (!submitting) fileInputRef.current?.click()
-              }}
-              onKeyDown={(event) => {
-                if (!submitting && (event.key === "Enter" || event.key === " ")) {
+            ) : (
+              <div
+                role="button"
+                tabIndex={submitting ? -1 : 0}
+                onClick={() => {
+                  setPasteTarget("proof")
+                  if (!submitting) fileInputRef.current?.click()
+                }}
+                onKeyDown={(event) => {
+                  if (!submitting && (event.key === "Enter" || event.key === " ")) {
+                    event.preventDefault()
+                    setPasteTarget("proof")
+                    fileInputRef.current?.click()
+                  }
+                }}
+                onDragOver={(event) => {
                   event.preventDefault()
-                  fileInputRef.current?.click()
-                }
-              }}
-              onDragOver={(event) => {
-                event.preventDefault()
-                if (!submitting) setDragActive(true)
-              }}
-              onDragLeave={() => setDragActive(false)}
-              onDrop={handleDrop}
-              className={`mt-2 flex cursor-pointer items-center gap-3 border-2 border-dashed p-3 transition-colors outline-none focus:border-primary ${
-                dragActive
-                  ? "border-primary bg-primary/10"
-                  : "border-border bg-background/60 hover:border-primary/70"
-              }`}
-            >
-              {existingProofUrl ? (
-                <img
-                  src={existingProofUrl}
-                  alt="Existing proof screenshot"
-                  className="h-14 w-24 shrink-0 border border-border bg-background object-cover"
-                />
+                  if (!submitting) setDragActive(true)
+                }}
+                onDragLeave={() => setDragActive(false)}
+                onDrop={handleDrop}
+                className={`mt-2 flex min-h-[96px] cursor-pointer items-center gap-3 border-2 border-dashed p-3 transition-colors outline-none focus:border-primary ${
+                  dragActive || (isU7buy && pasteTarget === "proof")
+                    ? "border-primary bg-primary/10"
+                    : "border-border bg-background/60 hover:border-primary/70"
+                }`}
+              >
+                {existingProofUrl ? (
+                  <img
+                    src={existingProofUrl}
+                    alt="Existing proof screenshot"
+                    className="h-14 w-20 shrink-0 border border-border bg-background object-cover"
+                  />
+                ) : (
+                  <div className="flex size-10 shrink-0 items-center justify-center border border-border bg-card text-primary">
+                    <ImagePlus className="size-5" aria-hidden="true" />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1 text-left">
+                  <p className="text-xs font-bold text-foreground">
+                    {existingProofUrl ? "Using saved proof · Click or Ctrl+V to replace" : "Click, drop, or Ctrl+V in-game proof"}
+                  </p>
+                  <p className="mt-0.5 text-[10px] uppercase tracking-wider text-muted-foreground">
+                    PNG, JPEG, or WebP
+                  </p>
+                </div>
+              </div>
+            )}
+            {fileError && (
+              <p role="alert" className="mt-2 text-xs font-bold text-destructive">
+                {fileError}
+              </p>
+            )}
+            {isGameboost && syncPlayerok && !willHaveProof && (
+              <p role="note" className="mt-2 text-[11px] font-bold text-fee">
+                GameBoost requires a proof screenshot to mark an order as delivered (Done message can still be sent without one).
+              </p>
+            )}
+          </div>
+
+          {isU7buy && (
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                  2. Payment Receipt Screenshot
+                </p>
+                {pasteTarget === "receipt" && (
+                  <span className="border border-primary/60 bg-primary/10 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider text-primary">
+                    Paste target
+                  </span>
+                )}
+              </div>
+              <input
+                ref={receiptInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                disabled={submitting}
+                onChange={(event) => {
+                  const selected = event.target.files?.[0]
+                  event.target.value = ""
+                  void handleSelectedReceipt(selected)
+                }}
+                className="hidden"
+              />
+
+              {receiptPreviewUrl && receiptFile ? (
+                <div
+                  onClick={() => setPasteTarget("receipt")}
+                  className={`mt-2 flex items-center gap-3 border-2 p-3 ${
+                    pasteTarget === "receipt"
+                      ? "border-primary bg-primary/5"
+                      : "border-positive/50 bg-positive/5"
+                  }`}
+                >
+                  <img
+                    src={receiptPreviewUrl}
+                    alt="Attached payment receipt preview"
+                    className="h-16 w-24 shrink-0 border border-border bg-white object-cover"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-bold text-foreground">{receiptFile.name}</p>
+                    <p className="mt-0.5 text-[10px] uppercase tracking-wider text-muted-foreground">
+                      {(receiptFile.size / 1024).toFixed(0)} KB · {googleReceiptUid ? `Google UID ${googleReceiptUid}` : "Ready"}
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setPasteTarget("receipt")
+                          receiptInputRef.current?.click()
+                        }}
+                        className="border border-border bg-background px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-foreground hover:border-primary hover:text-primary disabled:opacity-50"
+                      >
+                        Replace
+                      </button>
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setReceiptFile(null)
+                          setGoogleReceiptUid(null)
+                          setGoogleReceiptKey(null)
+                          setReceiptError("")
+                        }}
+                        className="inline-flex items-center gap-1 border border-border bg-background px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground hover:border-destructive hover:text-destructive disabled:opacity-50"
+                      >
+                        <Trash2 className="size-3" aria-hidden="true" />
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                </div>
               ) : (
-                <div className="flex size-10 shrink-0 items-center justify-center border border-border bg-card text-primary">
-                  <ImagePlus className="size-5" aria-hidden="true" />
+                <div
+                  role="button"
+                  tabIndex={submitting ? -1 : 0}
+                  onClick={() => {
+                    setPasteTarget("receipt")
+                    if (!submitting) receiptInputRef.current?.click()
+                  }}
+                  onKeyDown={(event) => {
+                    if (!submitting && (event.key === "Enter" || event.key === " ")) {
+                      event.preventDefault()
+                      setPasteTarget("receipt")
+                      receiptInputRef.current?.click()
+                    }
+                  }}
+                  onDragOver={(event) => {
+                    event.preventDefault()
+                    if (!submitting) setReceiptDragActive(true)
+                  }}
+                  onDragLeave={() => setReceiptDragActive(false)}
+                  onDrop={handleReceiptDrop}
+                  className={`mt-2 flex min-h-[96px] cursor-pointer items-center gap-3 border-2 border-dashed p-3 transition-colors outline-none focus:border-primary ${
+                    receiptDragActive || pasteTarget === "receipt"
+                      ? "border-primary bg-primary/10"
+                      : "border-border bg-background/60 hover:border-primary/70"
+                  }`}
+                >
+                  {existingReceiptUrl ? (
+                    <img
+                      src={existingReceiptUrl}
+                      alt="Existing payment receipt"
+                      className="h-14 w-20 shrink-0 border border-border bg-white object-cover"
+                    />
+                  ) : (
+                    <div className="flex size-10 shrink-0 items-center justify-center border border-border bg-card text-primary">
+                      <Receipt className="size-5" aria-hidden="true" />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1 text-left">
+                    <p className="text-xs font-bold text-foreground">
+                      {existingReceiptUrl ? "Using saved receipt · Click or Ctrl+V to replace" : "Click, drop, or Ctrl+V payment receipt"}
+                    </p>
+                    <p className="mt-0.5 text-[10px] uppercase tracking-wider text-muted-foreground">
+                      {autoReceiptEnabled && activeReceiptEmail
+                        ? "Auto-detect ON if left empty"
+                        : "PNG, JPEG, or WebP"}
+                    </p>
+                  </div>
                 </div>
               )}
-              <div className="min-w-0 flex-1 text-left">
-                <p className="text-xs font-bold text-foreground">
-                  {existingProofUrl ? "Using saved proof · Click, drop, or Ctrl+V to replace" : "Click, drag & drop, or press Ctrl+V to attach screenshot"}
+
+              {activeReceiptEmail && (
+                <div className="mt-2 space-y-2">
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={submitting || fetchingReceipt}
+                      onClick={() => void handleFetchGoogleReceipt()}
+                      className="inline-flex items-center gap-1.5 border border-primary/70 bg-primary/10 px-2.5 py-1 text-[10px] font-black uppercase tracking-wider text-primary hover:bg-primary/20 disabled:opacity-50"
+                    >
+                      {fetchingReceipt ? (
+                        <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                      ) : (
+                        <Receipt className="size-3" aria-hidden="true" />
+                      )}
+                      {fetchingReceipt ? "Fetching…" : "Fetch Latest Google Receipt"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting || fetchingReceipt || loadingRecent}
+                      onClick={() => void handleToggleRecentPicker()}
+                      className="border border-border bg-background px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-foreground hover:border-primary hover:text-primary disabled:opacity-50"
+                    >
+                      {loadingRecent ? "Loading…" : recentPickerOpen ? "Hide recent" : "Pick recent"}
+                    </button>
+                  </div>
+                  {autoReceiptEnabled && !willHaveReceipt && (
+                    <p className="text-[10px] font-bold text-positive">
+                      Auto-detect active ({activeReceiptEmail}) — if left empty, Ledger will attach the newest unclaimed Google Play receipt automatically.
+                    </p>
+                  )}
+                  {recentPickerOpen && (
+                    <div className="max-h-40 overflow-y-auto border border-border bg-background/90">
+                      {recentReceipts.length === 0 && !loadingRecent ? (
+                        <p className="px-3 py-2 text-[10px] text-muted-foreground">No receipts found.</p>
+                      ) : (
+                        <ul className="divide-y divide-border">
+                          {recentReceipts.map((r) => (
+                            <li key={r.uid}>
+                              <button
+                                type="button"
+                                disabled={fetchingReceipt}
+                                onClick={() => void handleFetchGoogleReceipt(r.uid)}
+                                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] hover:bg-card disabled:opacity-50"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate font-bold text-foreground">{r.subject}</p>
+                                  <p className="truncate text-[10px] text-muted-foreground">{r.date}</p>
+                                </div>
+                                <span
+                                  className={`shrink-0 border px-1.5 py-0.5 text-[9px] font-black uppercase ${
+                                    r.claimed
+                                      ? "border-border text-muted-foreground"
+                                      : "border-positive/60 text-positive"
+                                  }`}
+                                >
+                                  {r.claimed ? "Claimed" : "New"}
+                                </span>
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {receiptError && (
+                <p role="alert" className="mt-2 text-xs font-bold text-destructive">
+                  {receiptError}
                 </p>
-                <p className="mt-0.5 text-[10px] uppercase tracking-wider text-muted-foreground">
-                  PNG, JPEG, or WebP · Compressed automatically if large
-                </p>
-              </div>
+              )}
             </div>
-          )}
-          {fileError && (
-            <p role="alert" className="mt-2 text-xs font-bold text-destructive">
-              {fileError}
-            </p>
-          )}
-          {isGameboost && syncPlayerok && !willHaveProof && (
-            <p role="note" className="mt-2 text-[11px] font-bold text-fee">
-              GameBoost requires a proof screenshot to mark an order as delivered (Done message can still be sent without one).
-            </p>
           )}
         </div>
 
@@ -392,67 +748,6 @@ export function ConfirmOrderCompletionDialog({
               />
               <span>Also mark completed on {marketplaceLabel} &amp; send done message</span>
             </label>
-
-            {syncPlayerok && isU7buy && (
-              <div className="border border-dashed border-border bg-card/60 p-2.5">
-                <input
-                  ref={receiptInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  disabled={submitting}
-                  onChange={(event) => {
-                    const selected = event.target.files?.[0]
-                    event.target.value = ""
-                    void handleSelectedReceipt(selected)
-                  }}
-                  className="hidden"
-                />
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                      Payment receipt screenshot (optional)
-                    </p>
-                    <p className="mt-0.5 text-[10px] text-muted-foreground">
-                      {receiptFile
-                        ? `Attached: ${receiptFile.name}`
-                        : "If omitted, U7BUY reuses the delivery proof screenshot as the receipt."}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {receiptPreviewUrl && (
-                      <img
-                        src={receiptPreviewUrl}
-                        alt="Receipt preview"
-                        className="h-9 w-12 border border-border object-cover"
-                      />
-                    )}
-                    <button
-                      type="button"
-                      disabled={submitting}
-                      onClick={() => receiptInputRef.current?.click()}
-                      className="border border-border bg-background px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-foreground hover:border-primary hover:text-primary disabled:opacity-50"
-                    >
-                      {receiptFile ? "Replace" : "Attach receipt"}
-                    </button>
-                    {receiptFile && (
-                      <button
-                        type="button"
-                        disabled={submitting}
-                        onClick={() => setReceiptFile(null)}
-                        className="text-[10px] font-bold uppercase tracking-wider text-destructive hover:underline"
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {receiptError && (
-                  <p role="alert" className="mt-1.5 text-[10px] font-bold text-destructive">
-                    {receiptError}
-                  </p>
-                )}
-              </div>
-            )}
 
             {syncPlayerok && (
               <label className="block">
@@ -497,6 +792,8 @@ export function ConfirmOrderCompletionDialog({
             onConfirm({
               proofFile,
               receiptFile: isU7buy ? receiptFile : null,
+              googleReceiptUid: isU7buy ? googleReceiptUid : null,
+              googleReceiptKey: isU7buy ? googleReceiptKey : null,
               syncPlayerok: hasMarketplaceSync ? syncPlayerok : false,
               completionMessage: completionMessage.trim() || defaultMsg,
             })
