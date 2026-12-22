@@ -4,6 +4,21 @@
 
   const GB_TALKJS_APP_ID = 'MIukUCyw';
   const GB_TALKJS_WS_HOST = 'wss://realtime.talkjs.com';
+  const GB_TALKJS_PUSH_ID_CHARS = '-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz';
+
+  function generateGbTalkjsIdempotencyKey(nowMs = Date.now()) {
+    let n = Math.max(0, Math.floor(nowMs));
+    const timeChars = new Array(8);
+    for (let i = 7; i >= 0; i--) {
+      timeChars[i] = GB_TALKJS_PUSH_ID_CHARS.charAt(n % 64);
+      n = Math.floor(n / 64);
+    }
+    let id = timeChars.join('');
+    for (let i = 0; i < 12; i++) {
+      id += GB_TALKJS_PUSH_ID_CHARS.charAt(Math.floor(Math.random() * 64));
+    }
+    return id;
+  }
 
   const GB_BOT_SELF_PREFIXES = [
     'Incorrect email. Please check',
@@ -81,16 +96,24 @@
       return fallbackPlaintext.trim();
     }
     if (!Array.isArray(content)) return '';
-    const parts = [];
     function walk(node) {
-      if (!node || typeof node !== 'object') return;
-      if (typeof node.text === 'string') parts.push(node.text);
+      if (typeof node === 'string') return node;
+      if (!node || typeof node !== 'object') return '';
       if (Array.isArray(node.children)) {
-        for (const child of node.children) walk(child);
+        return node.children.map(walk).join('');
       }
+      if (node.type === 'mention' && typeof node.text === 'string') {
+        return `@${node.text}`;
+      }
+      if (typeof node.text === 'string') return node.text;
+      return '';
     }
-    for (const block of content) walk(block);
-    return parts.join('').trim();
+    const blocks = [];
+    for (const block of content) {
+      const txt = walk(block).trim();
+      if (txt) blocks.push(txt);
+    }
+    return blocks.join('\n').trim();
   }
 
   function gbCleanToken(raw) {
@@ -665,16 +688,20 @@
           if (typeof event.data !== 'string' || !event.data.startsWith('[')) return;
           const frame = JSON.parse(event.data);
           if (!Array.isArray(frame) || frame.length < 3 || frame[1] !== 'PUBLISH') return;
-          const payload = frame[2];
-          const msg = payload?.message || payload?.data?.message || null;
-          if (!msg) return;
-          const convFallback = payload?.conversationId || payload?.data?.conversationId || null;
-          const norm = normalizeTalkjsMessage(msg, convFallback);
-          if (norm && norm.isFromBuyer) {
-            window.postMessage(
-              { source: 'GAMEBOOST_LIVE_CHAT_MESSAGE', message: norm },
-              window.location.origin
-            );
+          for (const ev of frame.slice(2)) {
+            if (!ev || typeof ev !== 'object') continue;
+            const msg = ev.type === 'message.created'
+              ? ev.state
+              : ev.message || ev.data?.message || null;
+            if (!msg || typeof msg !== 'object') continue;
+            const convFallback = ev.conversationId || ev.data?.conversationId || null;
+            const norm = normalizeTalkjsMessage(msg, convFallback);
+            if (norm && norm.isFromBuyer) {
+              window.postMessage(
+                { source: 'GAMEBOOST_LIVE_CHAT_MESSAGE', message: norm },
+                window.location.origin
+              );
+            }
           }
         } catch {}
       });
@@ -1116,17 +1143,12 @@
       let rpc = null;
       try {
         rpc = await openGbTalkjsRpc(state.talkjsToken, state.sellerChatUid, 10000);
-        const idempotencyKey =
-          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-            ? crypto.randomUUID()
-            : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const idempotencyKey = generateGbTalkjsIdempotencyKey();
         const sendRes = await rpc.request(
           'POST',
           `/conversations/${encodeURIComponent(chatId)}/messages`,
           {
-            content: [{ type: 'text', children: [{ text }] }],
-            referencedMessageId: null,
-            custom: {},
+            content: [{ type: 'text', children: [text] }],
             idempotencyKey
           }
         );

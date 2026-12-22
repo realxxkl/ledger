@@ -15,10 +15,12 @@ import {
   U7BUY_SOURCE,
   extractU7buyOrderFinancials,
   isPlaceholderU7buyTitle,
+  isUnpaidGhostU7buyOrder,
   mapU7buyStatusCode,
   mergeU7buyOrderUpdate,
   normalizeU7buyOrderId,
   parseU7buyTimestamp,
+  pickU7buyOrderTimestamp,
   sanitizePlatformChatId,
 } from "@/lib/u7buy-order-utils"
 
@@ -118,7 +120,7 @@ async function upsertSingleU7buyOrder(
     typeof raw.currency === "string" && raw.currency.trim()
       ? raw.currency.trim().toUpperCase()
       : "USD"
-  const timestamp = parseU7buyTimestamp(raw.placedTime ?? raw.createTime ?? raw.timestamp)
+  const timestamp = parseU7buyTimestamp(pickU7buyOrderTimestamp(raw))
   const waitingSince = timestamp.toISOString()
   const date = waitingSince.slice(0, 10)
 
@@ -142,6 +144,9 @@ async function upsertSingleU7buyOrder(
     .limit(1)
 
   const existing = existingRows[0]
+  if (!existing && isUnpaidGhostU7buyOrder(raw)) {
+    return { status: "skipped", orderId }
+  }
   if (existing) {
     const { updates } = mergeU7buyOrderUpdate({
       existing,

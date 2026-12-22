@@ -48,9 +48,11 @@ export type U7buyOrderDetail = {
   toBeEarned?: string | number
   currency?: string
   placedTime?: number | string
+  orderTimestamp?: number | string
   payDisputeFlag?: number
   disputeFlag?: number
   cancelFlag?: number
+  orderEventRecordList?: Array<Record<string, unknown> | string>
   deliveryProof?: string | string[] | null
   paymentReceiptList?: string | string[] | null
 }
@@ -211,7 +213,9 @@ export async function sendU7buyAuthMessage(orderId: number): Promise<PlayerokAut
       }
     }
 
-    const sendRes = await sendU7buyTalkjsTextMessage(session.talkjsToken!, chatId, U7BUY_AUTH_MESSAGE)
+    const sendRes = await sendU7buyTalkjsTextMessage(session.talkjsToken!, chatId, U7BUY_AUTH_MESSAGE, {
+      sellerChatUid: session.sellerChatUid,
+    })
     if (!sendRes.ok) {
       return { attempted: true, sent: false, alreadySent: false, chatId, error: sendRes.error }
     }
@@ -385,12 +389,15 @@ export async function fulfillOrderOnU7buy(input: {
             proofBuffer,
             `proof-${dealId}.${ext}`,
             proofMime,
+            { sellerChatUid: session.sellerChatUid },
           )
           if (!imgRes.ok) {
             errors.push(`Proof chat image failed: ${imgRes.error}`)
           }
         }
-        const txtRes = await sendU7buyTalkjsTextMessage(session.talkjsToken!, chatId, completionText)
+        const txtRes = await sendU7buyTalkjsTextMessage(session.talkjsToken!, chatId, completionText, {
+          sellerChatUid: session.sellerChatUid,
+        })
         if (!txtRes.ok) {
           errors.push(`Chat message failed: ${txtRes.error}`)
         } else {
@@ -425,7 +432,10 @@ export async function fulfillOrderOnU7buy(input: {
           errors.push("U7BUY Login Top Up delivery requires a proof screenshot.")
         } else {
           let canComplete = true
-          if (remoteStatus === 2 || remoteStatus === 1) {
+          if (remoteStatus === 1) {
+            canComplete = false
+            errors.push("Order is still in Payment Verifying on U7BUY — wait until U7BUY review completes before delivering.")
+          } else if (remoteStatus === 2) {
             const startRes = await u7buyApiFetch(session, "/api/order/seller/delivery/start", {
               method: "POST",
               body: JSON.stringify({ orderId: dealId }),

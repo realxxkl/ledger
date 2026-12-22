@@ -123,7 +123,10 @@
         {
           orderId: msg.orderId,
           chatId: msg.chatId || undefined,
-          buyerUsernameHint: msg.buyerUsernameHint || undefined
+          buyerUsernameHint: msg.buyerUsernameHint || undefined,
+          startDelivery: msg.startDelivery === true,
+          fallbackTalkjsToken: msg.fallbackTalkjsToken || undefined,
+          fallbackSellerChatUid: msg.fallbackSellerChatUid || undefined
         },
         20000
       )
@@ -135,7 +138,12 @@
       relayWindowRpc(
         'U7BUY_POLL_CHAT_MESSAGES',
         'U7BUY_POLL_CHAT_MESSAGES_RESULT',
-        { requestId: msg.requestId, chatId: msg.chatId },
+        {
+          requestId: msg.requestId,
+          chatId: msg.chatId,
+          fallbackTalkjsToken: msg.fallbackTalkjsToken || undefined,
+          fallbackSellerChatUid: msg.fallbackSellerChatUid || undefined
+        },
         12000
       )
         .then(sendResponse)
@@ -146,7 +154,13 @@
       relayWindowRpc(
         'U7BUY_SEND_SINGLE_MESSAGE',
         'U7BUY_SEND_SINGLE_MESSAGE_RESULT',
-        { requestId: msg.requestId, chatId: msg.chatId, text: msg.text },
+        {
+          requestId: msg.requestId,
+          chatId: msg.chatId,
+          text: msg.text,
+          fallbackTalkjsToken: msg.fallbackTalkjsToken || undefined,
+          fallbackSellerChatUid: msg.fallbackSellerChatUid || undefined
+        },
         15000
       )
         .then(sendResponse)
@@ -222,7 +236,7 @@
       const ctx = await relayWindowRpc(
         'U7BUY_EXTRACT_ORDER_CONTEXT',
         'U7BUY_EXTRACT_ORDER_CONTEXT_RESULT',
-        { orderId },
+        { orderId, startDelivery: true },
         20000
       );
       if (!ctx || ctx.error) {
@@ -233,8 +247,12 @@
       }
 
       const emailCount = (ctx.checkoutCombos?.length || 0) + (ctx.extraEmails?.length || 0);
-      lastAuthStatusText = emailCount > 0 ? 'Queueing Epic…' : 'Queued (no email yet)';
-      lastAuthStatusColor = emailCount > 0 ? '#38bdf8' : '#fbbf24';
+      lastAuthStatusText = ctx.deliveryStarted
+        ? 'Delivery started · Queueing…'
+        : emailCount > 0
+          ? 'Queueing Epic…'
+          : 'Queued (no email yet)';
+      lastAuthStatusColor = emailCount > 0 || ctx.deliveryStarted ? '#38bdf8' : '#fbbf24';
       updateOrderAuthBadge();
 
       chrome.runtime.sendMessage(

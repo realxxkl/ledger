@@ -172,7 +172,9 @@ export async function POST(request: NextRequest) {
         continue
       }
 
-      const sendRes = await sendU7buyTalkjsTextMessage(u7Session.talkjsToken!, chatId, messageText)
+      const sendRes = await sendU7buyTalkjsTextMessage(u7Session.talkjsToken!, chatId, messageText, {
+        sellerChatUid: u7Session.sellerChatUid,
+      })
       if (!sendRes.ok) {
         results.push({
           buyerUsername: buyerUsername || cleanOrderId || "unknown",

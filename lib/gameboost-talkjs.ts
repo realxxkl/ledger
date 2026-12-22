@@ -1,6 +1,10 @@
-import crypto from "node:crypto"
 import { decodeJwtPayload, GAMEBOOST_TALKJS_APP_ID } from "@/lib/gameboost-session"
-import { flattenTalkjsContentText, type TalkjsMessage, type TalkjsRpcSession } from "@/lib/u7buy-talkjs"
+import {
+  flattenTalkjsContentText,
+  generateTalkjsIdempotencyKey,
+  type TalkjsMessage,
+  type TalkjsRpcSession,
+} from "@/lib/u7buy-talkjs"
 
 const TALKJS_WS_HOST = "wss://realtime.talkjs.com"
 const TALKJS_API_URL = `https://api.talkjs.com/v1/${GAMEBOOST_TALKJS_APP_ID}`
@@ -251,10 +255,8 @@ export async function sendGameboostTalkjsTextMessage(
     rpc = await openGameboostTalkjsRpcSession(talkjsToken, sellerChatUid, opts)
     const path = `/conversations/${encodeURIComponent(conversationId)}/messages`
     const res = await rpc.request<{ id?: string; message?: { id?: string } }>("POST", path, {
-      content: [{ type: "text", children: [{ text }] }],
-      referencedMessageId: null,
-      custom: {},
-      idempotencyKey: crypto.randomUUID(),
+      content: [{ type: "text", children: [text] }],
+      idempotencyKey: generateTalkjsIdempotencyKey(),
     })
     if (res.status < 200 || res.status >= 300) {
       return { ok: false, error: `TalkJS rejected message (status ${res.status})` }
@@ -313,9 +315,7 @@ export async function sendGameboostTalkjsImageMessage(
     const path = `/conversations/${encodeURIComponent(conversationId)}/messages`
     const sendRes = await rpc.request<{ id?: string; message?: { id?: string } }>("POST", path, {
       content: [{ type: "file", fileToken }],
-      referencedMessageId: null,
-      custom: {},
-      idempotencyKey: crypto.randomUUID(),
+      idempotencyKey: generateTalkjsIdempotencyKey(),
     })
     if (sendRes.status < 200 || sendRes.status >= 300) {
       return { ok: false, error: `TalkJS rejected image message (status ${sendRes.status})` }

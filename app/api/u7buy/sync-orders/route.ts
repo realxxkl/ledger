@@ -16,10 +16,12 @@ import {
   U7BUY_SOURCE,
   extractU7buyOrderFinancials,
   isPlaceholderU7buyTitle,
+  isUnpaidGhostU7buyOrder,
   mapU7buyStatusCode,
   mergeU7buyOrderUpdate,
   normalizeU7buyOrderId,
   parseU7buyTimestamp,
+  pickU7buyOrderTimestamp,
   sanitizePlatformChatId,
 } from "@/lib/u7buy-order-utils"
 import { getLatestU7buySession, u7buyApiFetch } from "@/lib/u7buy-session"
@@ -130,6 +132,7 @@ export async function POST(request: NextRequest) {
     const savedPresets = await db.select({ name: presets.name, cost: presets.cost }).from(presets)
     let synced = 0
     let updated = 0
+    let skippedGhosts = 0
     let detailLookups = 0
 
     for (const [orderId, row] of combinedById.entries()) {
@@ -142,6 +145,11 @@ export async function POST(request: NextRequest) {
         .orderBy(desc(entries.createdAt), desc(entries.id))
         .limit(1)
       const existing = existingRows[0] ?? null
+
+      if (!existing && isUnpaidGhostU7buyOrder(row as Record<string, unknown>)) {
+        skippedGhosts += 1
+        continue
+      }
 
       const statusCode = row.status !== undefined && row.status !== null ? Number(row.status) : null
       const needsDetail =
@@ -176,6 +184,15 @@ export async function POST(request: NextRequest) {
         }
       }
 
+      const mergedRaw = {
+        ...(row as Record<string, unknown>),
+        ...((detail ?? {}) as Record<string, unknown>),
+      }
+      if (!existing && isUnpaidGhostU7buyOrder(mergedRaw)) {
+        skippedGhosts += 1
+        continue
+      }
+
       const incomingTitle = (detail?.productName || row.productName || "").trim()
       const buyerUsername =
         detail?.memberName?.trim() ||
@@ -201,7 +218,7 @@ export async function POST(request: NextRequest) {
         commissionFee: detail?.commissionFee,
         commissionRate: detail?.commissionRate,
       })
-      const timestamp = parseU7buyTimestamp(detail?.placedTime ?? row.placedTime)
+      const timestamp = parseU7buyTimestamp(pickU7buyOrderTimestamp(mergedRaw))
       const waitingSince = timestamp.toISOString()
       const date = waitingSince.slice(0, 10)
       const currency = (detail?.currency || row.currency || "USD").trim().toUpperCase()
@@ -277,8 +294,9 @@ export async function POST(request: NextRequest) {
       ok: true,
       synced,
       updated,
+      skippedGhosts,
       total: combinedById.size,
-      message: `Synced ${synced} new and updated ${updated} existing U7BUY order(s).`,
+      message: `Synced ${synced} new, updated ${updated} existing, skipped ${skippedGhosts} unpaid/ghost U7BUY order(s).`,
     })
   } catch (err) {
     console.error("[U7BUY] POST /api/u7buy/sync-orders failed:", err)

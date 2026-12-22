@@ -87,6 +87,61 @@ export function mapU7buyStatusCode(
   return { ledgerStatus: "New Order Received", isRefunded: false, isCompletedOnU7buy: false }
 }
 
+const U7BUY_PAID_EVENT_RE =
+  /completes the payment|accepts u7buy review|order processed|pending for delivery|delivering|delivered|to receive|completed|refund|buyer requests to cancel|buyer cancelled/i
+
+export function hasU7buyPaidOrderEvent(events: unknown): boolean {
+  if (!Array.isArray(events)) return false
+  for (const item of events) {
+    const text =
+      typeof item === "string"
+        ? item
+        : item && typeof item === "object"
+          ? String(
+              (item as Record<string, unknown>).content ??
+                (item as Record<string, unknown>).title ??
+                (item as Record<string, unknown>).desc ??
+                (item as Record<string, unknown>).eventName ??
+                "",
+            )
+          : ""
+    if (text && U7BUY_PAID_EVENT_RE.test(text)) return true
+  }
+  return false
+}
+
+export function isUnpaidGhostU7buyOrder(raw: Record<string, unknown>): boolean {
+  const rawStatusCode = raw.orderStatus ?? raw.status
+  const statusCode =
+    rawStatusCode !== null && rawStatusCode !== undefined && String(rawStatusCode).trim() !== ""
+      ? Number(rawStatusCode)
+      : NaN
+  const statusName = String(raw.orderStatusName ?? raw.statusName ?? "").trim()
+
+  if (statusCode === 0 || /\bto pay\b|\bunpaid\b|\bawaiting payment\b/i.test(statusName)) {
+    return true
+  }
+  if (Number.isFinite(statusCode) && statusCode >= 1 && statusCode <= 5) {
+    return false
+  }
+  if (statusCode === 6 || statusCode === 7 || /cancel|refund|void|closed/i.test(statusName)) {
+    if (Array.isArray(raw.orderEventRecordList)) {
+      return !hasU7buyPaidOrderEvent(raw.orderEventRecordList)
+    }
+    if ("placedTime" in raw && raw.placedTime !== undefined && raw.placedTime !== null) {
+      return !(Number(raw.placedTime) > 0)
+    }
+    return true
+  }
+  return false
+}
+
+export function pickU7buyOrderTimestamp(raw: Record<string, unknown>): unknown {
+  const placed = Number(raw.placedTime)
+  if (Number.isFinite(placed) && placed > 0) return raw.placedTime
+  return raw.orderTimestamp ?? raw.createTime ?? raw.timestamp
+}
+
 export function parseU7buyTimestamp(value: unknown): Date {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
     const ms = value < 1e12 ? value * 1000 : value

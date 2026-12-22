@@ -30,9 +30,25 @@ let cachedChatMessagesQuery = null;
 let cachedSellerIdentity = { id: null, username: null };
 
 const AUTO_AUTH_STATUSES = new Set(['PAID', 'IN_PROGRESS', 'PENDING']);
-const U7BUY_ACTIVE_STATUS_CODES = new Set([1, 2, 3]);
+const U7BUY_ACTIVE_STATUS_CODES = new Set([2, 3]);
 const U7BUY_DEFAULT_CLIENT_ID = '94f670c954182e9c30535fa9cad35983';
-const U7BUY_TALKJS_WS_URL = 'wss://realtime.talkjs.com/v1';
+const U7BUY_TALKJS_APP_ID = 'U87CBGdq';
+const U7BUY_TALKJS_WS_HOST = 'wss://realtime.talkjs.com';
+const BG_TALKJS_PUSH_ID_CHARS = '-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz';
+
+function bgGenerateTalkjsIdempotencyKey(nowMs = Date.now()) {
+  let n = Math.max(0, Math.floor(nowMs));
+  const timeChars = new Array(8);
+  for (let i = 7; i >= 0; i--) {
+    timeChars[i] = BG_TALKJS_PUSH_ID_CHARS.charAt(n % 64);
+    n = Math.floor(n / 64);
+  }
+  let id = timeChars.join('');
+  for (let i = 0; i < 12; i++) {
+    id += BG_TALKJS_PUSH_ID_CHARS.charAt(Math.floor(Math.random() * 64));
+  }
+  return id;
+}
 const AUTO_AUTH_MAX_ATTEMPTS = 8;
 const AUTO_AUTH_RETRY_MS = 20000;
 const AUTO_AUTH_BACKDATE_GRACE_MS = 2 * 60 * 1000;
@@ -1716,13 +1732,18 @@ async function processOutboxQueue(outbox) {
             : 'SEND_SINGLE_PLAYEROK_MESSAGE';
         let delivered = false;
         let ambiguousTimeout = false;
+        const u7Meta = isU7buy ? await loadU7buyMeta() : null;
         for (const tab of tabs) {
           try {
             const sendRes = await chrome.tabs.sendMessage(tab.id, {
               type: sendMsgType,
               requestId: crypto.randomUUID(),
               chatId: outItem.chatId,
-              text: outItem.text
+              text: outItem.text,
+              ...(isU7buy && u7Meta ? {
+                fallbackTalkjsToken: u7Meta.talkjsToken || undefined,
+                fallbackSellerChatUid: u7Meta.sellerChatUid || undefined
+              } : {})
             });
             if (sendRes?.success) {
               delivered = true;
@@ -1780,6 +1801,9 @@ async function pollWatchedChatsQueue(watchedSnapshot) {
     const primaryPkTab = pkTabs[0] || null;
     const primaryU7Tab = u7Tabs[0] || null;
     const primaryGbTab = gbTabs[0] || null;
+    const u7Meta = watchedSnapshot.some((w) => String(w.platform || '').toLowerCase() === 'u7buy')
+      ? await loadU7buyMeta()
+      : null;
     for (const watch of watchedSnapshot) {
       if (watch.isWaiting === false) continue;
       try {
@@ -1797,7 +1821,11 @@ async function pollWatchedChatsQueue(watchedSnapshot) {
           pollRes = await chrome.tabs.sendMessage(primaryTab.id, {
             type: pollMsgType,
             requestId: crypto.randomUUID(),
-            chatId: watch.chatId
+            chatId: watch.chatId,
+            ...(isU7buy && u7Meta ? {
+              fallbackTalkjsToken: u7Meta.talkjsToken || undefined,
+              fallbackSellerChatUid: u7Meta.sellerChatUid || undefined
+            } : {})
           }).catch(() => null);
         }
         if (!pollRes?.ok || !Array.isArray(pollRes.messages)) {
@@ -2244,7 +2272,10 @@ async function maybeAutoAuthenticateU7buyOrders(orders, tabId) {
     });
     if (alreadyOpen) continue;
 
-    const createdMs = bgParseU7buyTimestampMs(order?.placedTime ?? order?.createTime ?? order?.timestamp);
+    const rawTs = Number(order?.placedTime) > 0
+      ? order.placedTime
+      : (order?.orderTimestamp ?? order?.createTime ?? order?.timestamp);
+    const createdMs = bgParseU7buyTimestampMs(rawTs);
     if (!Number.isFinite(createdMs) || createdMs < enabledAt - AUTO_AUTH_BACKDATE_GRACE_MS) continue;
 
     const attempt = autoAuthAttempts.get(key) || { count: 0, lastAt: 0 };
@@ -2255,7 +2286,10 @@ async function maybeAutoAuthenticateU7buyOrders(orders, tabId) {
     autoAuthSerialChain = autoAuthSerialChain
       .then(async () => {
         try {
-          const tabs = await getCandidateU7buyTabs(tabId);
+          const [tabs, u7Meta] = await Promise.all([
+            getCandidateU7buyTabs(tabId),
+            loadU7buyMeta()
+          ]);
           let context = null;
           let usedTabId = null;
           for (const tab of tabs) {
@@ -2264,7 +2298,10 @@ async function maybeAutoAuthenticateU7buyOrders(orders, tabId) {
                 type: 'U7BUY_EXTRACT_ORDER_CONTEXT',
                 orderId,
                 chatId: order?.chatId || order?.conversationId || undefined,
-                buyerUsernameHint: buyer
+                buyerUsernameHint: buyer,
+                startDelivery: true,
+                fallbackTalkjsToken: u7Meta?.talkjsToken || undefined,
+                fallbackSellerChatUid: u7Meta?.sellerChatUid || undefined
               });
               if (ctx && !ctx.error) {
                 context = ctx;
@@ -2317,6 +2354,11 @@ async function processU7buyOrdersPayload(orders, tabId, forceSync) {
   for (const order of orders) {
     const orderId = String(order?.orderId || order?.id || '').replace(/^u7s/i, '').trim();
     if (!orderId) {
+      skipped += 1;
+      continue;
+    }
+    const statusNum = Number(order?.orderStatus ?? order?.status);
+    if (statusNum === 0 || (statusNum === 6 && 'placedTime' in order && !(Number(order.placedTime) > 0))) {
       skipped += 1;
       continue;
     }
@@ -2375,26 +2417,37 @@ function bgFlattenTalkjsContent(content, fallbackPlaintext) {
     return fallbackPlaintext.trim();
   }
   if (!Array.isArray(content)) return '';
-  const parts = [];
   function walk(node) {
-    if (!node || typeof node !== 'object') return;
-    if (typeof node.text === 'string') parts.push(node.text);
+    if (typeof node === 'string') return node;
+    if (!node || typeof node !== 'object') return '';
     if (Array.isArray(node.children)) {
-      for (const child of node.children) walk(child);
+      return node.children.map(walk).join('');
     }
+    if (node.type === 'mention' && typeof node.text === 'string') {
+      return `@${node.text}`;
+    }
+    if (typeof node.text === 'string') return node.text;
+    return '';
   }
-  for (const block of content) walk(block);
-  return parts.join('').trim();
+  const blocks = [];
+  for (const block of content) {
+    const txt = walk(block).trim();
+    if (txt) blocks.push(txt);
+  }
+  return blocks.join('\n').trim();
 }
 
-function bgOpenTalkjsRpc(token, timeoutMs = 10000) {
+function bgOpenTalkjsRpc(token, sellerChatUid, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
     const cleanToken = String(token || '').trim();
     if (!cleanToken) {
       reject(new Error('Missing TalkJS token.'));
       return;
     }
-    const ws = new WebSocket(`${U7BUY_TALKJS_WS_URL}?talkjs-time=${Date.now()}`);
+    const uid = String(sellerChatUid || bgDecodeJwtPayload(cleanToken)?.sub || '').trim();
+    const randId = String(Math.floor(100000000 + Math.random() * 900000000));
+    const wsUrl = `${U7BUY_TALKJS_WS_HOST}/v1/${U7BUY_TALKJS_APP_ID}/realtime/${encodeURIComponent(uid)}?talkjs-client-build=standalone&talkjs-core=1.12.1&talkjs-client-id=${randId}&talkjs-time=${Date.now()}`;
+    const ws = new WebSocket(wsUrl);
     let nextCallId = 1;
     let closed = false;
     const pending = new Map();
@@ -2496,14 +2549,17 @@ async function sendU7buyMessageDirectlyFromBg(chatId, text) {
   if (!bgIsTalkjsTokenValid(meta)) return { success: false, error: 'TalkJS token missing or expired.' };
   let rpc = null;
   try {
-    rpc = await bgOpenTalkjsRpc(meta.talkjsToken, 10000);
+    rpc = await bgOpenTalkjsRpc(meta.talkjsToken, meta.sellerChatUid, 10000);
     const res = await rpc.request('POST', `/conversations/${encodeURIComponent(cleanChatId)}/messages`, {
-      content: [{ type: 'text', children: [{ text }] }],
-      referencedMessageId: null,
-      custom: {}
+      content: [{ type: 'text', children: [text] }],
+      idempotencyKey: bgGenerateTalkjsIdempotencyKey()
     });
     if (res.status < 200 || res.status >= 300) {
-      return { success: false, error: `TalkJS rejected message (status ${res.status})` };
+      const errDetail = [
+        res.data?.errorCode,
+        res.data?.reasons ? JSON.stringify(res.data.reasons) : null
+      ].filter(Boolean).join(': ');
+      return { success: false, error: `TalkJS rejected message (status ${res.status}${errDetail ? ` - ${errDetail}` : ''})` };
     }
     return { success: true, messageId: res.data?.id || res.data?.message?.id || null };
   } catch (err) {
@@ -2518,13 +2574,21 @@ async function pollU7buyChatMessagesDirectlyFromBg(chatId) {
   if (!cleanChatId) return { ok: false, messages: [] };
   const meta = await loadU7buyMeta();
   if (!bgIsTalkjsTokenValid(meta)) return { ok: false, messages: [] };
-  const sellerUid = meta.sellerChatUid ? String(meta.sellerChatUid) : null;
+  const sellerUid = meta.sellerChatUid
+    ? String(meta.sellerChatUid)
+    : (bgDecodeJwtPayload(meta.talkjsToken)?.sub ? String(bgDecodeJwtPayload(meta.talkjsToken).sub) : null);
   let rpc = null;
   try {
-    rpc = await bgOpenTalkjsRpc(meta.talkjsToken, 9000);
-    const res = await rpc.request('GET', `/me/conversations/${encodeURIComponent(cleanChatId)}/messages`, {});
+    rpc = await bgOpenTalkjsRpc(meta.talkjsToken, sellerUid, 9000);
+    const res = await rpc.request('GET', `/me/conversations/${encodeURIComponent(cleanChatId)}/messages`, {
+      limit: 40
+    });
     if (res.status < 200 || res.status >= 300) return { ok: false, messages: [] };
-    const rawList = Array.isArray(res.data?.messages) ? res.data.messages : [];
+    const rawList = Array.isArray(res.data?.data)
+      ? res.data.data
+      : Array.isArray(res.data?.messages)
+        ? res.data.messages
+        : [];
     const messages = [];
     for (const m of rawList) {
       if (!m || m.type !== 'UserMessage') continue;
@@ -2541,15 +2605,21 @@ async function pollU7buyChatMessagesDirectlyFromBg(chatId) {
       const isSelf =
         (sellerUid && senderId === sellerUid) ||
         BG_BOT_SELF_PREFIXES.some((p) => text.startsWith(p));
-      const createdAtMs = Number(m.createdAt);
+      const rawCreated = Number(m.createdAt);
+      const createdAtMs =
+        Number.isFinite(rawCreated) && rawCreated > 0
+          ? rawCreated < 1e12
+            ? rawCreated * 1000
+            : rawCreated
+          : Date.now();
       messages.push({
-        id: String(m.id || `${cleanChatId}:${createdAtMs || Date.now()}:${text.slice(0, 48)}`),
+        id: String(m.id || `${cleanChatId}:${createdAtMs}:${text.slice(0, 48)}`),
         chatId: cleanChatId,
         text,
         senderId,
         senderUsername: typeof senderObj?.name === 'string' ? senderObj.name.trim() : null,
         isFromBuyer: !isSelf,
-        createdAtMs: Number.isFinite(createdAtMs) && createdAtMs > 0 ? createdAtMs : Date.now()
+        createdAtMs
       });
     }
     messages.sort((a, b) => a.createdAtMs - b.createdAtMs);
@@ -2659,7 +2729,10 @@ async function sendU7buyMessagesFromLedger(recipients, message) {
     return { error: 'Invalid U7BUY recipients or message.' };
   }
   const text = message.trim();
-  const tabs = await getCandidateU7buyTabs();
+  const [tabs, u7Meta] = await Promise.all([
+    getCandidateU7buyTabs(),
+    loadU7buyMeta()
+  ]);
   const primaryTab = tabs[0] || null;
   const results = [];
   let stopped = false;
@@ -2673,7 +2746,9 @@ async function sendU7buyMessagesFromLedger(recipients, message) {
       const ctx = await chrome.tabs.sendMessage(primaryTab.id, {
         type: 'U7BUY_EXTRACT_ORDER_CONTEXT',
         orderId,
-        buyerUsernameHint: buyerUsername
+        buyerUsernameHint: buyerUsername,
+        fallbackTalkjsToken: u7Meta?.talkjsToken || undefined,
+        fallbackSellerChatUid: u7Meta?.sellerChatUid || undefined
       }).catch(() => null);
       if (ctx?.chatId) chatId = String(ctx.chatId).trim();
     }
@@ -2693,7 +2768,9 @@ async function sendU7buyMessagesFromLedger(recipients, message) {
         type: 'U7BUY_SEND_SINGLE_MESSAGE',
         requestId: crypto.randomUUID(),
         chatId,
-        text
+        text,
+        fallbackTalkjsToken: u7Meta?.talkjsToken || undefined,
+        fallbackSellerChatUid: u7Meta?.sellerChatUid || undefined
       }).catch(() => null);
     }
     if (!sendRes?.success) {
@@ -3279,14 +3356,9 @@ async function sendGameboostMessageDirectlyFromBg(chatId, text) {
   let rpc = null;
   try {
     rpc = await bgOpenGameboostTalkjsRpc(meta.talkjsToken, meta.sellerChatUid, 10000);
-    const idempotencyKey =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const idempotencyKey = bgGenerateTalkjsIdempotencyKey();
     const res = await rpc.request('POST', `/conversations/${encodeURIComponent(cleanChatId)}/messages`, {
-      content: [{ type: 'text', children: [{ text }] }],
-      referencedMessageId: null,
-      custom: {},
+      content: [{ type: 'text', children: [text] }],
       idempotencyKey
     });
     if (res.status < 200 || res.status >= 300) {

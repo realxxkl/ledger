@@ -1,12 +1,54 @@
 import { U7BUY_TALKJS_APP_ID, u7buyApiFetch, type U7buySessionRecord } from "@/lib/u7buy-session"
 
-const TALKJS_WS_URL = "wss://realtime.talkjs.com/v1"
+const TALKJS_WS_HOST = "wss://realtime.talkjs.com"
 const TALKJS_API_URL = `https://api.talkjs.com/v1/${U7BUY_TALKJS_APP_ID}`
+const TALKJS_PUSH_ID_CHARS = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
 
 export type TalkjsRpcOptions = {
   wsUrl?: string
   apiUrl?: string
   timeoutMs?: number
+  sellerChatUid?: string | null
+}
+
+export function generateTalkjsIdempotencyKey(nowMs = Date.now()): string {
+  let n = Math.max(0, Math.floor(nowMs))
+  const timeChars = new Array<string>(8)
+  for (let i = 7; i >= 0; i--) {
+    timeChars[i] = TALKJS_PUSH_ID_CHARS.charAt(n % 64)
+    n = Math.floor(n / 64)
+  }
+  let id = timeChars.join("")
+  for (let i = 0; i < 12; i++) {
+    id += TALKJS_PUSH_ID_CHARS.charAt(Math.floor(Math.random() * 64))
+  }
+  return id
+}
+
+function decodeTalkjsJwtSub(token?: string | null): string | null {
+  if (!token || typeof token !== "string") return null
+  const clean = token.replace(/^Bearer\s+/i, "").replace(/^u7buy_/i, "").trim()
+  const parts = clean.split(".")
+  if (parts.length < 2) return null
+  try {
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/")
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4)
+    const payload = JSON.parse(Buffer.from(padded, "base64").toString("utf8")) as { sub?: unknown }
+    return payload?.sub !== undefined && payload?.sub !== null && String(payload.sub).trim()
+      ? String(payload.sub).trim()
+      : null
+  } catch {
+    return null
+  }
+}
+
+export function buildU7buyTalkjsWsUrl(
+  sellerChatUid?: string | null,
+  talkjsToken?: string | null,
+): string {
+  const uid = sellerChatUid?.trim() || decodeTalkjsJwtSub(talkjsToken) || ""
+  const randomDigits = String(Math.floor(100000000 + Math.random() * 900000000))
+  return `${TALKJS_WS_HOST}/v1/${U7BUY_TALKJS_APP_ID}/realtime/${encodeURIComponent(uid)}?talkjs-client-build=standalone&talkjs-core=1.12.1&talkjs-client-id=${randomDigits}&talkjs-time=${Date.now()}`
 }
 
 export type TalkjsMessage = {
@@ -49,9 +91,10 @@ export async function openTalkjsRpcSession(
   }
 
   const timeoutMs = opts?.timeoutMs ?? 12_000
-  const baseWsUrl = opts?.wsUrl || TALKJS_WS_URL
-  const sep = baseWsUrl.includes("?") ? "&" : "?"
-  const ws = new WebSocket(`${baseWsUrl}${sep}talkjs-time=${Date.now()}`)
+  const wsUrl = opts?.wsUrl
+    ? `${opts.wsUrl}${opts.wsUrl.includes("?") ? "&" : "?"}talkjs-time=${Date.now()}`
+    : buildU7buyTalkjsWsUrl(opts?.sellerChatUid, token)
+  const ws = new WebSocket(wsUrl)
 
   let nextCallId = 1
   let closed = false
@@ -245,19 +288,27 @@ export function flattenTalkjsContentText(content: unknown, fallbackPlaintext?: u
     return fallbackPlaintext.trim()
   }
   if (!Array.isArray(content)) return ""
-  const parts: string[] = []
-  const walk = (node: unknown) => {
-    if (!node || typeof node !== "object") return
+  const walk = (node: unknown): string => {
+    if (typeof node === "string") return node
+    if (!node || typeof node !== "object") return ""
     const rec = node as Record<string, unknown>
-    if (typeof rec.text === "string") {
-      parts.push(rec.text)
-    }
     if (Array.isArray(rec.children)) {
-      for (const child of rec.children) walk(child)
+      return rec.children.map(walk).join("")
     }
+    if (rec.type === "mention" && typeof rec.text === "string") {
+      return `@${rec.text}`
+    }
+    if (typeof rec.text === "string") {
+      return rec.text
+    }
+    return ""
   }
-  for (const block of content) walk(block)
-  return parts.join("").trim()
+  const blocks: string[] = []
+  for (const block of content) {
+    const txt = walk(block).trim()
+    if (txt) blocks.push(txt)
+  }
+  return blocks.join("\n").trim()
 }
 
 export async function fetchU7buyTalkjsMessages(
@@ -268,11 +319,18 @@ export async function fetchU7buyTalkjsMessages(
   const rpc = await openTalkjsRpcSession(talkjsToken, opts)
   try {
     const path = `/me/conversations/${encodeURIComponent(conversationId)}/messages`
-    const res = await rpc.request<{ messages?: Array<Record<string, unknown>> }>("GET", path, {})
+    const res = await rpc.request<{
+      data?: Array<Record<string, unknown>>
+      messages?: Array<Record<string, unknown>>
+    }>("GET", path, { limit: 40 })
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`TalkJS failed to fetch messages (status ${res.status})`)
     }
-    const rawList = Array.isArray(res.data?.messages) ? res.data.messages : []
+    const rawList = Array.isArray(res.data?.data)
+      ? res.data.data
+      : Array.isArray(res.data?.messages)
+        ? res.data.messages
+        : []
     return rawList.map((m) => {
       const senderObj = (m.sender && typeof m.sender === "object" ? m.sender : null) as Record<string, unknown> | null
       const senderId =
@@ -311,13 +369,26 @@ export async function sendU7buyTalkjsTextMessage(
   try {
     rpc = await openTalkjsRpcSession(talkjsToken, opts)
     const path = `/conversations/${encodeURIComponent(conversationId)}/messages`
-    const res = await rpc.request<{ id?: string; message?: { id?: string } }>("POST", path, {
-      content: [{ type: "text", children: [{ text }] }],
-      referencedMessageId: null,
-      custom: {},
+    const res = await rpc.request<{
+      id?: string
+      message?: { id?: string }
+      errorCode?: string
+      reasons?: unknown
+    }>("POST", path, {
+      content: [{ type: "text", children: [text] }],
+      idempotencyKey: generateTalkjsIdempotencyKey(),
     })
     if (res.status < 200 || res.status >= 300) {
-      return { ok: false, error: `TalkJS rejected text message (status ${res.status})` }
+      const errDetail = [
+        res.data?.errorCode,
+        res.data?.reasons ? JSON.stringify(res.data.reasons) : null,
+      ]
+        .filter(Boolean)
+        .join(": ")
+      return {
+        ok: false,
+        error: `TalkJS rejected text message (status ${res.status}${errDetail ? ` - ${errDetail}` : ""})`,
+      }
     }
     const id =
       (typeof res.data?.id === "string" && res.data.id) ||
@@ -370,13 +441,26 @@ export async function sendU7buyTalkjsImageMessage(
     }
 
     const path = `/conversations/${encodeURIComponent(conversationId)}/messages`
-    const sendRes = await rpc.request<{ id?: string; message?: { id?: string } }>("POST", path, {
+    const sendRes = await rpc.request<{
+      id?: string
+      message?: { id?: string }
+      errorCode?: string
+      reasons?: unknown
+    }>("POST", path, {
       content: [{ type: "file", fileToken }],
-      referencedMessageId: null,
-      custom: {},
+      idempotencyKey: generateTalkjsIdempotencyKey(),
     })
     if (sendRes.status < 200 || sendRes.status >= 300) {
-      return { ok: false, error: `TalkJS rejected image message (status ${sendRes.status})` }
+      const errDetail = [
+        sendRes.data?.errorCode,
+        sendRes.data?.reasons ? JSON.stringify(sendRes.data.reasons) : null,
+      ]
+        .filter(Boolean)
+        .join(": ")
+      return {
+        ok: false,
+        error: `TalkJS rejected image message (status ${sendRes.status}${errDetail ? ` - ${errDetail}` : ""})`,
+      }
     }
     const id =
       (typeof sendRes.data?.id === "string" && sendRes.data.id) ||

@@ -11,6 +11,7 @@ import {
   mergeU7buyOrderUpdate,
   normalizeU7buyOrderId,
   parseU7buyTimestamp,
+  pickU7buyOrderTimestamp,
   sanitizePlatformChatId,
 } from "@/lib/u7buy-order-utils"
 import { getLatestU7buySession } from "@/lib/u7buy-session"
@@ -116,7 +117,7 @@ export async function POST(
       commissionFee: detail.commissionFee,
       commissionRate: detail.commissionRate,
     })
-    const timestamp = parseU7buyTimestamp(detail.placedTime)
+    const timestamp = parseU7buyTimestamp(pickU7buyOrderTimestamp(detail as Record<string, unknown>))
     const savedPresets = await db.select({ name: presets.name, cost: presets.cost }).from(presets)
 
     const { updates } = mergeU7buyOrderUpdate({

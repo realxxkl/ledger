@@ -5,7 +5,22 @@
   const U7BUY_API_BASE = 'https://www.u7buy.com/prod-api';
   const U7BUY_DEFAULT_CLIENT_ID = '94f670c954182e9c30535fa9cad35983';
   const U7BUY_TALKJS_APP_ID = 'U87CBGdq';
-  const TALKJS_WS_URL = 'wss://realtime.talkjs.com/v1';
+  const TALKJS_WS_HOST = 'wss://realtime.talkjs.com';
+  const TALKJS_PUSH_ID_CHARS = '-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz';
+
+  function generateTalkjsIdempotencyKey(nowMs = Date.now()) {
+    let n = Math.max(0, Math.floor(nowMs));
+    const timeChars = new Array(8);
+    for (let i = 7; i >= 0; i--) {
+      timeChars[i] = TALKJS_PUSH_ID_CHARS.charAt(n % 64);
+      n = Math.floor(n / 64);
+    }
+    let id = timeChars.join('');
+    for (let i = 0; i < 12; i++) {
+      id += TALKJS_PUSH_ID_CHARS.charAt(Math.floor(Math.random() * 64));
+    }
+    return id;
+  }
 
   const U7BUY_BOT_SELF_PREFIXES = [
     'Incorrect email. Please check',
@@ -85,16 +100,67 @@
       return fallbackPlaintext.trim();
     }
     if (!Array.isArray(content)) return '';
-    const parts = [];
     function walk(node) {
-      if (!node || typeof node !== 'object') return;
-      if (typeof node.text === 'string') parts.push(node.text);
+      if (typeof node === 'string') return node;
+      if (!node || typeof node !== 'object') return '';
       if (Array.isArray(node.children)) {
-        for (const child of node.children) walk(child);
+        return node.children.map(walk).join('');
       }
+      if (node.type === 'mention' && typeof node.text === 'string') {
+        return `@${node.text}`;
+      }
+      if (typeof node.text === 'string') return node.text;
+      return '';
     }
-    for (const block of content) walk(block);
-    return parts.join('').trim();
+    const blocks = [];
+    for (const block of content) {
+      const txt = walk(block).trim();
+      if (txt) blocks.push(txt);
+    }
+    return blocks.join('\n').trim();
+  }
+
+  const U7_PAID_EVENT_RE =
+    /completes the payment|accepts u7buy review|order processed|pending for delivery|delivering|delivered|to receive|completed|refund|buyer requests to cancel|buyer cancelled/i;
+
+  function hasU7buyPaidOrderEvent(events) {
+    if (!Array.isArray(events)) return false;
+    for (const item of events) {
+      const text = typeof item === 'string'
+        ? item
+        : item && typeof item === 'object'
+          ? String(item.content ?? item.title ?? item.desc ?? item.eventName ?? '')
+          : '';
+      if (text && U7_PAID_EVENT_RE.test(text)) return true;
+    }
+    return false;
+  }
+
+  function isUnpaidGhostU7buyOrder(raw) {
+    if (!raw || typeof raw !== 'object') return false;
+    const rawStatusCode = raw.orderStatus ?? raw.status;
+    const statusCode =
+      rawStatusCode !== null && rawStatusCode !== undefined && String(rawStatusCode).trim() !== ''
+        ? Number(rawStatusCode)
+        : NaN;
+    const statusName = String(raw.orderStatusName ?? raw.statusName ?? '').trim();
+
+    if (statusCode === 0 || /\bto pay\b|\bunpaid\b|\bawaiting payment\b/i.test(statusName)) {
+      return true;
+    }
+    if (Number.isFinite(statusCode) && statusCode >= 1 && statusCode <= 5) {
+      return false;
+    }
+    if (statusCode === 6 || statusCode === 7 || /cancel|refund|void|closed/i.test(statusName)) {
+      if (Array.isArray(raw.orderEventRecordList)) {
+        return !hasU7buyPaidOrderEvent(raw.orderEventRecordList);
+      }
+      if ('placedTime' in raw && raw.placedTime !== undefined && raw.placedTime !== null) {
+        return !(Number(raw.placedTime) > 0);
+      }
+      return true;
+    }
+    return false;
   }
 
   function u7CleanToken(raw) {
@@ -599,18 +665,25 @@
     if (!text) return null;
     const convId = String(msg.conversationId || msg.conversation?.id || fallbackConvId || '').trim();
     if (!convId) return null;
+    const sellerUid = state.sellerChatUid || decodeTalkjsJwtPayload(state.talkjsToken)?.sub || null;
     const isSelf =
-      (state.sellerChatUid && senderId === String(state.sellerChatUid)) ||
+      (sellerUid && senderId === String(sellerUid)) ||
       isBotSelfText(text);
-    const createdRaw = Number(msg.createdAt);
+    const rawCreated = Number(msg.createdAt);
+    const createdAtMs =
+      Number.isFinite(rawCreated) && rawCreated > 0
+        ? rawCreated < 1e12
+          ? rawCreated * 1000
+          : rawCreated
+        : Date.now();
     return {
-      id: String(msg.id || `${convId}:${createdRaw || Date.now()}:${text.slice(0, 48)}`),
+      id: String(msg.id || `${convId}:${createdAtMs}:${text.slice(0, 48)}`),
       chatId: convId,
       text,
       senderId,
       senderUsername: typeof senderObj?.name === 'string' ? senderObj.name.trim() : null,
       isFromBuyer: !isSelf,
-      createdAtMs: Number.isFinite(createdRaw) && createdRaw > 0 ? createdRaw : Date.now()
+      createdAtMs
     };
   }
 
@@ -665,11 +738,12 @@
           : Array.isArray(json.rows)
             ? json.rows
             : [];
-        if (rows.length > 0) {
+        const filteredRows = rows.filter((o) => !isUnpaidGhostU7buyOrder(o));
+        if (filteredRows.length > 0) {
           window.postMessage(
             {
               source: 'U7BUY_ORDERS_CAPTURED',
-              orders: rows.map(attachCachedChatId),
+              orders: filteredRows.map(attachCachedChatId),
               force: false
             },
             window.location.origin
@@ -679,14 +753,16 @@
       }
 
       if (/\/prod-api\/api\/order\/seller\/detail\/[^/]+$/i.test(path) && json.data && typeof json.data === 'object') {
-        window.postMessage(
-          {
-            source: 'U7BUY_ORDERS_CAPTURED',
-            orders: [attachCachedChatId(json.data)],
-            force: false
-          },
-          window.location.origin
-        );
+        if (!isUnpaidGhostU7buyOrder(json.data)) {
+          window.postMessage(
+            {
+              source: 'U7BUY_ORDERS_CAPTURED',
+              orders: [attachCachedChatId(json.data)],
+              force: false
+            },
+            window.location.origin
+          );
+        }
       }
     } catch {}
   }
@@ -828,16 +904,20 @@
           if (typeof event.data !== 'string' || !event.data.startsWith('[')) return;
           const frame = JSON.parse(event.data);
           if (!Array.isArray(frame) || frame.length < 3 || frame[1] !== 'PUBLISH') return;
-          const payload = frame[2];
-          const msg = payload?.message || payload?.data?.message || null;
-          if (!msg) return;
-          const convFallback = payload?.conversationId || payload?.data?.conversationId || null;
-          const norm = normalizeTalkjsMessage(msg, convFallback);
-          if (norm && norm.isFromBuyer) {
-            window.postMessage(
-              { source: 'U7BUY_LIVE_CHAT_MESSAGE', message: norm },
-              window.location.origin
-            );
+          for (const ev of frame.slice(2)) {
+            if (!ev || typeof ev !== 'object') continue;
+            const msg = ev.type === 'message.created'
+              ? ev.state
+              : ev.message || ev.data?.message || null;
+            if (!msg || typeof msg !== 'object') continue;
+            const convFallback = ev.conversationId || ev.data?.conversationId || null;
+            const norm = normalizeTalkjsMessage(msg, convFallback);
+            if (norm && norm.isFromBuyer) {
+              window.postMessage(
+                { source: 'U7BUY_LIVE_CHAT_MESSAGE', message: norm },
+                window.location.origin
+              );
+            }
           }
         } catch {}
       });
@@ -954,14 +1034,17 @@
     return state.memberInfoFetchInFlight;
   }
 
-  function openTalkjsRpc(token, timeoutMs = 12000) {
+  function openTalkjsRpc(token, sellerChatUid, timeoutMs = 12000) {
     return new Promise((resolve, reject) => {
       const cleanToken = String(token || '').trim();
       if (!cleanToken) {
         reject(new Error('Missing TalkJS token. Open a U7BUY order chat once first.'));
         return;
       }
-      const ws = new NativeWebSocket(`${TALKJS_WS_URL}?talkjs-time=${Date.now()}`);
+      const uid = String(sellerChatUid || decodeTalkjsJwtPayload(cleanToken)?.sub || '').trim();
+      const randId = String(Math.floor(100000000 + Math.random() * 900000000));
+      const wsUrl = `${TALKJS_WS_HOST}/v1/${U7BUY_TALKJS_APP_ID}/realtime/${encodeURIComponent(uid)}?talkjs-client-build=standalone&talkjs-core=1.12.1&talkjs-client-id=${randId}&talkjs-time=${Date.now()}`;
+      const ws = new NativeWebSocket(wsUrl);
       let nextCallId = 1;
       let closed = false;
       const pending = new Map();
@@ -1131,6 +1214,7 @@
         const listRows = Array.isArray(listRes.data?.rows) ? listRes.data.rows : [];
         const dispRows = Array.isArray(disputeRes.data?.rows) ? disputeRes.data.rows : [];
         for (const r of [...dispRows, ...listRows]) {
+          if (isUnpaidGhostU7buyOrder(r)) continue;
           const id = String(r?.orderId || r?.id || '').replace(/^u7s/i, '').trim();
           if (id && !byId.has(id)) byId.set(id, attachCachedChatId(r));
         }
@@ -1160,7 +1244,9 @@
     if (msg.source === 'U7BUY_POLL_RECENT_ORDERS') {
       try {
         const listRes = await u7buyFetch('/api/order/seller/list?pageNum=1&pageSize=20', { method: 'GET' });
-        const rows = Array.isArray(listRes.data?.rows) ? listRes.data.rows.map(attachCachedChatId) : [];
+        const rows = Array.isArray(listRes.data?.rows)
+          ? listRes.data.rows.filter((o) => !isUnpaidGhostU7buyOrder(o)).map(attachCachedChatId)
+          : [];
         if (rows.length > 0) {
           window.postMessage(
             { source: 'U7BUY_ORDERS_CAPTURED', orders: rows, force: false },
@@ -1202,9 +1288,15 @@
           });
           return;
         }
-        const detail = detailRes.data;
+        let detail = detailRes.data;
         const buyerUsername = String(detail.memberName || msg.buyerUsernameHint || '').trim() || orderId;
         const buyerExternalId = detail.memberId !== undefined && detail.memberId !== null ? String(detail.memberId).trim() : null;
+
+        if (!state.talkjsToken && typeof msg.fallbackTalkjsToken === 'string' && msg.fallbackTalkjsToken.trim()) {
+          recordTalkjsToken(msg.fallbackTalkjsToken);
+        }
+        const effectiveTalkjsToken = state.talkjsToken || (typeof msg.fallbackTalkjsToken === 'string' ? msg.fallbackTalkjsToken.trim() : '');
+        const effectiveSellerUid = state.sellerChatUid || (msg.fallbackSellerChatUid ? String(msg.fallbackSellerChatUid).trim() : '');
 
         let checkoutCombos = [];
         let extraEmails = [];
@@ -1225,21 +1317,51 @@
           }
         }
 
+        let deliveryStarted = false;
+        let deliveryStartError = null;
+        if (
+          msg.startDelivery === true &&
+          Number(detail.orderStatus) === 2 &&
+          Number(detail.deliveryFlag ?? 0) !== 1 &&
+          Number(detail.payDisputeFlag ?? 0) !== 1 &&
+          Number(detail.disputeFlag ?? 0) !== 1 &&
+          Number(detail.cancelFlag ?? 0) !== 1
+        ) {
+          try {
+            const startRes = await u7buyFetch('/api/order/seller/delivery/start', {
+              method: 'POST',
+              body: JSON.stringify({ orderId })
+            });
+            if (startRes.ok) {
+              deliveryStarted = true;
+              detail = { ...detail, orderStatus: 3, orderStatusName: 'Delivering' };
+            } else {
+              deliveryStartError = startRes.error || 'Could not start delivery.';
+            }
+          } catch (err) {
+            deliveryStartError = err?.message || 'Could not start delivery.';
+          }
+        }
+
         const conversationId = await resolveConversationId(orderId, detail, msg.chatId);
         const chatCombos = [];
         const seenMessageIds = [];
-        const ignoredTokens = [buyerUsername, state.sellerChatUid || ''];
+        const ignoredTokens = [buyerUsername, effectiveSellerUid || ''];
 
-        if (state.talkjsToken && conversationId) {
+        if (effectiveTalkjsToken && conversationId) {
           let rpc = null;
           try {
-            rpc = await openTalkjsRpc(state.talkjsToken, 10000);
+            rpc = await openTalkjsRpc(effectiveTalkjsToken, effectiveSellerUid, 10000);
             const histRes = await rpc.request(
               'GET',
               `/me/conversations/${encodeURIComponent(conversationId)}/messages`,
-              {}
+              { limit: 40 }
             );
-            const rawMsgs = Array.isArray(histRes.data?.messages) ? histRes.data.messages : [];
+            const rawMsgs = Array.isArray(histRes.data?.data)
+              ? histRes.data.data
+              : Array.isArray(histRes.data?.messages)
+                ? histRes.data.messages
+                : [];
             const normMsgs = rawMsgs
               .map((m) => normalizeTalkjsMessage(m, conversationId))
               .filter(Boolean)
@@ -1270,6 +1392,8 @@
           buyerExternalId,
           chatId: conversationId,
           dealId: orderId,
+          deliveryStarted,
+          deliveryStartError,
           checkoutCombos,
           chatCombos,
           extraEmails,
@@ -1292,23 +1416,32 @@
 
     if (msg.source === 'U7BUY_POLL_CHAT_MESSAGES') {
       const chatId = String(msg.chatId || '').trim();
-      if (!chatId || !state.talkjsToken) {
+      if (!state.talkjsToken && typeof msg.fallbackTalkjsToken === 'string' && msg.fallbackTalkjsToken.trim()) {
+        recordTalkjsToken(msg.fallbackTalkjsToken);
+      }
+      const effectiveToken = state.talkjsToken || (typeof msg.fallbackTalkjsToken === 'string' ? msg.fallbackTalkjsToken.trim() : '');
+      const effectiveSellerUid = state.sellerChatUid || (msg.fallbackSellerChatUid ? String(msg.fallbackSellerChatUid).trim() : '');
+      if (!chatId || !effectiveToken) {
         postResult('U7BUY_POLL_CHAT_MESSAGES_RESULT', requestId, { ok: false, messages: [] });
         return;
       }
       let rpc = null;
       try {
-        rpc = await openTalkjsRpc(state.talkjsToken, 9000);
+        rpc = await openTalkjsRpc(effectiveToken, effectiveSellerUid, 9000);
         const histRes = await rpc.request(
           'GET',
           `/me/conversations/${encodeURIComponent(chatId)}/messages`,
-          {}
+          { limit: 40 }
         );
         if (histRes.status < 200 || histRes.status >= 300) {
           postResult('U7BUY_POLL_CHAT_MESSAGES_RESULT', requestId, { ok: false, messages: [] });
           return;
         }
-        const rawMsgs = Array.isArray(histRes.data?.messages) ? histRes.data.messages : [];
+        const rawMsgs = Array.isArray(histRes.data?.data)
+          ? histRes.data.data
+          : Array.isArray(histRes.data?.messages)
+            ? histRes.data.messages
+            : [];
         const messages = rawMsgs
           .map((m) => normalizeTalkjsMessage(m, chatId))
           .filter(Boolean)
@@ -1334,7 +1467,12 @@
         return;
       }
       scanTalkjsIframes();
-      if (!state.talkjsToken) {
+      if (!state.talkjsToken && typeof msg.fallbackTalkjsToken === 'string' && msg.fallbackTalkjsToken.trim()) {
+        recordTalkjsToken(msg.fallbackTalkjsToken);
+      }
+      const effectiveToken = state.talkjsToken || (typeof msg.fallbackTalkjsToken === 'string' ? msg.fallbackTalkjsToken.trim() : '');
+      const effectiveSellerUid = state.sellerChatUid || (msg.fallbackSellerChatUid ? String(msg.fallbackSellerChatUid).trim() : '');
+      if (!effectiveToken) {
         postResult('U7BUY_SEND_SINGLE_MESSAGE_RESULT', requestId, {
           success: false,
           error: 'No TalkJS token captured on this tab yet.'
@@ -1343,20 +1481,23 @@
       }
       let rpc = null;
       try {
-        rpc = await openTalkjsRpc(state.talkjsToken, 10000);
+        rpc = await openTalkjsRpc(effectiveToken, effectiveSellerUid, 10000);
         const sendRes = await rpc.request(
           'POST',
           `/conversations/${encodeURIComponent(chatId)}/messages`,
           {
-            content: [{ type: 'text', children: [{ text }] }],
-            referencedMessageId: null,
-            custom: {}
+            content: [{ type: 'text', children: [text] }],
+            idempotencyKey: generateTalkjsIdempotencyKey()
           }
         );
         if (sendRes.status < 200 || sendRes.status >= 300) {
+          const errDetail = [
+            sendRes.data?.errorCode,
+            sendRes.data?.reasons ? JSON.stringify(sendRes.data.reasons) : null
+          ].filter(Boolean).join(': ');
           postResult('U7BUY_SEND_SINGLE_MESSAGE_RESULT', requestId, {
             success: false,
-            error: `TalkJS rejected message (status ${sendRes.status})`
+            error: `TalkJS rejected message (status ${sendRes.status}${errDetail ? ` - ${errDetail}` : ''})`
           });
           return;
         }
