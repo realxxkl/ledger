@@ -6,7 +6,10 @@ import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { entries } from "@/lib/db/schema"
 import { createEpicAuthLink, EpicAuthLinkError } from "@/lib/epic-auth-link"
-import { sanitizeUuid } from "@/lib/playerok-order-utils"
+import {
+  normalizeU7buyOrderId,
+  sanitizePlatformChatId,
+} from "@/lib/u7buy-order-utils"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -21,19 +24,21 @@ async function resolveLedgerOrderId(body: Record<string, unknown>): Promise<numb
 
   await ensureOrderTrackingSchema()
 
-  const externalOrderId =
+  const rawExternalOrderId =
     typeof body.externalOrderId === "string" && body.externalOrderId.trim()
       ? body.externalOrderId.trim()
       : typeof body.dealId === "string" && body.dealId.trim()
         ? body.dealId.trim()
         : null
+  const normalizedU7Id = rawExternalOrderId ? normalizeU7buyOrderId(rawExternalOrderId) : null
+  const externalOrderId = rawExternalOrderId
 
   if (externalOrderId) {
     const byDealRows = await db
       .select({ id: entries.id })
       .from(entries)
       .where(
-        sql`LOWER(${entries.externalOrderId}) = LOWER(${externalOrderId}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${externalOrderId})`,
+        sql`LOWER(${entries.externalOrderId}) = LOWER(${externalOrderId}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${externalOrderId}) OR (${normalizedU7Id || ""} <> '' AND (LOWER(${entries.externalOrderId}) = LOWER(${normalizedU7Id || ""}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${normalizedU7Id || ""})))`,
       )
       .orderBy(
         desc(
@@ -48,7 +53,7 @@ async function resolveLedgerOrderId(body: Record<string, unknown>): Promise<numb
     }
   }
 
-  const cleanChatId = sanitizeUuid(typeof body.chatId === "string" ? body.chatId : null)
+  const cleanChatId = sanitizePlatformChatId(typeof body.chatId === "string" ? body.chatId : null)
   if (cleanChatId) {
     const byChatRows = await db
       .select({ id: entries.id })
@@ -66,13 +71,26 @@ async function resolveLedgerOrderId(body: Record<string, unknown>): Promise<numb
     typeof body.buyerUsername === "string" && body.buyerUsername.trim()
       ? body.buyerUsername.trim()
       : null
+  const requestedPlatform =
+    typeof body.platform === "string" ? body.platform.trim().toLowerCase() : ""
   if (buyerUsername) {
+    const platformFilter =
+      requestedPlatform === "u7buy"
+        ? or(eq(entries.source, "u7buy"), eq(entries.platform, "U7Buy"))
+        : requestedPlatform === "playerok"
+          ? or(eq(entries.source, "playerok"), eq(entries.platform, "PO"))
+          : or(
+              eq(entries.source, "playerok"),
+              eq(entries.platform, "PO"),
+              eq(entries.source, "u7buy"),
+              eq(entries.platform, "U7Buy"),
+            )
     const byBuyerRows = await db
       .select({ id: entries.id })
       .from(entries)
       .where(
         and(
-          or(eq(entries.source, "playerok"), eq(entries.platform, "PO")),
+          platformFilter,
           sql`LOWER(${entries.buyerUsername}) = LOWER(${buyerUsername})`,
         ),
       )
@@ -119,7 +137,7 @@ export async function POST(request: NextRequest) {
       typeof body.buyerUsername === "string" ? body.buyerUsername.trim() : ""
     const incomingBuyer =
       rawIncomingBuyer && rawIncomingBuyer.toLowerCase() !== "buyer" ? rawIncomingBuyer : ""
-    const incomingChatId = sanitizeUuid(typeof body.chatId === "string" ? body.chatId : null)
+    const incomingChatId = sanitizePlatformChatId(typeof body.chatId === "string" ? body.chatId : null)
     if (incomingBuyer || incomingChatId) {
       try {
         const [current] = await db
@@ -132,7 +150,7 @@ export async function POST(request: NextRequest) {
           if (incomingBuyer && !current.buyerUsername?.trim()) {
             patch.buyerUsername = incomingBuyer
           }
-          if (incomingChatId && !sanitizeUuid(current.chatId)) {
+          if (incomingChatId && !sanitizePlatformChatId(current.chatId)) {
             patch.chatId = incomingChatId
           }
           if (Object.keys(patch).length > 0) {

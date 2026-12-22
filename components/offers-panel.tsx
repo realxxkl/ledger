@@ -6,6 +6,7 @@ import {
   isPlayerokCookieErrorMessage,
   requestExtensionCookieSync,
 } from "@/lib/playerok-extension-bridge"
+import { U7buyOffersPanel } from "@/components/u7buy-offers-panel"
 
 function rubPrice(n: number) {
   return n.toLocaleString("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 0 })
@@ -149,6 +150,7 @@ function offerStatusTone(status: string) {
 }
 
 export function OffersPanel() {
+  const [activePlatform, setActivePlatform] = useState<"playerok" | "u7buy">("playerok")
   const [offers, setOffers] = useState<Offer[]>([])
   const [search, setSearch] = useState("")
   const [visibility, setVisibility] = useState<"all" | "active" | "archived">("active")
@@ -166,7 +168,7 @@ export function OffersPanel() {
     setLoading(true)
     setError("")
     try {
-      const response = await fetch("/api/offers/batch")
+      const response = await fetch("/api/offers/batch?platform=playerok")
       const payload: unknown = await response.json()
       if (!response.ok) {
         const message = payload && typeof payload === "object" && "error" in payload && typeof payload.error === "string"
@@ -249,7 +251,7 @@ export function OffersPanel() {
     setNotice("")
 
     try {
-      const response = await fetch("/api/offers/batch", { method: "DELETE" })
+      const response = await fetch("/api/offers/batch?platform=playerok", { method: "DELETE" })
       const payload: unknown = await response.json()
       if (!response.ok) {
         const message = payload && typeof payload === "object" && "error" in payload && typeof payload.error === "string"
@@ -631,6 +633,31 @@ export function OffersPanel() {
 
   return (
     <section className="border-2 border-border bg-card">
+      <div className="flex border-b-2 border-border bg-background/40 px-5 pt-3">
+        {(
+          [
+            { id: "playerok", label: "PlayerOK" },
+            { id: "u7buy", label: "U7BUY" },
+          ] as const
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setActivePlatform(tab.id)}
+            className={`-mb-[2px] border-2 border-b-0 px-4 py-2 text-xs font-black uppercase tracking-wider transition-colors ${
+              activePlatform === tab.id
+                ? "border-border bg-card text-primary"
+                : "border-transparent text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+      {activePlatform === "u7buy" ? (
+        <U7buyOffersPanel />
+      ) : (
+        <>
       <header className="flex flex-col gap-3 border-b-2 border-border px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <p className="text-xs font-bold uppercase tracking-[0.2em] text-primary">Local catalog</p>
@@ -870,6 +897,8 @@ export function OffersPanel() {
             )
           })}
         </div>
+      )}
+        </>
       )}
     </section>
   )

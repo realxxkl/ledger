@@ -13,6 +13,8 @@ import {
   fulfillOrderOnPlayerok,
   type PlayerokFulfillmentResult,
 } from "@/lib/playerok-fulfillment"
+import { fulfillOrderOnU7buy } from "@/lib/u7buy-fulfillment"
+import { isU7buyOrderRecord } from "@/lib/u7buy-order-utils"
 import {
   isFulfilledOrCompletedStatus,
   isValidCardLast4,
@@ -120,6 +122,7 @@ export async function PATCH(req: NextRequest) {
     const contentType = req.headers.get("content-type") ?? ""
     let b: Record<string, unknown> = {}
     let decodedImage: { buffer: Buffer; mimeType: SupportedImageMimeType } | null = null
+    let decodedReceipt: { buffer: Buffer; mimeType: SupportedImageMimeType } | null = null
 
     if (contentType.toLowerCase().includes("multipart/form-data")) {
       let form: FormData
@@ -143,6 +146,21 @@ export async function PATCH(req: NextRequest) {
           } catch (imgErr) {
             throw new HttpError(
               imgErr instanceof Error ? imgErr.message : "Invalid proof screenshot",
+              400,
+            )
+          }
+          break
+        }
+      }
+
+      for (const fieldName of ["receipt", "receiptFile", "paymentReceipt"]) {
+        const candidate = form.get(fieldName)
+        if (candidate instanceof Blob && candidate.size > 0) {
+          try {
+            decodedReceipt = await readUploadedImage(candidate)
+          } catch (imgErr) {
+            throw new HttpError(
+              imgErr instanceof Error ? imgErr.message : "Invalid payment receipt screenshot",
               400,
             )
           }
@@ -181,6 +199,25 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
+    if (!decodedReceipt) {
+      const rawReceipt =
+        typeof b.receiptBase64 === "string"
+          ? b.receiptBase64
+          : typeof b.receipt_base64 === "string"
+            ? b.receipt_base64
+            : ""
+      if (rawReceipt.trim()) {
+        try {
+          decodedReceipt = decodeBase64Image(rawReceipt)
+        } catch (imgErr) {
+          throw new HttpError(
+            imgErr instanceof Error ? imgErr.message : "Invalid payment receipt screenshot",
+            400,
+          )
+        }
+      }
+    }
+
     const id = Number(b?.id)
     const orderStatus = b?.orderStatus
     const date = b?.date
@@ -212,6 +249,7 @@ export async function PATCH(req: NextRequest) {
       orderStatus === undefined &&
       date === undefined &&
       !decodedImage &&
+      !decodedReceipt &&
       !hasEpicUsername &&
       !hasVbucksAmount &&
       !hasPackCombination &&
@@ -251,7 +289,8 @@ export async function PATCH(req: NextRequest) {
     await ensureOrderTrackingSchema()
 
     let savedProof: { id: string; url: string } | null = null
-    if (decodedImage) {
+    let savedReceipt: { id: string; url: string } | null = null
+    if (decodedImage || decodedReceipt) {
       const existingCheck = await db
         .select({ id: entries.id })
         .from(entries)
@@ -260,20 +299,39 @@ export async function PATCH(req: NextRequest) {
       if (!existingCheck[0]) {
         throw new HttpError("Order not found", 404)
       }
-      savedProof = await saveBotMedia({
-        orderId: id,
-        kind: "proof",
-        buffer: decodedImage.buffer,
-        mimeType: decodedImage.mimeType,
-      })
+      if (decodedImage) {
+        savedProof = await saveBotMedia({
+          orderId: id,
+          kind: "proof",
+          buffer: decodedImage.buffer,
+          mimeType: decodedImage.mimeType,
+        })
+      }
+      if (decodedReceipt) {
+        savedReceipt = await saveBotMedia({
+          orderId: id,
+          kind: "proof",
+          buffer: decodedReceipt.buffer,
+          mimeType: decodedReceipt.mimeType,
+        })
+      }
     }
 
-    let result: { queueUnlocked: boolean; markedCompleted: boolean; proofImageUrl: string | null }
+    let result: {
+      queueUnlocked: boolean
+      markedCompleted: boolean
+      proofImageUrl: string | null
+      receiptImageUrl: string | null
+      source: string | null
+      platform: string
+    }
     try {
       result = await db.transaction(async (tx) => {
         const current = await tx
           .select({
             service: entries.service,
+            source: entries.source,
+            platform: entries.platform,
             orderStatus: entries.orderStatus,
             orderAmount: entries.orderAmount,
             orderCost: entries.orderCost,
@@ -295,6 +353,7 @@ export async function PATCH(req: NextRequest) {
         const updates: Partial<typeof entries.$inferInsert> = {}
         if (date !== undefined) updates.date = date
         if (savedProof) updates.proofImageUrl = savedProof.url
+        if (savedReceipt) updates.receiptImageUrl = savedReceipt.url
         if (hasEpicUsername) updates.epicUsername = parsedEpicUsername ?? null
         if (hasVbucksAmount) updates.vbucksAmount = parsedVbucksAmount ?? null
         if (hasPackCombination) updates.packCombination = parsedPackCombination ?? null
@@ -406,30 +465,49 @@ export async function PATCH(req: NextRequest) {
           markedCompleted:
             orderStatus !== undefined && isFulfilledOrCompletedStatus(String(orderStatus).trim()),
           proofImageUrl: savedProof?.url ?? null,
+          receiptImageUrl: savedReceipt?.url ?? null,
+          source: current[0].source ?? null,
+          platform: current[0].platform,
         }
       })
     } catch (txErr) {
       if (savedProof) {
         await db.delete(botMedia).where(eq(botMedia.id, savedProof.id)).catch(() => {})
       }
+      if (savedReceipt) {
+        await db.delete(botMedia).where(eq(botMedia.id, savedReceipt.id)).catch(() => {})
+      }
       throw txErr
     }
 
+    const isU7 = isU7buyOrderRecord(result.source, result.platform)
     let playerok: PlayerokFulfillmentResult | undefined
     if (result.markedCompleted && syncPlayerok) {
-      playerok = await fulfillOrderOnPlayerok({
-        orderId: id,
-        ...(decodedImage ? { imageBuffer: decodedImage.buffer, mimeType: decodedImage.mimeType } : {}),
-        ...(completionMessage ? { messageText: completionMessage } : {}),
-        allowWithoutImage: true,
-      })
+      playerok = isU7
+        ? await fulfillOrderOnU7buy({
+            orderId: id,
+            ...(decodedImage ? { imageBuffer: decodedImage.buffer, mimeType: decodedImage.mimeType } : {}),
+            ...(decodedReceipt
+              ? { receiptBuffer: decodedReceipt.buffer, receiptMimeType: decodedReceipt.mimeType }
+              : {}),
+            ...(completionMessage ? { messageText: completionMessage } : {}),
+            allowWithoutImage: true,
+          })
+        : await fulfillOrderOnPlayerok({
+            orderId: id,
+            ...(decodedImage ? { imageBuffer: decodedImage.buffer, mimeType: decodedImage.mimeType } : {}),
+            ...(completionMessage ? { messageText: completionMessage } : {}),
+            allowWithoutImage: true,
+          })
     }
 
     return NextResponse.json({
       ok: true,
       queueUnlocked: result.queueUnlocked,
       proofImageUrl: result.proofImageUrl,
+      ...(result.receiptImageUrl ? { receiptImageUrl: result.receiptImageUrl } : {}),
       ...(playerok ? { playerok } : {}),
+      ...(isU7 && playerok ? { u7buy: playerok } : {}),
     })
   } catch (err) {
     if (err instanceof HttpError) {

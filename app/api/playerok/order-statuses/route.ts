@@ -5,7 +5,10 @@ import { isFulfilledOrCompletedStatus, isTerminalOrderStatus } from "@/lib/bot-s
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { entries } from "@/lib/db/schema"
-import { sanitizeUuid } from "@/lib/playerok-order-utils"
+import {
+  normalizeU7buyOrderId,
+  sanitizePlatformChatId,
+} from "@/lib/u7buy-order-utils"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -34,6 +37,7 @@ type StatusQueryItem = {
   dealId?: unknown
   chatId?: unknown
   buyerUsername?: unknown
+  platform?: unknown
 }
 
 type OrderStatusResult = {
@@ -99,10 +103,13 @@ async function resolveItemStatus(rawItem: StatusQueryItem): Promise<OrderStatusR
   const hasOrderId = Number.isInteger(numericOrderId) && numericOrderId > 0
   const dealId =
     typeof rawItem?.dealId === "string" && rawItem.dealId.trim() ? rawItem.dealId.trim() : null
-  const cleanChatId = sanitizeUuid(typeof rawItem?.chatId === "string" ? rawItem.chatId : null)
+  const normalizedU7Id = dealId ? normalizeU7buyOrderId(dealId) : null
+  const cleanChatId = sanitizePlatformChatId(typeof rawItem?.chatId === "string" ? rawItem.chatId : null)
   const rawBuyer =
     typeof rawItem?.buyerUsername === "string" ? rawItem.buyerUsername.trim() : ""
   const buyerUsername = rawBuyer && rawBuyer.toLowerCase() !== "buyer" ? rawBuyer : null
+  const requestedPlatform =
+    typeof rawItem?.platform === "string" ? rawItem.platform.trim().toLowerCase() : ""
 
   if (hasOrderId) {
     const rows = await db
@@ -121,7 +128,7 @@ async function resolveItemStatus(rawItem: StatusQueryItem): Promise<OrderStatusR
       .select(ENTRY_STATUS_SELECT)
       .from(entries)
       .where(
-        sql`LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${dealId}) OR LOWER(COALESCE(${entries.u7buyOrderId}, '')) = LOWER(${dealId})`,
+        sql`LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${dealId}) OR LOWER(COALESCE(${entries.u7buyOrderId}, '')) = LOWER(${dealId}) OR (${normalizedU7Id || ""} <> '' AND (LOWER(COALESCE(${entries.externalOrderId}, '')) = LOWER(${normalizedU7Id || ""}) OR LOWER(COALESCE(${entries.u7buyOrderId}, '')) = LOWER(${normalizedU7Id || ""})))`,
       )
       .orderBy(
         desc(
@@ -150,12 +157,23 @@ async function resolveItemStatus(rawItem: StatusQueryItem): Promise<OrderStatusR
   }
 
   if (buyerUsername) {
+    const platformFilter =
+      requestedPlatform === "u7buy"
+        ? or(eq(entries.source, "u7buy"), eq(entries.platform, "U7Buy"))
+        : requestedPlatform === "playerok"
+          ? or(eq(entries.source, "playerok"), eq(entries.platform, "PO"))
+          : or(
+              eq(entries.source, "playerok"),
+              eq(entries.platform, "PO"),
+              eq(entries.source, "u7buy"),
+              eq(entries.platform, "U7Buy"),
+            )
     let rows = await db
       .select(ENTRY_STATUS_SELECT)
       .from(entries)
       .where(
         and(
-          or(eq(entries.source, "playerok"), eq(entries.platform, "PO")),
+          platformFilter,
           sql`LOWER(TRIM(COALESCE(${entries.buyerUsername}, ''))) = LOWER(${buyerUsername})`,
         ),
       )
@@ -168,7 +186,7 @@ async function resolveItemStatus(rawItem: StatusQueryItem): Promise<OrderStatusR
         .from(entries)
         .where(
           and(
-            or(eq(entries.source, "playerok"), eq(entries.platform, "PO")),
+            platformFilter,
             sql`REPLACE(LOWER(TRIM(COALESCE(${entries.buyerUsername}, ''))), ' ', '_') = LOWER(${buyerUsername})`,
           ),
         )

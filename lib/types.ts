@@ -23,6 +23,7 @@ export type Entry = {
   externalOrderId?: string
   source?: string
   buyerUsername?: string
+  buyerExternalId?: string
   chatId?: string
   waitingSince?: string
   vbucksBefore?: number
@@ -33,6 +34,7 @@ export type Entry = {
   cardLast4?: string
   gameLoginLink?: string
   proofImageUrl?: string
+  receiptImageUrl?: string
   errorImageUrl?: string
   errorReason?: string
   playerokMessageSent?: boolean

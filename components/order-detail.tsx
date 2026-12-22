@@ -16,8 +16,9 @@ import {
   type OrderSortOption,
 } from "@/lib/order-sort"
 import {
-  isPlayerokCookieErrorMessage,
+  isMarketplaceSessionErrorMessage,
   requestExtensionCookieSync,
+  requestU7buySessionSync,
 } from "@/lib/playerok-extension-bridge"
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -137,30 +138,37 @@ export function OrderDetail({ orderId }: { orderId: string }) {
 
   async function handleSyncFromPlayerok() {
     if (!order || syncingOrder) return
+    const isU7 =
+      order.source?.trim().toLowerCase() === "u7buy" ||
+      order.platform?.trim().toLowerCase() === "u7buy" ||
+      order.platform?.trim().toLowerCase() === "u7"
+    const endpoint = isU7
+      ? `/api/orders/${order.id}/u7buy-sync`
+      : `/api/orders/${order.id}/playerok-sync`
+    const label = isU7 ? "U7BUY" : "PlayerOK"
+
     setSyncingOrder(true)
     setSyncNotice("")
     setSyncError("")
     try {
-      let response = await fetch(`/api/orders/${order.id}/playerok-sync`, {
-        method: "POST",
-      })
+      let response = await fetch(endpoint, { method: "POST" })
       let payload = await response.json().catch(() => ({}))
-      if ((!response.ok || !payload?.ok) && isPlayerokCookieErrorMessage(payload?.error)) {
-        const synced = await requestExtensionCookieSync({ refreshFirst: true })
+      if ((!response.ok || !payload?.ok) && isMarketplaceSessionErrorMessage(payload?.error)) {
+        const synced = isU7
+          ? await requestU7buySessionSync()
+          : await requestExtensionCookieSync({ refreshFirst: true })
         if (synced.ok) {
-          response = await fetch(`/api/orders/${order.id}/playerok-sync`, {
-            method: "POST",
-          })
+          response = await fetch(endpoint, { method: "POST" })
           payload = await response.json().catch(() => ({}))
         }
       }
       if (!response.ok || !payload?.ok) {
         throw new Error(payload?.error || `Sync failed (HTTP ${response.status})`)
       }
-      setSyncNotice(payload.message || "Order details synced from PlayerOK.")
+      setSyncNotice(payload.message || `Order details synced from ${label}.`)
       await mutate()
     } catch (error) {
-      setSyncError(error instanceof Error ? error.message : "Could not sync order from PlayerOK")
+      setSyncError(error instanceof Error ? error.message : `Could not sync order from ${label}`)
     } finally {
       setSyncingOrder(false)
     }
@@ -174,10 +182,20 @@ export function OrderDetail({ orderId }: { orderId: string }) {
     </section>
   )
 
+  const isU7buyOrder =
+    order.source?.trim().toLowerCase() === "u7buy" ||
+    order.platform?.trim().toLowerCase() === "u7buy" ||
+    order.platform?.trim().toLowerCase() === "u7"
   const playerokDealUrl =
     order.u7buyOrderId && (order.source === "playerok" || order.platform === "PO")
       ? `https://playerok.com/deal/${encodeURIComponent(order.u7buyOrderId)}`
       : null
+  const u7buyDealUrl =
+    order.u7buyOrderId && isU7buyOrder
+      ? `https://www.u7buy.com/member/sold-order/details?orderId=${encodeURIComponent(order.u7buyOrderId.replace(/^u7s/i, ""))}`
+      : null
+  const externalDealUrl = u7buyDealUrl || playerokDealUrl
+  const externalLabel = u7buyDealUrl ? "U7BUY" : "PlayerOK"
   const isPlayerokCorrupted = Boolean(
     playerokDealUrl &&
       (!order.service?.trim() ||
@@ -259,13 +277,13 @@ export function OrderDetail({ orderId }: { orderId: string }) {
         <div>
           <p className="mt-0 text-xs font-bold uppercase tracking-[0.2em] text-muted-foreground">
             Order{" "}
-            {playerokDealUrl ? (
+            {externalDealUrl ? (
               <a
-                href={playerokDealUrl}
+                href={externalDealUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-primary underline underline-offset-2"
-                aria-label={`Open Playerok deal ${order.u7buyOrderId}`}
+                aria-label={`Open ${externalLabel} deal ${order.u7buyOrderId}`}
               >
                 {order.u7buyOrderId}
               </a>
@@ -280,7 +298,7 @@ export function OrderDetail({ orderId }: { orderId: string }) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {playerokDealUrl && (
+          {externalDealUrl && (
             <button
               type="button"
               disabled={syncingOrder}
@@ -296,7 +314,11 @@ export function OrderDetail({ orderId }: { orderId: string }) {
               ) : (
                 <RefreshCw className="size-3.5" aria-hidden="true" />
               )}
-              {syncingOrder ? "Syncing…" : isPlayerokCorrupted ? "Repair from PlayerOK" : "Sync from PlayerOK"}
+              {syncingOrder
+                ? "Syncing…"
+                : isPlayerokCorrupted
+                  ? "Repair from PlayerOK"
+                  : `Sync from ${externalLabel}`}
             </button>
           )}
           <span className="inline-flex items-center gap-2 border-2 border-primary px-3 py-2 text-xs font-bold uppercase tracking-wider text-primary">

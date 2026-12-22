@@ -4,8 +4,9 @@ import { type ChangeEvent, useEffect, useRef, useState } from "react"
 import { Check, Copy, Download, Eye, ImagePlus, LoaderCircle, Send, X } from "lucide-react"
 import { prepareProofFile } from "@/components/confirm-order-completion-dialog"
 import {
-  isPlayerokCookieErrorMessage,
+  isMarketplaceSessionErrorMessage,
   requestExtensionCookieSync,
+  requestU7buySessionSync,
 } from "@/lib/playerok-extension-bridge"
 
 async function convertBlobToPng(blob: Blob): Promise<Blob> {
@@ -43,6 +44,7 @@ export function ProofViewer({
   vbucksAfter,
   orderId,
   isPlayerokOrder,
+  marketplace,
   playerokMessageSent,
   playerokDealCompleted,
   playerokDeliveryError,
@@ -53,11 +55,24 @@ export function ProofViewer({
   vbucksAfter?: number
   orderId?: string
   isPlayerokOrder?: boolean
+  marketplace?: "playerok" | "u7buy" | null
   playerokMessageSent?: boolean
   playerokDealCompleted?: boolean
   playerokDeliveryError?: string
   onChange?: () => void | Promise<unknown>
 }) {
+  const effectiveMarketplace: "playerok" | "u7buy" | null =
+    marketplace ?? (isPlayerokOrder ? "playerok" : null)
+  const hasMarketplace = effectiveMarketplace !== null
+  const isU7buy = effectiveMarketplace === "u7buy"
+  const marketplaceLabel = isU7buy ? "U7BUY" : "PlayerOK"
+  const deliverEndpoint = orderId
+    ? isU7buy
+      ? `/api/orders/${orderId}/u7buy-deliver`
+      : `/api/orders/${orderId}/playerok-deliver`
+    : ""
+  const syncSessionForMarketplace = () =>
+    isU7buy ? requestU7buySessionSync() : requestExtensionCookieSync({ refreshFirst: true })
   const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "error">("idle")
   const [copyError, setCopyError] = useState("")
   const [sendingToPlayerok, setSendingToPlayerok] = useState(false)
@@ -108,26 +123,26 @@ export function ProofViewer({
   const downloadHref = proofImageUrl ? `${proofImageUrl}?download=1` : undefined
   const playerokDone = Boolean(playerokMessageSent && playerokDealCompleted)
   const playerokStatusText = playerokMessageSent
-    ? "PlayerOK: Message sent, deal not marked yet"
+    ? `${marketplaceLabel}: Message sent, deal not marked yet`
     : playerokDealCompleted
-      ? "PlayerOK: Deal marked, message not sent"
-      : "PlayerOK: Not delivered yet"
+      ? `${marketplaceLabel}: Deal marked, message not sent`
+      : `${marketplaceLabel}: Not delivered yet`
 
   async function handleDeliverToPlayerok() {
-    if (!orderId || sendingToPlayerok || uploadingProof) return
+    if (!orderId || !deliverEndpoint || sendingToPlayerok || uploadingProof) return
     setSendingToPlayerok(true)
     setPlayerokActionError("")
     try {
-      let response = await fetch(`/api/orders/${orderId}/playerok-deliver`, {
+      let response = await fetch(deliverEndpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ allowWithoutImage: !proofImageUrl }),
       })
       let payload = await response.json().catch(() => ({}))
-      if ((!response.ok || payload?.error) && isPlayerokCookieErrorMessage(payload?.error)) {
-        const synced = await requestExtensionCookieSync({ refreshFirst: true })
+      if ((!response.ok || payload?.error) && isMarketplaceSessionErrorMessage(payload?.error)) {
+        const synced = await syncSessionForMarketplace()
         if (synced.ok) {
-          response = await fetch(`/api/orders/${orderId}/playerok-deliver`, {
+          response = await fetch(deliverEndpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ allowWithoutImage: !proofImageUrl }),
@@ -137,11 +152,11 @@ export function ProofViewer({
       }
       await onChange?.()
       if (!response.ok || payload?.error) {
-        throw new Error(payload?.error || "Could not send proof and complete deal on PlayerOK")
+        throw new Error(payload?.error || `Could not send proof and complete deal on ${marketplaceLabel}`)
       }
     } catch (err) {
       setPlayerokActionError(
-        err instanceof Error ? err.message : "Could not send proof and complete deal on PlayerOK",
+        err instanceof Error ? err.message : `Could not send proof and complete deal on ${marketplaceLabel}`,
       )
     } finally {
       setSendingToPlayerok(false)
@@ -151,7 +166,7 @@ export function ProofViewer({
   async function handleUploadAndSendProof(event: ChangeEvent<HTMLInputElement>) {
     const selected = event.target.files?.[0]
     event.target.value = ""
-    if (!selected || !orderId || uploadingProof || sendingToPlayerok) return
+    if (!selected || !orderId || !deliverEndpoint || uploadingProof || sendingToPlayerok) return
     setUploadingProof(true)
     setPlayerokActionError("")
     try {
@@ -160,18 +175,18 @@ export function ProofViewer({
         const formData = new FormData()
         formData.append("proof", prepared)
         formData.append("allowWithoutImage", "false")
-        return fetch(`/api/orders/${orderId}/playerok-deliver`, {
+        return fetch(deliverEndpoint, {
           method: "POST",
           body: formData,
         })
       }
       let response = await sendFormData()
       let payload = await response.json().catch(() => ({}))
-      if ((!response.ok || payload?.error) && isPlayerokCookieErrorMessage(payload?.error)) {
-        const synced = await requestExtensionCookieSync({ refreshFirst: true })
+      if ((!response.ok || payload?.error) && isMarketplaceSessionErrorMessage(payload?.error)) {
+        const synced = await syncSessionForMarketplace()
         if (synced.ok) {
           response = payload?.proofImageUrl
-            ? await fetch(`/api/orders/${orderId}/playerok-deliver`, {
+            ? await fetch(deliverEndpoint, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ allowWithoutImage: false, forceSendMessage: true }),
@@ -182,11 +197,11 @@ export function ProofViewer({
       }
       await onChange?.()
       if (!response.ok || payload?.error) {
-        throw new Error(payload?.error || "Could not upload proof and send to PlayerOK")
+        throw new Error(payload?.error || `Could not upload proof and send to ${marketplaceLabel}`)
       }
     } catch (err) {
       setPlayerokActionError(
-        err instanceof Error ? err.message : "Could not upload proof and send to PlayerOK",
+        err instanceof Error ? err.message : `Could not upload proof and send to ${marketplaceLabel}`,
       )
     } finally {
       setUploadingProof(false)
@@ -222,7 +237,7 @@ export function ProofViewer({
             </span>
           </button>
         ) : (
-          isPlayerokOrder &&
+          hasMarketplace &&
           orderId && (
             <button
               type="button"
@@ -243,14 +258,14 @@ export function ProofViewer({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <p className="text-[10px] font-black uppercase tracking-[0.16em] text-positive">
-              {proofImageUrl ? "Fulfillment Proof" : "PlayerOK Delivery"}
+              {proofImageUrl ? "Fulfillment Proof" : `${marketplaceLabel} Delivery`}
             </p>
             {vbucksAfter !== undefined && (
               <span className="border border-positive/50 bg-positive/10 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-positive">
                 Final balance: {vbucksAfter} V-Bucks
               </span>
             )}
-            {isPlayerokOrder && (
+            {hasMarketplace && (
               <span
                 className={`inline-flex items-center gap-1 border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
                   playerokDone
@@ -261,8 +276,8 @@ export function ProofViewer({
                 {playerokDone && <Check className="size-3" aria-hidden="true" />}
                 {playerokDone
                   ? proofImageUrl
-                    ? "PlayerOK: Proof sent & marked completed"
-                    : "PlayerOK: Done message sent & marked completed"
+                    ? `${marketplaceLabel}: Proof sent & marked completed`
+                    : `${marketplaceLabel}: Done message sent & marked completed`
                   : playerokStatusText}
               </span>
             )}
@@ -299,7 +314,7 @@ export function ProofViewer({
                 </a>
               </>
             )}
-            {isPlayerokOrder && orderId && (!proofImageUrl || !playerokDone) && (
+            {hasMarketplace && orderId && (!proofImageUrl || !playerokDone) && (
               <button
                 type="button"
                 disabled={uploadingProof || sendingToPlayerok}
@@ -318,7 +333,7 @@ export function ProofViewer({
                     : "Add screenshot & send"}
               </button>
             )}
-            {isPlayerokOrder && orderId && !playerokDone && (
+            {hasMarketplace && orderId && !playerokDone && (
               <button
                 type="button"
                 disabled={sendingToPlayerok || uploadingProof}
@@ -331,10 +346,10 @@ export function ProofViewer({
                   <Send className="size-3" aria-hidden="true" />
                 )}
                 {sendingToPlayerok
-                  ? "Sending to PlayerOK…"
+                  ? `Sending to ${marketplaceLabel}…`
                   : playerokDeliveryError || playerokMessageSent || playerokDealCompleted
-                    ? "Retry PlayerOK"
-                    : "Send & Complete on PlayerOK"}
+                    ? `Retry ${marketplaceLabel}`
+                    : `Send & Complete on ${marketplaceLabel}`}
               </button>
             )}
           </div>
@@ -343,7 +358,7 @@ export function ProofViewer({
               {copyError}
             </p>
           )}
-          {isPlayerokOrder && (playerokActionError || (!playerokDone && playerokDeliveryError)) && (
+          {hasMarketplace && (playerokActionError || (!playerokDone && playerokDeliveryError)) && (
             <p role="alert" className="mt-2 text-xs font-bold text-destructive">
               {playerokActionError || playerokDeliveryError}
             </p>

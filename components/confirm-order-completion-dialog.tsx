@@ -5,9 +5,12 @@ import { type ChangeEvent, type ClipboardEvent, type DragEvent, useCallback, use
 
 export const DEFAULT_PLAYEROK_COMPLETION_MESSAGE =
   "Готово ✅\nМы вышли из вашей учетной записи и удалили ваши данные со своей стороны 😊👍"
+export const DEFAULT_U7BUY_COMPLETION_MESSAGE =
+  "Done ✅\nWe've logged out of your account and removed your data from our end 😊👍"
 
 export type OrderCompletionSubmission = {
   proofFile: File | null
+  receiptFile?: File | null
   syncPlayerok: boolean
   completionMessage: string
 }
@@ -90,6 +93,7 @@ export function ConfirmOrderCompletionDialog({
   open,
   orderLabel,
   isPlayerokOrder = false,
+  marketplace,
   existingProofUrl,
   submitting = false,
   submitError = "",
@@ -99,19 +103,33 @@ export function ConfirmOrderCompletionDialog({
   open: boolean
   orderLabel: string
   isPlayerokOrder?: boolean
+  marketplace?: "playerok" | "u7buy" | null
   existingProofUrl?: string
   submitting?: boolean
   submitError?: string
   onCancel: () => void
   onConfirm: (submission: OrderCompletionSubmission) => void
 }) {
+  const effectiveMarketplace: "playerok" | "u7buy" | null =
+    marketplace ?? (isPlayerokOrder ? "playerok" : null)
+  const hasMarketplaceSync = effectiveMarketplace !== null
+  const isU7buy = effectiveMarketplace === "u7buy"
+  const marketplaceLabel = isU7buy ? "U7BUY" : "PlayerOK"
+  const defaultMsg = isU7buy
+    ? DEFAULT_U7BUY_COMPLETION_MESSAGE
+    : DEFAULT_PLAYEROK_COMPLETION_MESSAGE
+
   const dialogRef = useRef<HTMLDialogElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const receiptInputRef = useRef<HTMLInputElement>(null)
   const [proofFile, setProofFile] = useState<File | null>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [receiptFile, setReceiptFile] = useState<File | null>(null)
+  const [receiptPreviewUrl, setReceiptPreviewUrl] = useState<string | null>(null)
   const [fileError, setFileError] = useState("")
-  const [syncPlayerok, setSyncPlayerok] = useState(Boolean(isPlayerokOrder))
-  const [completionMessage, setCompletionMessage] = useState(DEFAULT_PLAYEROK_COMPLETION_MESSAGE)
+  const [receiptError, setReceiptError] = useState("")
+  const [syncPlayerok, setSyncPlayerok] = useState(hasMarketplaceSync)
+  const [completionMessage, setCompletionMessage] = useState(defaultMsg)
   const [dragActive, setDragActive] = useState(false)
 
   useEffect(() => {
@@ -125,12 +143,15 @@ export function ConfirmOrderCompletionDialog({
   useEffect(() => {
     if (!open) return
     setProofFile(null)
+    setReceiptFile(null)
     setFileError("")
+    setReceiptError("")
     setDragActive(false)
-    setSyncPlayerok(Boolean(isPlayerokOrder))
-    setCompletionMessage(DEFAULT_PLAYEROK_COMPLETION_MESSAGE)
+    setSyncPlayerok(hasMarketplaceSync)
+    setCompletionMessage(defaultMsg)
     if (fileInputRef.current) fileInputRef.current.value = ""
-  }, [open, isPlayerokOrder, orderLabel])
+    if (receiptInputRef.current) receiptInputRef.current.value = ""
+  }, [open, hasMarketplaceSync, defaultMsg, orderLabel])
 
   useEffect(() => {
     if (!proofFile) {
@@ -144,6 +165,18 @@ export function ConfirmOrderCompletionDialog({
     }
   }, [proofFile])
 
+  useEffect(() => {
+    if (!receiptFile) {
+      setReceiptPreviewUrl(null)
+      return
+    }
+    const url = URL.createObjectURL(receiptFile)
+    setReceiptPreviewUrl(url)
+    return () => {
+      URL.revokeObjectURL(url)
+    }
+  }, [receiptFile])
+
   const handleSelectedFile = useCallback(async (file: File | null | undefined) => {
     if (!file) return
     setFileError("")
@@ -152,6 +185,17 @@ export function ConfirmOrderCompletionDialog({
       setProofFile(prepared)
     } catch (err) {
       setFileError(err instanceof Error ? err.message : "Could not attach screenshot.")
+    }
+  }, [])
+
+  const handleSelectedReceipt = useCallback(async (file: File | null | undefined) => {
+    if (!file) return
+    setReceiptError("")
+    try {
+      const prepared = await prepareProofFile(file)
+      setReceiptFile(prepared)
+    } catch (err) {
+      setReceiptError(err instanceof Error ? err.message : "Could not attach receipt screenshot.")
     }
   }, [])
 
@@ -199,11 +243,11 @@ export function ConfirmOrderCompletionDialog({
   if (!open) return null
 
   const willHaveProof = Boolean(proofFile || existingProofUrl)
-  const helperText = isPlayerokOrder
+  const helperText = hasMarketplaceSync
     ? syncPlayerok
       ? willHaveProof
-        ? "Marks completed on the ledger, uploads this screenshot, sends your done message to the buyer on PlayerOK, and marks the PlayerOK deal as sent."
-        : "Marks completed on the ledger, sends your done message to the buyer on PlayerOK, and marks the PlayerOK deal as sent (no screenshot attached)."
+        ? `Marks completed on the ledger, uploads this screenshot, sends your done message to the buyer on ${marketplaceLabel}, and marks the ${marketplaceLabel} deal as delivered.`
+        : `Marks completed on the ledger, sends your done message to the buyer on ${marketplaceLabel}, and marks the ${marketplaceLabel} deal as delivered (no screenshot attached).`
       : "This updates the ledger only; the saved Epic session will remain available."
     : `Mark ${orderLabel} as completed? This updates the ledger; the saved Epic session will remain available.`
 
@@ -330,7 +374,7 @@ export function ConfirmOrderCompletionDialog({
           )}
         </div>
 
-        {isPlayerokOrder && (
+        {hasMarketplaceSync && (
           <div className="mt-4 space-y-3 border-2 border-border bg-background/50 p-3">
             <label className="flex cursor-pointer items-center gap-2.5 text-xs font-bold text-foreground">
               <input
@@ -340,13 +384,74 @@ export function ConfirmOrderCompletionDialog({
                 onChange={(event) => setSyncPlayerok(event.target.checked)}
                 className="size-4 accent-primary"
               />
-              <span>Also mark completed on PlayerOK &amp; send done message</span>
+              <span>Also mark completed on {marketplaceLabel} &amp; send done message</span>
             </label>
+
+            {syncPlayerok && isU7buy && (
+              <div className="border border-dashed border-border bg-card/60 p-2.5">
+                <input
+                  ref={receiptInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  disabled={submitting}
+                  onChange={(event) => {
+                    const selected = event.target.files?.[0]
+                    event.target.value = ""
+                    void handleSelectedReceipt(selected)
+                  }}
+                  className="hidden"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                      Payment receipt screenshot (optional)
+                    </p>
+                    <p className="mt-0.5 text-[10px] text-muted-foreground">
+                      {receiptFile
+                        ? `Attached: ${receiptFile.name}`
+                        : "If omitted, U7BUY reuses the delivery proof screenshot as the receipt."}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {receiptPreviewUrl && (
+                      <img
+                        src={receiptPreviewUrl}
+                        alt="Receipt preview"
+                        className="h-9 w-12 border border-border object-cover"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => receiptInputRef.current?.click()}
+                      className="border border-border bg-background px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-foreground hover:border-primary hover:text-primary disabled:opacity-50"
+                    >
+                      {receiptFile ? "Replace" : "Attach receipt"}
+                    </button>
+                    {receiptFile && (
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() => setReceiptFile(null)}
+                        className="text-[10px] font-bold uppercase tracking-wider text-destructive hover:underline"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {receiptError && (
+                  <p role="alert" className="mt-1.5 text-[10px] font-bold text-destructive">
+                    {receiptError}
+                  </p>
+                )}
+              </div>
+            )}
 
             {syncPlayerok && (
               <label className="block">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                  PlayerOK completion message
+                  {marketplaceLabel} completion message
                 </span>
                 <textarea
                   rows={2}
@@ -354,7 +459,7 @@ export function ConfirmOrderCompletionDialog({
                   disabled={submitting}
                   maxLength={500}
                   onChange={(event) => setCompletionMessage(event.target.value)}
-                  placeholder={DEFAULT_PLAYEROK_COMPLETION_MESSAGE}
+                  placeholder={defaultMsg}
                   className="mt-1.5 block w-full resize-none border-2 border-border bg-card px-3 py-2 text-sm font-bold text-foreground outline-none focus:border-primary disabled:opacity-60"
                 />
               </label>
@@ -385,19 +490,20 @@ export function ConfirmOrderCompletionDialog({
           onClick={() =>
             onConfirm({
               proofFile,
-              syncPlayerok: isPlayerokOrder ? syncPlayerok : false,
-              completionMessage: completionMessage.trim() || DEFAULT_PLAYEROK_COMPLETION_MESSAGE,
+              receiptFile: isU7buy ? receiptFile : null,
+              syncPlayerok: hasMarketplaceSync ? syncPlayerok : false,
+              completionMessage: completionMessage.trim() || defaultMsg,
             })
           }
           className="inline-flex items-center justify-center gap-2 border-2 border-primary bg-primary px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
         >
           {submitting && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
           {submitting
-            ? isPlayerokOrder && syncPlayerok
-              ? "Completing & sending to PlayerOK…"
+            ? hasMarketplaceSync && syncPlayerok
+              ? `Completing & sending to ${marketplaceLabel}…`
               : "Completing…"
-            : isPlayerokOrder && syncPlayerok
-              ? "Complete & Send to PlayerOK"
+            : hasMarketplaceSync && syncPlayerok
+              ? `Complete & Send to ${marketplaceLabel}`
               : "Yes, complete order"}
         </button>
       </div>

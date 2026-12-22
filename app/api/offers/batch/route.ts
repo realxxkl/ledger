@@ -20,11 +20,18 @@ type UpsertOperation = {
   action: "upsert"
   offer: {
     externalOfferId: string
+    platform?: string
+    currency?: string
     title: string
     description: string | null
     imageUrl?: string | null
     price: number
     rawPrice: number
+    lowestPrice?: number | null
+    inventory?: number | null
+    skuId?: string | null
+    spuId?: string | null
+    deliveryType?: string | null
     categoryId: string
     gameId: string
     status: OfferStatus
@@ -83,14 +90,22 @@ export async function GET(request: NextRequest) {
     }
 
     await ensureOffersSchema()
-    const results = await db.select({
+    const platformParam = request.nextUrl.searchParams.get("platform")?.trim().toLowerCase()
+    const baseSelect = db.select({
       id: offers.id,
       externalOfferId: offers.externalOfferId,
+      platform: offers.platform,
+      currency: offers.currency,
       title: offers.title,
       description: offers.description,
       imageUrl: offers.imageUrl,
       price: offers.price,
       rawPrice: offers.rawPrice,
+      lowestPrice: offers.lowestPrice,
+      inventory: offers.inventory,
+      skuId: offers.skuId,
+      spuId: offers.spuId,
+      deliveryType: offers.deliveryType,
       categoryId: offers.categoryId,
       gameId: offers.gameId,
       status: offers.status,
@@ -99,7 +114,11 @@ export async function GET(request: NextRequest) {
       syncStatus: offers.syncStatus,
       lastSyncedAt: offers.lastSyncedAt,
       updatedAt: offers.updatedAt,
-    }).from(offers).orderBy(desc(offers.updatedAt), desc(offers.id))
+    }).from(offers)
+    const results =
+      platformParam === "playerok" || platformParam === "u7buy"
+        ? await baseSelect.where(eq(offers.platform, platformParam)).orderBy(desc(offers.updatedAt), desc(offers.id))
+        : await baseSelect.orderBy(desc(offers.updatedAt), desc(offers.id))
 
     return NextResponse.json({ offers: results })
   } catch (error) {
@@ -129,7 +148,12 @@ export async function DELETE(request: NextRequest) {
     }
 
     await ensureOffersSchema()
-    await db.delete(offers)
+    const platformParam = request.nextUrl.searchParams.get("platform")?.trim().toLowerCase()
+    if (platformParam === "playerok" || platformParam === "u7buy") {
+      await db.delete(offers).where(eq(offers.platform, platformParam))
+    } else {
+      await db.delete(offers)
+    }
 
     return NextResponse.json({ success: true, message: "All offers cleared.", requestId })
   } catch (error) {
@@ -224,11 +248,18 @@ function validateBatch(body: unknown): ValidationResult {
     const offer = operation.offer
     const allowedOfferKeys = [
       "externalOfferId",
+      "platform",
+      "currency",
       "title",
       "description",
       "imageUrl",
       "price",
       "rawPrice",
+      "lowestPrice",
+      "inventory",
+      "skuId",
+      "spuId",
+      "deliveryType",
       "categoryId",
       "gameId",
       "status",
@@ -277,17 +308,57 @@ function validateBatch(body: unknown): ValidationResult {
       return { error: `operations[${index}].offer.syncStatus must be one of ${SYNC_STATUSES.join(", ")}.` }
     }
 
+    const platform =
+      typeof offer.platform === "string" && offer.platform.trim().toLowerCase() === "u7buy"
+        ? "u7buy"
+        : "playerok"
+    const currency =
+      typeof offer.currency === "string" && offer.currency.trim()
+        ? offer.currency.trim().toUpperCase().slice(0, 10)
+        : platform === "u7buy"
+          ? "USD"
+          : "RUB"
+    const lowestPrice =
+      offer.lowestPrice === null
+        ? null
+        : validPrice(offer.lowestPrice)
+          ? offer.lowestPrice
+          : undefined
+    const inventory =
+      offer.inventory === null
+        ? null
+        : typeof offer.inventory === "number" && Number.isInteger(offer.inventory) && offer.inventory >= 0
+          ? offer.inventory
+          : undefined
+    const skuId =
+      typeof offer.skuId === "string" ? offer.skuId.trim().slice(0, 120) || null : offer.skuId === null ? null : undefined
+    const spuId =
+      typeof offer.spuId === "string" ? offer.spuId.trim().slice(0, 120) || null : offer.spuId === null ? null : undefined
+    const deliveryType =
+      typeof offer.deliveryType === "string"
+        ? offer.deliveryType.trim().slice(0, 120) || null
+        : offer.deliveryType === null
+          ? null
+          : undefined
+
     seenExternalIds.add(externalOfferId)
     const status = isOfferStatus(offer.status) ? offer.status : "APPROVED"
     operations.push({
       action: "upsert",
       offer: {
         externalOfferId,
+        platform,
+        currency,
         title,
         description: typeof offer.description === "string" ? offer.description : null,
         ...(imageUrl !== undefined ? { imageUrl } : {}),
         price: offer.price,
         rawPrice: offer.rawPrice,
+        ...(lowestPrice !== undefined ? { lowestPrice } : {}),
+        ...(inventory !== undefined ? { inventory } : {}),
+        ...(skuId !== undefined ? { skuId } : {}),
+        ...(spuId !== undefined ? { spuId } : {}),
+        ...(deliveryType !== undefined ? { deliveryType } : {}),
         categoryId,
         gameId,
         status,
@@ -348,11 +419,20 @@ export async function POST(request: NextRequest) {
           const offer = operation.offer
           const saved = await tx.insert(offers).values({
             externalOfferId: offer.externalOfferId,
+            platform: offer.platform ?? "playerok",
+            currency: offer.currency ?? (offer.platform === "u7buy" ? "USD" : "RUB"),
             title: offer.title,
             description: offer.description,
             ...(offer.imageUrl !== undefined ? { imageUrl: offer.imageUrl } : {}),
             price: offer.price.toFixed(2),
             rawPrice: offer.rawPrice.toFixed(2),
+            ...(offer.lowestPrice !== undefined
+              ? { lowestPrice: offer.lowestPrice !== null ? offer.lowestPrice.toFixed(2) : null }
+              : {}),
+            ...(offer.inventory !== undefined ? { inventory: offer.inventory } : {}),
+            ...(offer.skuId !== undefined ? { skuId: offer.skuId } : {}),
+            ...(offer.spuId !== undefined ? { spuId: offer.spuId } : {}),
+            ...(offer.deliveryType !== undefined ? { deliveryType: offer.deliveryType } : {}),
             categoryId: offer.categoryId,
             gameId: offer.gameId,
             status: offer.status,
@@ -364,11 +444,20 @@ export async function POST(request: NextRequest) {
           }).onConflictDoUpdate({
             target: offers.externalOfferId,
             set: {
+              ...(offer.platform ? { platform: offer.platform } : {}),
+              ...(offer.currency ? { currency: offer.currency } : {}),
               title: offer.title,
               description: offer.description,
               ...(offer.imageUrl !== undefined ? { imageUrl: offer.imageUrl } : {}),
               price: offer.price.toFixed(2),
               rawPrice: offer.rawPrice.toFixed(2),
+              ...(offer.lowestPrice !== undefined
+                ? { lowestPrice: offer.lowestPrice !== null ? offer.lowestPrice.toFixed(2) : null }
+                : {}),
+              ...(offer.inventory !== undefined ? { inventory: offer.inventory } : {}),
+              ...(offer.skuId !== undefined ? { skuId: offer.skuId } : {}),
+              ...(offer.spuId !== undefined ? { spuId: offer.spuId } : {}),
+              ...(offer.deliveryType !== undefined ? { deliveryType: offer.deliveryType } : {}),
               categoryId: offer.categoryId,
               gameId: offer.gameId,
               status: offer.status,

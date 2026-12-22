@@ -15,6 +15,8 @@ import {
 } from "@/lib/epic-clients"
 import { provisionDeviceAuthFromAccessToken } from "@/lib/epic-device-auth"
 import { sendPlayerokAuthMessage } from "@/lib/playerok-fulfillment"
+import { sendU7buyAuthMessage } from "@/lib/u7buy-fulfillment"
+import { isU7buyOrderRecord } from "@/lib/u7buy-order-utils"
 import {
   acquireEpicRefreshLease,
   clearExpiredEpicAuthLink,
@@ -241,11 +243,20 @@ export async function POST(request: NextRequest) {
         balanceWarning = "Epic account connected, but the starting VBucks balance could not be saved."
       }
 
-      const playerokAuth = await sendPlayerokAuthMessage(numericOrderId)
+      const [entryPlatform] = await db
+        .select({ source: entries.source, platform: entries.platform })
+        .from(entries)
+        .where(eq(entries.id, numericOrderId))
+        .limit(1)
+      const isU7 = isU7buyOrderRecord(entryPlatform?.source, entryPlatform?.platform)
+      const playerokAuth = isU7
+        ? await sendU7buyAuthMessage(numericOrderId)
+        : await sendPlayerokAuthMessage(numericOrderId)
       let playerokAuthWarning: string | undefined
       if (playerokAuth.attempted && !playerokAuth.sent && playerokAuth.error) {
-        console.warn(`[Epic] Playerok auth notification failed for order ${numericOrderId}: ${playerokAuth.error}`)
-        playerokAuthWarning = `Epic account connected, but PlayerOK chat message failed: ${playerokAuth.error}`
+        const label = isU7 ? "U7BUY" : "PlayerOK"
+        console.warn(`[Epic] ${label} auth notification failed for order ${numericOrderId}: ${playerokAuth.error}`)
+        playerokAuthWarning = `Epic account connected, but ${label} chat message failed: ${playerokAuth.error}`
       }
 
       return NextResponse.json({

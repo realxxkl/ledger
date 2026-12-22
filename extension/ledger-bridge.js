@@ -7,6 +7,12 @@
   const OFFERS_RESPONSE_SOURCE = 'LEDGER_PLAYEROK_OFFERS_RESULT';
   const COOKIES_SYNC_REQUEST_SOURCE = 'LEDGER_PLAYEROK_SYNC_COOKIES_REQUEST';
   const COOKIES_SYNC_RESPONSE_SOURCE = 'LEDGER_PLAYEROK_SYNC_COOKIES_RESULT';
+  const U7BUY_SYNC_SESSION_REQUEST_SOURCE = 'LEDGER_U7BUY_SYNC_SESSION_REQUEST';
+  const U7BUY_SYNC_SESSION_RESPONSE_SOURCE = 'LEDGER_U7BUY_SYNC_SESSION_RESULT';
+  const U7BUY_OFFERS_REQUEST_SOURCE = 'LEDGER_U7BUY_OFFERS_REQUEST';
+  const U7BUY_OFFERS_RESPONSE_SOURCE = 'LEDGER_U7BUY_OFFERS_RESULT';
+  const U7BUY_SEND_MESSAGES_REQUEST_SOURCE = 'LEDGER_U7BUY_SEND_MESSAGES_REQUEST';
+  const U7BUY_SEND_MESSAGES_RESPONSE_SOURCE = 'LEDGER_U7BUY_SEND_MESSAGES_RESULT';
 
   document.documentElement.dataset.playerokBridge = '1';
 
@@ -151,6 +157,112 @@
         payload: error
           ? { error: 'Could not reach the Playerok extension. Check that it is enabled and reloaded.' }
           : response || { error: 'The Playerok extension returned no result.' }
+      }, window.location.origin);
+    });
+  });
+
+  window.addEventListener('message', (event) => {
+    if (
+      event.source !== window ||
+      event.origin !== window.location.origin ||
+      event.data?.source !== U7BUY_SYNC_SESSION_REQUEST_SOURCE
+    ) {
+      return;
+    }
+
+    const { requestId } = event.data;
+    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(requestId)) {
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'LEDGER_U7BUY_SYNC_SESSION'
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      window.postMessage({
+        source: U7BUY_SYNC_SESSION_RESPONSE_SOURCE,
+        requestId,
+        payload: error
+          ? { error: 'Could not reach the extension. Check that it is enabled and reloaded.' }
+          : response || { error: 'The extension returned no result.' }
+      }, window.location.origin);
+    });
+  });
+
+  window.addEventListener('message', (event) => {
+    if (
+      event.source !== window ||
+      event.origin !== window.location.origin ||
+      event.data?.source !== U7BUY_OFFERS_REQUEST_SOURCE
+    ) {
+      return;
+    }
+
+    const { requestId, action, payload } = event.data;
+    if (
+      typeof requestId !== 'string' ||
+      !/^[a-zA-Z0-9-]{1,100}$/.test(requestId) ||
+      !['detect', 'onSale', 'updateData'].includes(action)
+    ) {
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'LEDGER_U7BUY_OFFERS_ACTION',
+      action,
+      payload: payload && typeof payload === 'object' ? payload : {}
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      window.postMessage({
+        source: U7BUY_OFFERS_RESPONSE_SOURCE,
+        requestId,
+        payload: error
+          ? { error: 'Could not reach the extension. Check that it is enabled and reloaded.' }
+          : response || { error: 'The extension returned no result.' }
+      }, window.location.origin);
+    });
+  });
+
+  window.addEventListener('message', (event) => {
+    if (
+      event.source !== window ||
+      event.origin !== window.location.origin ||
+      event.data?.source !== U7BUY_SEND_MESSAGES_REQUEST_SOURCE
+    ) {
+      return;
+    }
+
+    const { requestId, recipients, message } = event.data;
+    if (
+      typeof requestId !== 'string' ||
+      !/^[a-zA-Z0-9-]{1,100}$/.test(requestId) ||
+      !Array.isArray(recipients) ||
+      recipients.length === 0 ||
+      recipients.length > 20 ||
+      recipients.some((recipient) =>
+        !recipient ||
+        typeof recipient.buyerUsername !== 'string' ||
+        !recipient.buyerUsername.trim()
+      ) ||
+      typeof message !== 'string' ||
+      !message.trim() ||
+      message.length > 2000
+    ) {
+      return;
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'LEDGER_U7BUY_SEND_MESSAGES',
+      recipients,
+      message
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      window.postMessage({
+        source: U7BUY_SEND_MESSAGES_RESPONSE_SOURCE,
+        requestId,
+        payload: error
+          ? { error: 'Could not reach the extension. Check that it is enabled and reloaded.' }
+          : response || { error: 'The extension returned no result.' }
       }, window.location.origin);
     });
   });

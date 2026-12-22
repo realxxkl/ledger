@@ -25,8 +25,11 @@ import {
   type OrderSortOption,
 } from "@/lib/order-sort"
 import {
+  isMarketplaceSessionErrorMessage,
   isPlayerokCookieErrorMessage,
   requestExtensionCookieSync,
+  requestU7buyMessages,
+  requestU7buySessionSync,
 } from "@/lib/playerok-extension-bridge"
 
 const COMPLETED_STATUSES = new Set(["completed", "cancelled", "delivered", "fulfilled", "refunded"])
@@ -70,6 +73,8 @@ type PlayerokMessageRecipient = {
   buyerUsername: string
   orderId: string
   chatId?: string
+  platform?: "playerok" | "u7buy"
+  buyerExternalId?: string
 }
 
 function isBuyerPresenceResult(value: unknown): value is BuyerPresenceResult {
@@ -214,6 +219,18 @@ function isPlayerokEntry(entry: Entry) {
   return p === "po" || p === "playerok"
 }
 
+function isU7buyEntry(entry: Entry) {
+  if (entry.source?.trim().toLowerCase() === "u7buy") return true
+  const p = entry.platform?.trim().toLowerCase() ?? ""
+  return p === "u7buy" || p === "u7"
+}
+
+function entryMarketplace(entry: Entry): "playerok" | "u7buy" | null {
+  if (isU7buyEntry(entry)) return "u7buy"
+  if (isPlayerokEntry(entry)) return "playerok"
+  return null
+}
+
 function formatRemainingTime(milliseconds: number) {
   const seconds = Math.max(0, Math.ceil(milliseconds / 1000))
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
@@ -355,6 +372,7 @@ export function PendingOrders({
   const [fortniteBusyOrderId, setFortniteBusyOrderId] = useState<string | null>(null)
   const [generatingAuthLinkOrderId, setGeneratingAuthLinkOrderId] = useState<string | null>(null)
   const [expiredAuthLinks, setExpiredAuthLinks] = useState<Record<number, boolean>>({})
+  const [syncingU7buyOrders, setSyncingU7buyOrders] = useState(false)
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState<(typeof ORDER_STATUS_OPTIONS)[number]>("In Progress")
   const [orderSort, setOrderSort] = useState<OrderSortOption>(defaultOrderSort ?? DEFAULT_ORDER_SORT)
@@ -533,6 +551,32 @@ export function PendingOrders({
       setSyncingServerOrders(false)
     }
   }
+  async function handleSyncU7buyOrders() {
+    if (syncingU7buyOrders) return
+    setSyncingU7buyOrders(true)
+    setServerSyncNotice("")
+    setServerSyncError("")
+    try {
+      let response = await fetch("/api/u7buy/sync-orders", { method: "POST" })
+      let data = await response.json().catch(() => ({}))
+      if (!response.ok && isMarketplaceSessionErrorMessage(data?.error)) {
+        const synced = await requestU7buySessionSync()
+        if (synced.ok) {
+          response = await fetch("/api/u7buy/sync-orders", { method: "POST" })
+          data = await response.json().catch(() => ({}))
+        }
+      }
+      if (!response.ok) {
+        throw new Error(data.error || `Server error (HTTP ${response.status})`)
+      }
+      setServerSyncNotice(data.message || "U7BUY sync completed.")
+      await onChange()
+    } catch (err) {
+      setServerSyncError(err instanceof Error ? err.message : "Failed to sync orders from U7BUY")
+    } finally {
+      setSyncingU7buyOrders(false)
+    }
+  }
   async function copyOrderLink(order: Entry, link: string) {
     if (!link) return
     setCopyingOrderId(order.id)
@@ -707,7 +751,7 @@ export function PendingOrders({
   )
   const orders = sortOrders(filteredOrders, orderSort, authorizedOrderIds)
   const presenceCheckableOrders = orders.filter(
-    (order) => order.source === "playerok" && Boolean(order.buyerUsername?.trim()),
+    (order) => (isPlayerokEntry(order) || isU7buyEntry(order)) && Boolean(order.buyerUsername?.trim()),
   )
   const selectedPresenceOrders = presenceCheckableOrders.filter((order) => selectedPresenceOrderIds.has(order.id))
   const selectedMessageRecipients: PlayerokMessageRecipient[] = []
@@ -716,10 +760,17 @@ export function PendingOrders({
     const buyerUsername = order.buyerUsername?.trim()
     const orderId = order.u7buyOrderId?.trim()
     if (!buyerUsername || !orderId) continue
-    const buyerKey = normalizeBuyerUsername(buyerUsername)
+    const plat: "playerok" | "u7buy" = isU7buyEntry(order) ? "u7buy" : "playerok"
+    const buyerKey = `${plat}:${normalizeBuyerUsername(buyerUsername)}`
     if (selectedMessageBuyerKeys.has(buyerKey)) continue
     selectedMessageBuyerKeys.add(buyerKey)
-    selectedMessageRecipients.push({ buyerUsername, orderId, chatId: order.chatId })
+    selectedMessageRecipients.push({
+      buyerUsername,
+      orderId,
+      chatId: order.chatId,
+      platform: plat,
+      buyerExternalId: order.buyerExternalId,
+    })
   }
   const allPresenceOrdersSelected =
     presenceCheckableOrders.length > 0 &&
@@ -749,7 +800,12 @@ export function PendingOrders({
 
   async function handleCheckBuyerPresence() {
     if (checkingPresence || selectedPresenceOrders.length === 0) return
-    if (selectedPresenceOrders.length > 50) {
+    const playerokSelected = selectedPresenceOrders.filter(isPlayerokEntry)
+    if (playerokSelected.length === 0) {
+      setPresenceError("Buyer online presence check is only supported for PlayerOK orders.")
+      return
+    }
+    if (playerokSelected.length > 50) {
       setPresenceError("Select no more than 50 orders for one check.")
       return
     }
@@ -759,7 +815,7 @@ export function PendingOrders({
     setPresenceNotice("")
     try {
       const uniqueBuyers = [...new Map(
-        selectedPresenceOrders.map((order) => [
+        playerokSelected.map((order) => [
           normalizeBuyerUsername(order.buyerUsername!),
           order.buyerUsername!.trim(),
         ]),
@@ -771,7 +827,7 @@ export function PendingOrders({
       const checkedAt = response.checkedAt
       setBuyerPresence((current) => {
         const next = { ...current }
-        selectedPresenceOrders.forEach((order) => {
+        playerokSelected.forEach((order) => {
           const buyerUsername = order.buyerUsername!.trim()
           next[order.id] = {
             buyerUsername,
@@ -781,7 +837,12 @@ export function PendingOrders({
         })
         return next
       })
-      setPresenceNotice(`Checked ${selectedPresenceOrders.length} order${selectedPresenceOrders.length === 1 ? "" : "s"}. No messages were sent.`)
+      const skippedU7buy = selectedPresenceOrders.length - playerokSelected.length
+      setPresenceNotice(
+        `Checked ${playerokSelected.length} PlayerOK order${playerokSelected.length === 1 ? "" : "s"}.${
+          skippedU7buy > 0 ? ` Skipped ${skippedU7buy} U7BUY order${skippedU7buy === 1 ? "" : "s"} (presence not supported on U7BUY).` : ""
+        } No messages were sent.`,
+      )
     } catch (error) {
       setPresenceError(error instanceof Error ? error.message : "Could not check buyer presence.")
     } finally {
@@ -817,59 +878,95 @@ export function PendingOrders({
     setMessageSendError("")
     setMessageSendResults([])
     try {
-      const postMessages = async () => {
-        const res = await fetch("/api/playerok/messages", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            recipients: messagePreview.recipients,
-            messageText: messagePreview.message,
-          }),
-        })
-        const payload = await res.json().catch(() => null)
-        return { res, payload }
-      }
+      const playerokRecipients = messagePreview.recipients.filter((r) => r.platform !== "u7buy")
+      const u7buyRecipients = messagePreview.recipients.filter((r) => r.platform === "u7buy")
+      const combinedResults: PlayerokMessageResult[] = []
+      let anyStopped = false
 
-      // 1. Try server-side sending using synced Playerok cookies
-      let { res: serverRes, payload: serverData } = await postMessages()
-      const firstResult = Array.isArray(serverData?.results) ? serverData.results[0] : null
-      const needsCookieRecovery =
-        (!serverRes.ok && isPlayerokCookieErrorMessage(serverData?.error)) ||
-        (serverRes.ok &&
-          serverData?.stopped === true &&
-          Array.isArray(serverData?.results) &&
-          serverData.results.length === 1 &&
-          firstResult?.status === "failed" &&
-          isPlayerokCookieErrorMessage(firstResult?.detail))
-
-      if (needsCookieRecovery) {
-        const synced = await requestExtensionCookieSync({ refreshFirst: true })
-        if (synced.ok) {
-          ;({ res: serverRes, payload: serverData } = await postMessages())
+      if (u7buyRecipients.length > 0) {
+        const postU7 = async () => {
+          const res = await fetch("/api/u7buy/messages", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              recipients: u7buyRecipients,
+              messageText: messagePreview.message,
+            }),
+          })
+          const payload = await res.json().catch(() => null)
+          return { res, payload }
+        }
+        let { res: u7Res, payload: u7Data } = await postU7()
+        if (!u7Res.ok && isMarketplaceSessionErrorMessage(u7Data?.error)) {
+          const synced = await requestU7buySessionSync()
+          if (synced.ok) {
+            ;({ res: u7Res, payload: u7Data } = await postU7())
+          }
+        }
+        if (u7Res.ok && Array.isArray(u7Data?.results) && u7Data.results.length > 0) {
+          combinedResults.push(...(u7Data.results as PlayerokMessageResult[]))
+          if (u7Data.stopped) anyStopped = true
+        } else {
+          const extU7 = await requestU7buyMessages(u7buyRecipients, messagePreview.message)
+          combinedResults.push(...extU7.results)
+          if (extU7.stopped) anyStopped = true
         }
       }
 
-      if (serverRes.ok && Array.isArray(serverData?.results) && serverData.results.length > 0) {
-        setMessageSendResults(serverData.results)
-        setMessagePreview(null)
-        if (serverData.stopped) {
-          setMessageSendError("The queue stopped after a send failure. Remaining buyers were not contacted.")
+      if (playerokRecipients.length > 0) {
+        const postMessages = async () => {
+          const res = await fetch("/api/playerok/messages", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              recipients: playerokRecipients,
+              messageText: messagePreview.message,
+            }),
+          })
+          const payload = await res.json().catch(() => null)
+          return { res, payload }
         }
-        return
+
+        // 1. Try server-side sending using synced Playerok cookies
+        let { res: serverRes, payload: serverData } = await postMessages()
+        const firstResult = Array.isArray(serverData?.results) ? serverData.results[0] : null
+        const needsCookieRecovery =
+          (!serverRes.ok && isPlayerokCookieErrorMessage(serverData?.error)) ||
+          (serverRes.ok &&
+            serverData?.stopped === true &&
+            Array.isArray(serverData?.results) &&
+            serverData.results.length === 1 &&
+            firstResult?.status === "failed" &&
+            isPlayerokCookieErrorMessage(firstResult?.detail))
+
+        if (needsCookieRecovery) {
+          const synced = await requestExtensionCookieSync({ refreshFirst: true })
+          if (synced.ok) {
+            ;({ res: serverRes, payload: serverData } = await postMessages())
+          }
+        }
+
+        if (serverRes.ok && Array.isArray(serverData?.results) && serverData.results.length > 0) {
+          combinedResults.push(...(serverData.results as PlayerokMessageResult[]))
+          if (serverData.stopped) anyStopped = true
+        } else {
+          const serverError = serverData?.error || ""
+          if (serverError.includes("No Playerok session cookies")) {
+            setMessageSendError("No cookies saved on Ledger yet. Click [Sync Cookies] in the Playerok extension widget to upload your cookies.")
+            if (combinedResults.length > 0) setMessageSendResults(combinedResults)
+            return
+          }
+          // Fallback: try extension bridge if server returned an error
+          const response = await requestPlayerokMessages(playerokRecipients, messagePreview.message)
+          combinedResults.push(...response.results)
+          if (response.stopped) anyStopped = true
+        }
       }
 
-      const serverError = serverData?.error || ""
-      if (serverError.includes("No Playerok session cookies")) {
-        setMessageSendError("No cookies saved on Ledger yet. Click [Sync Cookies] in the Playerok extension widget to upload your cookies.")
-        return
-      }
-
-      // Fallback: try extension bridge if server returned an error
-      const response = await requestPlayerokMessages(messagePreview.recipients, messagePreview.message)
-      setMessageSendResults(response.results)
+      setMessageSendResults(combinedResults)
       setMessagePreview(null)
-      if (response.stopped) {
-        setMessageSendError("The queue stopped after a send failure or uncertain delivery. Remaining buyers were not contacted; inspect the reported chat before retrying.")
+      if (anyStopped) {
+        setMessageSendError("The queue stopped after a send failure or uncertain delivery. Remaining buyers were not contacted.")
       }
     } catch (error) {
       setMessageSendError(error instanceof Error ? error.message : "Could not send the selected messages.")
@@ -934,7 +1031,7 @@ export function PendingOrders({
     setError("")
     try {
       let response: Response
-      if (orderStatus === "Completed" && completion?.proofFile) {
+      if (orderStatus === "Completed" && (completion?.proofFile || completion?.receiptFile)) {
         const formData = new FormData()
         formData.append("id", order.id)
         formData.append("orderStatus", orderStatus)
@@ -942,7 +1039,12 @@ export function PendingOrders({
         if (completion.completionMessage.trim()) {
           formData.append("completionMessage", completion.completionMessage.trim())
         }
-        formData.append("proof", completion.proofFile)
+        if (completion.proofFile) {
+          formData.append("proof", completion.proofFile)
+        }
+        if (completion.receiptFile) {
+          formData.append("receipt", completion.receiptFile)
+        }
         response = await fetch("/api/entries", {
           method: "PATCH",
           body: formData,
@@ -982,23 +1084,30 @@ export function PendingOrders({
       }
       await onChange()
       if (orderStatus === "Completed") {
-        let pk = result?.playerok as
+        const isU7 = isU7buyEntry(order)
+        const mpLabel = isU7 ? "U7BUY" : "PlayerOK"
+        let pk = (isU7 ? (result?.u7buy ?? result?.playerok) : result?.playerok) as
           | { attempted?: boolean; messageSent?: boolean; dealCompleted?: boolean; error?: string | null }
           | undefined
-        if (pk?.attempted && pk?.error && isPlayerokCookieErrorMessage(pk.error)) {
-          const synced = await requestExtensionCookieSync({ refreshFirst: true })
+        if (pk?.attempted && pk?.error && isMarketplaceSessionErrorMessage(pk.error)) {
+          const synced = isU7
+            ? await requestU7buySessionSync()
+            : await requestExtensionCookieSync({ refreshFirst: true })
           if (synced.ok) {
             const allowWithoutImage = !(completion?.proofFile || result?.proofImageUrl || order.proofImageUrl)
-            const retryRes = await fetch(`/api/orders/${order.id}/playerok-deliver`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                allowWithoutImage,
-                ...(completion?.completionMessage?.trim()
-                  ? { completionMessage: completion.completionMessage.trim() }
-                  : {}),
-              }),
-            }).catch(() => null)
+            const retryRes = await fetch(
+              isU7 ? `/api/orders/${order.id}/u7buy-deliver` : `/api/orders/${order.id}/playerok-deliver`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  allowWithoutImage,
+                  ...(completion?.completionMessage?.trim()
+                    ? { completionMessage: completion.completionMessage.trim() }
+                    : {}),
+                }),
+              },
+            ).catch(() => null)
             if (retryRes) {
               const retryPayload = await retryRes.json().catch(() => null)
               if (retryPayload && typeof retryPayload === "object") {
@@ -1014,15 +1123,15 @@ export function PendingOrders({
           }
         }
         if (pk?.attempted && pk?.error) {
-          setError(`Order marked completed on Ledger, but PlayerOK sync failed: ${pk.error}`)
+          setError(`Order marked completed on Ledger, but ${mpLabel} sync failed: ${pk.error}`)
         } else if (pk?.attempted && pk?.messageSent && pk?.dealCompleted) {
           const sentWithShot = Boolean(completion?.proofFile || result?.proofImageUrl || order.proofImageUrl)
           showCelebration(
             order.id,
             "completed",
             sentWithShot
-              ? "Ledger updated, screenshot + done message sent to buyer, and PlayerOK deal marked complete."
-              : "Ledger updated, done message sent to buyer, and PlayerOK deal marked complete.",
+              ? `Ledger updated, screenshot + done message sent to buyer, and ${mpLabel} deal marked complete.`
+              : `Ledger updated, done message sent to buyer, and ${mpLabel} deal marked complete.`,
           )
         } else {
           showCelebration(order.id, "completed")
@@ -1172,6 +1281,25 @@ export function PendingOrders({
                 <>
                   <RefreshCw className="size-3.5" aria-hidden="true" />
                   Sync Playerok
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={handleSyncU7buyOrders}
+              disabled={syncingU7buyOrders}
+              className="flex items-center gap-1.5 border-2 border-border bg-background px-3 py-1.5 text-xs font-bold uppercase tracking-wider text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+              title="Sync latest orders directly from U7BUY using stored extension session"
+            >
+              {syncingU7buyOrders ? (
+                <>
+                  <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                  Syncing U7BUY…
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
+                  Sync U7BUY
                 </>
               )}
             </button>
@@ -1436,12 +1564,12 @@ export function PendingOrders({
             <article key={order.id} className={focusedOrderId ? "grid gap-5 px-5 py-5 md:grid-cols-[minmax(0,1fr)_minmax(280px,auto)] md:items-center" : "grid gap-4 px-5 py-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"}>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  {!focusedOrderId && order.source === "playerok" && order.buyerUsername?.trim() && (
+                  {!focusedOrderId && (isPlayerokEntry(order) || isU7buyEntry(order)) && order.buyerUsername?.trim() && (
                     <input
                       type="checkbox"
                       checked={selectedPresenceOrderIds.has(order.id)}
                       onChange={(event) => togglePresenceOrder(order.id, event.target.checked)}
-                      aria-label={`Select buyer ${order.buyerUsername} on order ${order.u7buyOrderId} for a presence check`}
+                      aria-label={`Select buyer ${order.buyerUsername} on order ${order.u7buyOrderId}`}
                     />
                   )}
                   <Link href={`/orders/${order.id}`} className="truncate font-bold text-foreground underline decoration-border underline-offset-4 hover:text-primary">{order.service}</Link>
@@ -1451,7 +1579,7 @@ export function PendingOrders({
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-2 text-xs uppercase tracking-wider text-muted-foreground">
                   <span>Order </span>
-                  {order.u7buyOrderId && (order.source === "playerok" || order.platform === "PO") ? (
+                  {order.u7buyOrderId && isPlayerokEntry(order) ? (
                     <a
                       href={`https://playerok.com/deal/${encodeURIComponent(order.u7buyOrderId)}`}
                       target="_blank"
@@ -1461,11 +1589,21 @@ export function PendingOrders({
                     >
                       {order.u7buyOrderId}
                     </a>
+                  ) : order.u7buyOrderId && isU7buyEntry(order) ? (
+                    <a
+                      href={`https://www.u7buy.com/member/sold-order/details?orderId=${encodeURIComponent(order.u7buyOrderId.replace(/^u7s/i, ""))}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline decoration-border underline-offset-2 hover:text-primary"
+                      aria-label={`Open U7BUY order ${order.u7buyOrderId}`}
+                    >
+                      {order.u7buyOrderId}
+                    </a>
                   ) : <span>{order.u7buyOrderId}</span>}
                   <span aria-hidden="true">·</span>
                   <span>Waiting since {formatWaitingSince(order.waitingSince)}</span>
                 </div>
-                {order.source === "playerok" && (
+                {(isPlayerokEntry(order) || isU7buyEntry(order)) && (
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span>Buyer: {order.buyerUsername || "username unavailable"}</span>
                     {buyerPresence[order.id] && (
@@ -1684,7 +1822,7 @@ export function PendingOrders({
               {(!isTerminalOrderStatus(order.orderStatus) ||
                 order.proofImageUrl ||
                 order.errorReason ||
-                (isPlayerokEntry(order) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
+                ((isPlayerokEntry(order) || isU7buyEntry(order)) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
                 <div className={focusedOrderId ? "flex flex-col gap-3 md:col-span-2" : "flex flex-col gap-3 sm:col-span-2"}>
                   {!isTerminalOrderStatus(order.orderStatus) && (
                     <BotHandoffPanel
@@ -1700,13 +1838,14 @@ export function PendingOrders({
                     />
                   )}
                   {(order.proofImageUrl ||
-                    (isPlayerokEntry(order) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
+                    ((isPlayerokEntry(order) || isU7buyEntry(order)) && isFulfilledOrCompletedStatus(order.orderStatus))) && (
                     <ProofViewer
                       proofImageUrl={order.proofImageUrl}
                       orderLabel={order.u7buyOrderId || order.id}
                       vbucksAfter={order.vbucksAfter}
                       orderId={order.id}
                       isPlayerokOrder={isPlayerokEntry(order)}
+                      marketplace={entryMarketplace(order)}
                       playerokMessageSent={order.playerokMessageSent}
                       playerokDealCompleted={order.playerokDealCompleted}
                       playerokDeliveryError={order.playerokDeliveryError}
@@ -1728,6 +1867,7 @@ export function PendingOrders({
         open={Boolean(completionConfirmOrder)}
         orderLabel={completionConfirmOrder?.service ?? "this order"}
         isPlayerokOrder={completionConfirmOrder ? isPlayerokEntry(completionConfirmOrder) : false}
+        marketplace={completionConfirmOrder ? entryMarketplace(completionConfirmOrder) : null}
         existingProofUrl={completionConfirmOrder?.proofImageUrl}
         submitting={Boolean(completionConfirmOrder && updatingOrderId === completionConfirmOrder.id)}
         submitError={completionConfirmOrder ? error : ""}

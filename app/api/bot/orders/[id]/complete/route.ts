@@ -11,6 +11,8 @@ import {
   type SupportedImageMimeType,
 } from "@/lib/bot-media"
 import { fulfillOrderOnPlayerok } from "@/lib/playerok-fulfillment"
+import { fulfillOrderOnU7buy } from "@/lib/u7buy-fulfillment"
+import { isU7buyOrderRecord } from "@/lib/u7buy-order-utils"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -64,6 +66,8 @@ export async function POST(
     const existingRows = await db
       .select({
         id: entries.id,
+        source: entries.source,
+        platform: entries.platform,
         orderAmount: entries.orderAmount,
         orderCost: entries.orderCost,
         orderFee: entries.orderFee,
@@ -200,11 +204,18 @@ export async function POST(
       })
       .where(eq(entries.id, orderId))
 
-    const playerok = await fulfillOrderOnPlayerok({
-      orderId,
-      imageBuffer: decodedImage.buffer,
-      mimeType: decodedImage.mimeType,
-    })
+    const isU7 = isU7buyOrderRecord(existing.source, existing.platform)
+    const playerok = isU7
+      ? await fulfillOrderOnU7buy({
+          orderId,
+          imageBuffer: decodedImage.buffer,
+          mimeType: decodedImage.mimeType,
+        })
+      : await fulfillOrderOnPlayerok({
+          orderId,
+          imageBuffer: decodedImage.buffer,
+          mimeType: decodedImage.mimeType,
+        })
 
     return NextResponse.json({
       ok: true,
@@ -213,6 +224,7 @@ export async function POST(
       proof_image_url: saved.url,
       final_vbucks_balance: balanceResult.value,
       playerok,
+      ...(isU7 ? { u7buy: playerok } : {}),
     })
   } catch (err) {
     console.error("[Bot] POST /api/bot/orders/[id]/complete failed:", err)

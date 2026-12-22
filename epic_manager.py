@@ -94,6 +94,34 @@ MSG_RESENT_2FA = (
     "Отправил новый код подтверждения (2FA) на вашу почту — проверьте также папку «Спам» и отправьте 6-значный код сюда, пожалуйста."
 )
 
+MSG_WRONG_EMAIL_EN = (
+    "Incorrect email. Please check and send the correct Epic Games email address."
+)
+MSG_WRONG_PASSWORD_EN = (
+    "Incorrect password. Please check and send the correct Epic Games password."
+)
+MSG_NEED_2FA_EMAIL_EN = (
+    "An Epic Games 2FA verification code has been sent to your email — please send the 6-digit code in chat."
+)
+MSG_INVALID_2FA_EN = (
+    "Invalid or expired code. Please send a fresh 6-digit code from your email."
+)
+MSG_INVALID_2FA_RESENT_EN = (
+    "Invalid or expired code. I've sent a new 6-digit code to your email — please send it in chat."
+)
+MSG_RESENT_2FA_EN = (
+    "I've sent a new 2FA verification code to your email — please check your spam folder too and send the 6-digit code here."
+)
+
+U7BUY_MESSAGE_TRANSLATIONS = {
+    MSG_WRONG_EMAIL: MSG_WRONG_EMAIL_EN,
+    MSG_WRONG_PASSWORD: MSG_WRONG_PASSWORD_EN,
+    MSG_NEED_2FA_EMAIL: MSG_NEED_2FA_EMAIL_EN,
+    MSG_INVALID_2FA: MSG_INVALID_2FA_EN,
+    MSG_INVALID_2FA_RESENT: MSG_INVALID_2FA_RESENT_EN,
+    MSG_RESENT_2FA: MSG_RESENT_2FA_EN,
+}
+
 ACTIVE_AUTO_STATES = {
     "STARTING",
     "ENTERING_EMAIL",
@@ -3194,6 +3222,7 @@ class EpicManagerApp:
                 "deal_id": session.get("deal_id"),
                 "chat_id": session.get("chat_id"),
                 "ledger_order_id": session.get("ledger_order_id"),
+                "platform": session.get("platform") or "playerok",
                 "state": session.get("state"),
                 "created_at_ms": session.get("created_at_ms"),
             }
@@ -4018,9 +4047,11 @@ class EpicManagerApp:
         ledger_order_id=None,
         recovered=False,
         created_at_ms=None,
+        platform="playerok",
     ):
         t = LEDGER_THEME
         fnt = getattr(self, "ui_font", "Consolas")
+        norm_platform = "u7buy" if str(platform or "").strip().lower() == "u7buy" else "playerok"
         base_label, color = STATE_LABELS.get(initial_state, (initial_state, t["muted"]))
 
         row = tk.Frame(
@@ -4038,9 +4069,10 @@ class EpicManagerApp:
         info_col = tk.Frame(row, bg=t["card"], pady=6)
         info_col.pack(side="left", padx=10, fill="x", expand=True)
 
+        display_name = f"[U7] {buyer_username or buyer_name}" if norm_platform == "u7buy" else f"{buyer_username or buyer_name}"
         tk.Label(
             info_col,
-            text=f"{buyer_username or buyer_name}",
+            text=display_name,
             font=(fnt, 10, "bold"),
             bg=t["card"],
             fg=t["fg"],
@@ -4153,6 +4185,7 @@ class EpicManagerApp:
             "chat_id": chat_id,
             "deal_id": deal_id,
             "ledger_order_id": ledger_order_id,
+            "platform": norm_platform,
             "created_at_ms": int(created_at_ms) if isinstance(created_at_ms, (int, float)) else int(time.time() * 1000),
             "manual_launch": (initial_state == "MANUAL" and not recovered),
             "recovered": bool(recovered),
@@ -4429,6 +4462,7 @@ class EpicManagerApp:
                                     ledger_order_id=meta.get("ledger_order_id"),
                                     recovered=True,
                                     created_at_ms=meta.get("created_at_ms"),
+                                    platform=meta.get("platform") or "playerok",
                                 )
             except Exception:
                 pass
@@ -4648,6 +4682,7 @@ class EpicManagerApp:
                     "state": state,
                     "chatId": s.get("chat_id"),
                     "dealId": s.get("deal_id"),
+                    "platform": s.get("platform") or "playerok",
                 }
             )
             if s.get("chat_id") and state in WATCHABLE_STATES:
@@ -4656,6 +4691,7 @@ class EpicManagerApp:
                         "chatId": s.get("chat_id"),
                         "buyer": s.get("buyer_username") or s.get("buyer_key"),
                         "dealId": s.get("deal_id"),
+                        "platform": s.get("platform") or "playerok",
                         "state": state,
                         "isWaiting": state in WAIT_POLL_STATES,
                         "waitingSinceMs": s.get("wait_started_at_ms") or 0,
@@ -4669,6 +4705,7 @@ class EpicManagerApp:
                     "chatId": m["chatId"],
                     "buyerUsername": m["buyerUsername"],
                     "text": m["text"],
+                    "platform": m.get("platform") or "playerok",
                 }
                 for m in self.extension_outbox
                 if m.get("state", "pending") == "pending"
@@ -4760,6 +4797,7 @@ class EpicManagerApp:
         raw_buyer = str(payload.get("buyerUsername") or payload.get("buyer") or "").strip()
         chat_id = str(payload.get("chatId") or "").strip() or None
         deal_id = str(payload.get("dealId") or "").strip() or None
+        platform = "u7buy" if str(payload.get("platform") or "").strip().lower() == "u7buy" else "playerok"
         if not raw_buyer and not chat_id:
             return {"ok": False, "error": "Buyer username or chat ID is required."}
 
@@ -4801,6 +4839,8 @@ class EpicManagerApp:
                         existing["deal_id"] = deal_id
                     if raw_buyer:
                         existing["buyer_username"] = raw_buyer
+                    if platform == "u7buy" or not existing.get("platform"):
+                        existing["platform"] = platform
                     existing["cred_queue"].add_initial_data(
                         checkout_combos=checkout_combos,
                         chat_combos=chat_combos,
@@ -4864,6 +4904,7 @@ class EpicManagerApp:
                         deal_id=deal_id,
                         buyer_username=raw_buyer or safe_name,
                         initial_state="MANUAL_LOGIN" if is_manual_login else "STARTING",
+                        platform=platform,
                     )
                     session["start_minimized"] = not is_manual_login
                     session["minimized_once"] = is_manual_login
@@ -4879,6 +4920,7 @@ class EpicManagerApp:
                         deal_id=deal_id,
                         buyer_username=raw_buyer or safe_name,
                         initial_state="QUEUED",
+                        platform=platform,
                     )
                     session["start_minimized"] = not is_manual_login
                     session["minimized_once"] = is_manual_login
@@ -5089,6 +5131,7 @@ class EpicManagerApp:
                 item = {
                     "key": buyer_key,
                     "buyerUsername": buyer_username,
+                    "platform": session.get("platform") or "playerok",
                 }
                 if order_id:
                     item["orderId"] = order_id
@@ -5249,8 +5292,13 @@ class EpicManagerApp:
                 return ext_status, ext_data
         return status, data
 
+    def localize_message_for_session(self, session, text):
+        if session and str(session.get("platform") or "").strip().lower() == "u7buy":
+            return U7BUY_MESSAGE_TRANSLATIONS.get(text, text)
+        return text
+
     def _fallback_ledger_send_if_unacked(
-        self, msg_id, recipient, text, delay_sec=12.0, claim_lease_sec=25.0
+        self, msg_id, recipient, text, delay_sec=12.0, claim_lease_sec=25.0, platform="playerok"
     ):
         if msg_id:
             self._ensure_outbox_sync()
@@ -5304,23 +5352,31 @@ class EpicManagerApp:
         elif delay_sec > 0:
             time.sleep(delay_sec)
 
+        messages_endpoint = (
+            "/api/u7buy/messages"
+            if str(platform or "").strip().lower() == "u7buy"
+            else "/api/playerok/messages"
+        )
         status_code, data = self._ledger_post(
-            "/api/playerok/messages",
+            messages_endpoint,
             {"recipients": [recipient], "messageText": text},
         )
         if status_code == 200 and isinstance(data, dict):
             results = data.get("results") or []
             if results and results[0].get("status") == "sent":
                 self._log_diag(
-                    f"[MSG] fallback ledger sent buyer={recipient.get('buyerUsername')}"
+                    f"[MSG] fallback ledger sent ({messages_endpoint}) buyer={recipient.get('buyerUsername')}"
                 )
 
     def send_playerok_message_for_session(self, session, text, dedup_window_sec=20.0):
         buyer_username = session.get("buyer_username") or session.get("buyer_key")
         chat_id = session.get("chat_id")
         deal_id = session.get("deal_id")
+        platform = "u7buy" if str(session.get("platform") or "").strip().lower() == "u7buy" else "playerok"
         if not chat_id and not buyer_username:
             return False
+
+        text = self.localize_message_for_session(session, text)
 
         self._ensure_outbox_sync()
         dedup_key = (
@@ -5351,6 +5407,7 @@ class EpicManagerApp:
                         "chatId": chat_id,
                         "buyerUsername": buyer_username,
                         "text": text,
+                        "platform": platform,
                         "state": "pending",
                         "created_at": now,
                         "claimed_at": 0.0,
@@ -5364,10 +5421,11 @@ class EpicManagerApp:
             recipient["orderId"] = deal_id
 
         if chat_id:
-            self._log_diag(f"[MSG] queued outbox buyer={buyer_username} chat={str(chat_id)[:8]}")
+            self._log_diag(f"[MSG] queued outbox ({platform}) buyer={buyer_username} chat={str(chat_id)[:8]}")
             threading.Thread(
                 target=self._fallback_ledger_send_if_unacked,
                 args=(msg_id, recipient, text, 12.0),
+                kwargs={"platform": platform},
                 daemon=True,
             ).start()
             return True
@@ -5375,6 +5433,7 @@ class EpicManagerApp:
         threading.Thread(
             target=self._fallback_ledger_send_if_unacked,
             args=(None, recipient, text, 0.0),
+            kwargs={"platform": platform},
             daemon=True,
         ).start()
         return True
@@ -5951,6 +6010,7 @@ class EpicManagerApp:
                     "externalOrderId": session.get("deal_id"),
                     "chatId": session.get("chat_id"),
                     "buyerUsername": session.get("buyer_username"),
+                    "platform": session.get("platform") or "playerok",
                 },
             )
             if status_code not in (0, 404, 500, 502, 503, 504) or attempt >= gen_attempts - 1:

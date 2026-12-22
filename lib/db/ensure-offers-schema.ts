@@ -25,6 +25,13 @@ export async function ensureOffersSchema() {
       );
       ALTER TABLE offers ADD COLUMN IF NOT EXISTS image_url text;
       ALTER TABLE offers ADD COLUMN IF NOT EXISTS on_sale boolean NOT NULL DEFAULT true;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS platform text NOT NULL DEFAULT 'playerok';
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS currency text NOT NULL DEFAULT 'RUB';
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS lowest_price numeric(12, 2);
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS inventory integer;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS sku_id text;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS spu_id text;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS delivery_type text;
       CREATE UNIQUE INDEX IF NOT EXISTS offers_external_offer_id_unique
         ON offers (external_offer_id);
     `).then(() => undefined).catch((error: unknown) => {
