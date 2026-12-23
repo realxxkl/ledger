@@ -62,6 +62,8 @@ let activeEpicBuyersList = [];
 let autoAuthSerialChain = Promise.resolve();
 let lastEpicManagerOnline = false;
 let lastPublishedEpicStatusKey = '';
+let autoAuthInitPromise = null;
+let autoAuthExplicitlySet = false;
 let inFlightU7buySync = null;
 let u7buyCookieChangeDebounceTimer = null;
 let cachedU7buyMeta = null;
@@ -122,6 +124,25 @@ const BG_BOT_SELF_PREFIXES = [
   'Готово ✅'
 ];
 
+function ensureAutoAuthInitialized() {
+  if (autoAuthInitPromise) return autoAuthInitPromise;
+  if (!chrome.storage?.local) {
+    autoAuthInitPromise = Promise.resolve(autoAuthEnabledCache);
+    return autoAuthInitPromise;
+  }
+  autoAuthInitPromise = chrome.storage.local
+    .get('autoAuthEnabled')
+    .then((stored) => {
+      if (!autoAuthExplicitlySet) {
+        autoAuthEnabledCache = Boolean(stored?.autoAuthEnabled);
+        updateEpicWatchInterval();
+      }
+      return autoAuthEnabledCache;
+    })
+    .catch(() => autoAuthEnabledCache);
+  return autoAuthInitPromise;
+}
+
 function ensureKeepaliveAlarm() {
   if (!chrome.alarms) return;
   chrome.alarms.get(COOKIE_KEEPALIVE_ALARM, (existing) => {
@@ -132,10 +153,12 @@ function ensureKeepaliveAlarm() {
     }
   });
   chrome.alarms.get(EPIC_WATCH_ALARM, (existing) => {
-    if (!existing || existing.periodInMinutes !== 1) {
-      chrome.alarms.create(EPIC_WATCH_ALARM, {
-        periodInMinutes: 1
-      });
+    if (!existing || (existing.periodInMinutes !== 0.5 && existing.periodInMinutes !== 1)) {
+      try {
+        chrome.alarms.create(EPIC_WATCH_ALARM, { periodInMinutes: 0.5 });
+      } catch {
+        chrome.alarms.create(EPIC_WATCH_ALARM, { periodInMinutes: 1 });
+      }
     }
   });
 }
@@ -163,15 +186,9 @@ if (chrome.runtime.onInstalled) {
 if (chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
     ensureKeepaliveAlarm();
-    if (chrome.storage?.local) {
-      chrome.storage.local.get('autoAuthEnabled', (stored) => {
-        autoAuthEnabledCache = Boolean(stored?.autoAuthEnabled);
-        updateEpicWatchInterval();
-        syncEpicWatchAndPoll(false).catch(() => {});
-      });
-    } else {
-      syncEpicWatchAndPoll(false).catch(() => {});
-    }
+    ensureAutoAuthInitialized()
+      .then(() => syncEpicWatchAndPoll(false))
+      .catch(() => {});
   });
 }
 
@@ -240,15 +257,9 @@ if (chrome.cookies?.onChanged) {
 }
 
 ensureKeepaliveAlarm();
-if (chrome.storage?.local) {
-  chrome.storage.local.get('autoAuthEnabled', (stored) => {
-    autoAuthEnabledCache = Boolean(stored?.autoAuthEnabled);
-    updateEpicWatchInterval();
-    syncEpicWatchAndPoll(false).catch(() => {});
-  });
-} else {
-  syncEpicWatchAndPoll(false).catch(() => {});
-}
+ensureAutoAuthInitialized()
+  .then(() => syncEpicWatchAndPoll(false))
+  .catch(() => {});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'LEDGER_PLAYEROK_PRESENCE_SCAN') {
@@ -666,6 +677,7 @@ async function sendPlayerokMessages(recipients, message) {
 
 async function setAutoAuthEnabled(enabled, options = {}) {
   const next = Boolean(enabled);
+  autoAuthExplicitlySet = true;
   autoAuthEnabledCache = next;
   if (chrome.storage?.local) {
     if (next) {
@@ -1898,6 +1910,7 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
   if (epicWatchBusy) return;
   epicWatchBusy = true;
   try {
+    await ensureAutoAuthInitialized();
     const health = await callEpicManager('/api/health').catch(() => null);
     if (!health || !health.ok || !health.data?.ok) {
       watchedChatsById.clear();
@@ -1969,28 +1982,8 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
           }
         })
         .catch(() => {});
-      getCandidateU7buyTabs()
-        .then((tabs) => {
-          const primaryTab = tabs[0] || null;
-          if (primaryTab?.id !== undefined) {
-            chrome.tabs.sendMessage(primaryTab.id, {
-              type: 'U7BUY_POLL_RECENT_ORDERS',
-              requestId: crypto.randomUUID()
-            }).catch(() => {});
-          }
-        })
-        .catch(() => {});
-      getCandidateGameboostTabs()
-        .then((tabs) => {
-          const primaryTab = tabs[0] || null;
-          if (primaryTab?.id !== undefined) {
-            chrome.tabs.sendMessage(primaryTab.id, {
-              type: 'GAMEBOOST_POLL_RECENT_ORDERS',
-              requestId: crypto.randomUUID()
-            }).catch(() => {});
-          }
-        })
-        .catch(() => {});
+      pollRecentU7buyOrdersWithFallback().catch(() => {});
+      pollRecentGameboostOrdersWithFallback().catch(() => {});
     }
 
     if (shouldPollChats && !epicChatPollBusy) {
@@ -2000,6 +1993,433 @@ async function syncEpicWatchAndPoll(skipMessagePoll = false) {
   } finally {
     epicWatchBusy = false;
   }
+}
+
+// ============================================================================
+// Shared Marketplace Credential & Chat Parser (U7BUY & GameBoost BG)
+// ============================================================================
+
+const U7BUY_API_BASE = 'https://www.u7buy.com/prod-api';
+const bgU7buyOrderChatMap = new Map();
+const BG_EMAIL_RE = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/gi;
+const BG_URL_RE = /https?:\/\/\S+/gi;
+const BG_PRICE_RE = /(?<!\d)\d+(?:[.,]\d+)?\s*(?:\$|€|usd\b|eur\b|gbp\b|₽|руб\.?|rub\b)/gi;
+const BG_OTP_ONLY_RE = /^\s*\d{6}\s*$/;
+const BG_TIME_TOKEN_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
+const BG_DATE_TOKEN_RE = /^\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?$/;
+const BG_IGNORED_EMAIL_DOMAINS = ['gameboost.com', 'u7buy.com', 'epicgames.com', 'playerok.com'];
+const BG_ASCII_PRINTABLE_RE = /^[\x21-\x7E]+$/;
+const BG_FILLER_WORDS = new Set([
+  'hi', 'hello', 'hey', 'wait', 'sec', 'second', 'moment', 'min', 'minute', 'ok', 'okay',
+  'yes', 'no', 'yep', 'nope', 'sure', 'thanks', 'thank', 'ty', 'thx', 'pls', 'please',
+  'done', 'ready', 'sent', 'code', 'otp', '2fa', 'email', 'mail', 'login', 'account',
+  'pass', 'password', 'pwd', 'new', 'old', 'wrong', 'invalid', 'incorrect', 'retry',
+  'again', 'try', 'check', 'spam', 'inbox', 'epic', 'epicgames', 'fortnite', 'vbucks',
+  'gameboost', 'u7buy', 'order', 'here', 'my', 'the', 'is', 'are', 'it', 'its', 'was',
+  'for', 'to', 'and', 'or', 'now', 'changed', 'updated', 'reset', 'resend', 'didn',
+  'didnt', 'not', 'got', 'get', 'received', 'receive', 'missing', 'forgot', 'remember',
+  'sorry', 'oops', 'online', 'offline', 'today', 'yesterday', 'none', 'null', 'na', 'n/a',
+  'привет', 'здравствуйте', 'секунду', 'подожди', 'ок', 'окей', 'да', 'нет', 'спасибо',
+  'готово', 'отправил', 'код', 'почта', 'пароль', 'логин', 'майл', 'мыло'
+]);
+const BG_EMAIL_FIELD_RE = /(?:e-?mail|account|login|user(?:name)?|epic\s*(?:id|mail|email)|почт|логин)/i;
+const BG_PASS_FIELD_RE = /(?:pass(?:word)?|pwd|парол|пасс)/i;
+const BG_BACKUP_FIELD_RE = /(?:backup|recovery|2fa|two[- ]?factor|security|verification|secret|platform|console|method|server|region|note|remark|comment|phone|nickname|display)/i;
+const BG_EMAIL_LABEL_LINE_RE = /^(?:new\s+|epic\s+|my\s+)?(?:e-?mail|mail|login|account|почт[аы]?|майл|логин)(?:\s*[:=\-–—→]|\s+is|\s+)\s*(.+)$/i;
+const BG_PASS_LABEL_LINE_RE = /^(?:new\s+|epic\s+|my\s+|correct\s+|updated\s+)?(?:pass(?:word)?|pwd|парол[ьяи]?|пасс)(?:\s+(?:is|for\s+\S+))?(?:\s*[:=\-–—→]|\s+)\s*(.+)$/i;
+
+function bgCleanCredToken(raw) {
+  let s = String(raw || '').trim();
+  s = s.replace(/^[("'«“‘\[`]+/, '').replace(/[)"'»”’\]`,;:.!?]+$/, '');
+  return s.trim();
+}
+
+function bgIsValidCredEmail(value) {
+  const clean = bgCleanCredToken(value).toLowerCase();
+  if (!/^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/i.test(clean)) return false;
+  const domain = clean.split('@')[1] || '';
+  return !BG_IGNORED_EMAIL_DOMAINS.some((d) => domain === d || domain.endsWith(`.${d}`));
+}
+
+function bgLooksLikeCredPassword(value, ignoredSet) {
+  const clean = String(value || '').trim();
+  if (clean.length < 4 || clean.length > 128) return false;
+  if (/\s/.test(clean)) return false;
+  if (!BG_ASCII_PRINTABLE_RE.test(clean)) return false;
+  if (/^https?:\/\//i.test(clean)) return false;
+  if (BG_OTP_ONLY_RE.test(clean)) return false;
+  if (BG_TIME_TOKEN_RE.test(clean) || BG_DATE_TOKEN_RE.test(clean)) return false;
+  if (clean.includes('@')) return false;
+  const low = clean.toLowerCase();
+  if (BG_FILLER_WORDS.has(low)) return false;
+  if (ignoredSet && ignoredSet.has(low)) return false;
+  return true;
+}
+
+function bgSplitEmailPassPair(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  const match = text.match(/([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})/);
+  if (!match) return null;
+  const email = match[1].trim();
+  if (!bgIsValidCredEmail(email)) return null;
+  const idx = text.indexOf(match[1]);
+  const rest = text.slice(idx + match[1].length).replace(/^[\s:;|,/\\\-–—]+/, '').trim();
+  const firstToken = rest.split(/\s+/)[0] || '';
+  if (firstToken && bgLooksLikeCredPassword(firstToken, new Set())) {
+    return { email, password: firstToken };
+  }
+  return { email, password: '' };
+}
+
+function bgParseMarketplaceCredentials(fieldEntries, freeTexts = []) {
+  const checkoutCombos = [];
+  const extraEmails = [];
+  const extraPasswords = [];
+  const invalidLogins = [];
+  const seenCombo = new Set();
+  const seenEmail = new Set();
+  const seenPass = new Set();
+  const seenInvalid = new Set();
+
+  const pushCombo = (email, password) => {
+    const e = bgCleanCredToken(email);
+    const p = String(password || '').trim();
+    if (!bgIsValidCredEmail(e) || !p) return;
+    const key = `${e.toLowerCase()}\0${p}`;
+    if (!seenCombo.has(key)) {
+      seenCombo.add(key);
+      checkoutCombos.push({ email: e, password: p });
+    }
+    if (!seenEmail.has(e.toLowerCase())) {
+      seenEmail.add(e.toLowerCase());
+      extraEmails.push(e);
+    }
+    if (!seenPass.has(p)) {
+      seenPass.add(p);
+      extraPasswords.push(p);
+    }
+  };
+  const pushEmail = (email) => {
+    const e = bgCleanCredToken(email);
+    if (!bgIsValidCredEmail(e)) return;
+    if (!seenEmail.has(e.toLowerCase())) {
+      seenEmail.add(e.toLowerCase());
+      extraEmails.push(e);
+    }
+  };
+  const pushPass = (pass) => {
+    const p = String(pass || '').trim();
+    if (!p || /\s/.test(p) || p.length < 3 || p.length > 128) return;
+    if (!seenPass.has(p)) {
+      seenPass.add(p);
+      extraPasswords.push(p);
+    }
+  };
+  const pushInvalid = (val) => {
+    const v = bgCleanCredToken(val);
+    if (!v || v.length < 2 || v.length > 100) return;
+    if (bgIsValidCredEmail(v)) return;
+    const low = v.toLowerCase();
+    if (BG_IGNORED_EMAIL_DOMAINS.some((d) => low.includes(`@${d}`))) return;
+    if (!seenInvalid.has(low)) {
+      seenInvalid.add(low);
+      invalidLogins.push(v);
+    }
+  };
+
+  const foundEmails = [];
+  const foundPasswords = [];
+  for (const entry of Array.isArray(fieldEntries) ? fieldEntries : []) {
+    if (!entry) continue;
+    const name = String(entry.key || '').trim();
+    const rawVal = entry.val === null || entry.val === undefined ? '' : String(entry.val).trim();
+    if (!rawVal) continue;
+    if (BG_BACKUP_FIELD_RE.test(name) && !BG_PASS_FIELD_RE.test(name) && !BG_EMAIL_FIELD_RE.test(name)) {
+      continue;
+    }
+    if (BG_EMAIL_FIELD_RE.test(name) && !BG_PASS_FIELD_RE.test(name)) {
+      const pair = bgSplitEmailPassPair(rawVal);
+      if (pair && pair.password) {
+        pushCombo(pair.email, pair.password);
+      } else if (bgIsValidCredEmail(rawVal)) {
+        foundEmails.push(bgCleanCredToken(rawVal));
+        pushEmail(rawVal);
+      } else {
+        const inner = (rawVal.match(BG_EMAIL_RE) || []).filter((m) => bgIsValidCredEmail(m));
+        if (inner.length > 0) {
+          for (const em of inner) {
+            foundEmails.push(bgCleanCredToken(em));
+            pushEmail(em);
+          }
+        } else {
+          pushInvalid(rawVal);
+        }
+      }
+      continue;
+    }
+    if (BG_PASS_FIELD_RE.test(name) && !BG_BACKUP_FIELD_RE.test(name)) {
+      const firstLine = rawVal.split(/\r?\n/)[0].trim();
+      if (firstLine) {
+        foundPasswords.push(firstLine);
+        pushPass(firstLine);
+      }
+      continue;
+    }
+    const pair = bgSplitEmailPassPair(rawVal);
+    if (pair) {
+      if (pair.password) pushCombo(pair.email, pair.password);
+      else {
+        foundEmails.push(pair.email);
+        pushEmail(pair.email);
+      }
+    }
+  }
+
+  if (foundEmails.length > 0 && foundPasswords.length > 0) {
+    const count = Math.min(foundEmails.length, foundPasswords.length);
+    for (let i = 0; i < count; i++) pushCombo(foundEmails[i], foundPasswords[i]);
+    if (foundEmails.length === 1 && foundPasswords.length > 1) {
+      for (let i = 1; i < foundPasswords.length; i++) pushCombo(foundEmails[0], foundPasswords[i]);
+    }
+  }
+
+  for (const block of Array.isArray(freeTexts) ? freeTexts : []) {
+    if (typeof block !== 'string' || !block.trim()) continue;
+    const lines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const lineEmails = [];
+    const linePasswords = [];
+    for (const line of lines) {
+      const emMatch = line.match(BG_EMAIL_LABEL_LINE_RE);
+      if (emMatch) {
+        const val = emMatch[1].trim();
+        const pair = bgSplitEmailPassPair(val);
+        if (pair && pair.password) pushCombo(pair.email, pair.password);
+        else if (bgIsValidCredEmail(val)) {
+          lineEmails.push(bgCleanCredToken(val));
+          pushEmail(val);
+        } else {
+          pushInvalid(val);
+        }
+        continue;
+      }
+      const pwMatch = line.match(BG_PASS_LABEL_LINE_RE);
+      if (pwMatch) {
+        const tok = pwMatch[1].trim().split(/\s+/)[0] || '';
+        if (tok && bgLooksLikeCredPassword(tok, new Set())) {
+          linePasswords.push(tok);
+          pushPass(tok);
+        }
+        continue;
+      }
+      const pair = bgSplitEmailPassPair(line);
+      if (pair) {
+        if (pair.password) pushCombo(pair.email, pair.password);
+        else {
+          lineEmails.push(pair.email);
+          pushEmail(pair.email);
+        }
+      }
+    }
+    if (lineEmails.length === 1 && linePasswords.length >= 1) {
+      for (const pw of linePasswords) pushCombo(lineEmails[0], pw);
+    } else if (lineEmails.length > 1 && lineEmails.length === linePasswords.length) {
+      for (let i = 0; i < lineEmails.length; i++) pushCombo(lineEmails[i], linePasswords[i]);
+    }
+  }
+
+  return { checkoutCombos, extraEmails, extraPasswords, invalidLogins };
+}
+
+function bgParseMarketplaceChatMessage(text, ignoredTokens) {
+  const combos = [];
+  const emails = [];
+  const passwords = [];
+  const invalidLogins = [];
+  if (typeof text !== 'string' || !text.trim()) {
+    return { combos, emails, passwords, invalidLogins };
+  }
+  const rawTrimmed = text.trim();
+  if (BG_OTP_ONLY_RE.test(rawTrimmed)) {
+    return { combos, emails, passwords, invalidLogins };
+  }
+
+  const ignoredSet = new Set();
+  if (ignoredTokens) {
+    for (const tok of ignoredTokens) {
+      if (typeof tok === 'string' && tok.trim()) ignoredSet.add(tok.trim().toLowerCase());
+    }
+  }
+
+  const cleaned = rawTrimmed.replace(BG_URL_RE, ' ').replace(BG_PRICE_RE, ' ');
+  const seenCombo = new Set();
+  const seenEmail = new Set();
+  const seenPass = new Set();
+  const seenInvalid = new Set();
+
+  const pushCombo = (email, password) => {
+    const e = bgCleanCredToken(email);
+    const p = String(password || '').trim();
+    if (!bgIsValidCredEmail(e) || !p) return;
+    const key = `${e.toLowerCase()}\0${p}`;
+    if (!seenCombo.has(key)) {
+      seenCombo.add(key);
+      combos.push({ email: e, password: p });
+    }
+    if (!seenEmail.has(e.toLowerCase())) {
+      seenEmail.add(e.toLowerCase());
+      emails.push(e);
+    }
+    if (!seenPass.has(p)) {
+      seenPass.add(p);
+      passwords.push(p);
+    }
+  };
+  const pushEmail = (email) => {
+    const e = bgCleanCredToken(email);
+    if (!bgIsValidCredEmail(e)) return;
+    if (!seenEmail.has(e.toLowerCase())) {
+      seenEmail.add(e.toLowerCase());
+      emails.push(e);
+    }
+  };
+  const pushPass = (pass) => {
+    const p = String(pass || '').trim();
+    if (!bgLooksLikeCredPassword(p, ignoredSet)) return;
+    if (!seenPass.has(p)) {
+      seenPass.add(p);
+      passwords.push(p);
+    }
+  };
+  const pushInvalid = (val) => {
+    const v = bgCleanCredToken(val);
+    if (!v || v.length < 3 || v.length > 80 || /\s/.test(v)) return;
+    if (bgIsValidCredEmail(v) || BG_FILLER_WORDS.has(v.toLowerCase())) return;
+    if (!seenInvalid.has(v.toLowerCase())) {
+      seenInvalid.add(v.toLowerCase());
+      invalidLogins.push(v);
+    }
+  };
+
+  const lines = cleaned.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const pendingEmails = [];
+  const pendingPasses = [];
+
+  for (const line of lines) {
+    const inlinePw = line.match(/\b(?:pass(?:word)?|pwd|парол[ьяи]?|пасс)\s*[:=\-–—→]?\s*(\S+)/i);
+    const emMatches = (line.match(BG_EMAIL_RE) || []).filter((m) => bgIsValidCredEmail(m));
+    if (emMatches.length > 0 && inlinePw) {
+      const pwCandidate = inlinePw[1].trim();
+      if (bgLooksLikeCredPassword(pwCandidate, ignoredSet)) {
+        pushCombo(emMatches[0], pwCandidate);
+        continue;
+      }
+    }
+
+    const emLabel = line.match(BG_EMAIL_LABEL_LINE_RE);
+    if (emLabel) {
+      const val = emLabel[1].trim();
+      const pair = bgSplitEmailPassPair(val);
+      if (pair && pair.password && bgLooksLikeCredPassword(pair.password, ignoredSet)) {
+        pushCombo(pair.email, pair.password);
+      } else if (pair) {
+        pendingEmails.push(pair.email);
+        pushEmail(pair.email);
+      } else {
+        const firstTok = val.split(/\s+/)[0] || '';
+        if (firstTok) pushInvalid(firstTok);
+      }
+      continue;
+    }
+
+    const pwLabel = line.match(BG_PASS_LABEL_LINE_RE);
+    if (pwLabel) {
+      const tok = pwLabel[1].trim().split(/\s+/)[0] || '';
+      if (tok && bgLooksLikeCredPassword(tok, ignoredSet)) {
+        pendingPasses.push(tok);
+        pushPass(tok);
+      }
+      continue;
+    }
+
+    if (emMatches.length > 0) {
+      const pair = bgSplitEmailPassPair(line);
+      if (pair && pair.password && bgLooksLikeCredPassword(pair.password, ignoredSet)) {
+        pushCombo(pair.email, pair.password);
+      } else {
+        for (const em of emMatches) {
+          pendingEmails.push(bgCleanCredToken(em));
+          pushEmail(em);
+        }
+      }
+      continue;
+    }
+
+    const tokens = line.split(/\s+/).filter(Boolean);
+    if (tokens.length === 1 && bgLooksLikeCredPassword(tokens[0], ignoredSet) && !/^[a-z]{1,8}$/i.test(tokens[0])) {
+      pendingPasses.push(tokens[0]);
+      pushPass(tokens[0]);
+    }
+  }
+
+  if (pendingEmails.length === 1 && pendingPasses.length >= 1) {
+    for (const p of pendingPasses) pushCombo(pendingEmails[0], p);
+  } else if (pendingEmails.length > 1 && pendingEmails.length === pendingPasses.length) {
+    for (let i = 0; i < pendingEmails.length; i++) pushCombo(pendingEmails[i], pendingPasses[i]);
+  }
+
+  return { combos, emails, passwords, invalidLogins };
+}
+
+function bgExtractTalkjsChatCreds(rawList, sellerUid, chatId, ignoredTokens, parsedCreds, opts = {}) {
+  const chatCombos = [];
+  const seenMessageIds = [];
+  const isU7buy = opts.isU7buy === true;
+  const normMsgs = [];
+  for (const m of Array.isArray(rawList) ? rawList : []) {
+    if (!m || String(m.type || 'UserMessage') !== 'UserMessage') continue;
+    if (isU7buy && m.custom && typeof m.custom === 'object' && m.custom.type === 'u7-chat-card') continue;
+    const senderObj = m.sender && typeof m.sender === 'object' ? m.sender : null;
+    const senderId = typeof m.senderId === 'string' && m.senderId.trim()
+      ? m.senderId.trim()
+      : typeof senderObj?.id === 'string' && senderObj.id.trim()
+        ? senderObj.id.trim()
+        : null;
+    if (!senderId) continue;
+    const text = bgFlattenTalkjsContent(m.content, m.plaintext);
+    if (!text) continue;
+    const isSelf =
+      (sellerUid && senderId === String(sellerUid)) ||
+      BG_BOT_SELF_PREFIXES.some((p) => text.startsWith(p));
+    const rawCreated = Number(m.createdAt);
+    const createdAtMs =
+      Number.isFinite(rawCreated) && rawCreated > 0
+        ? (rawCreated < 1e12 ? rawCreated * 1000 : rawCreated)
+        : Date.now();
+    normMsgs.push({
+      id: String(m.id || `${chatId}:${createdAtMs}:${text.slice(0, 48)}`),
+      text,
+      isFromBuyer: !isSelf,
+      createdAtMs
+    });
+  }
+  normMsgs.sort((a, b) => a.createdAtMs - b.createdAtMs);
+  for (const m of normMsgs) {
+    if (m.id) seenMessageIds.push(m.id);
+    if (!m.isFromBuyer) continue;
+    const parsed = bgParseMarketplaceChatMessage(m.text, ignoredTokens);
+    for (const c of parsed.combos) chatCombos.push(c);
+    for (const e of parsed.emails) {
+      if (!parsedCreds.extraEmails.includes(e)) parsedCreds.extraEmails.push(e);
+    }
+    for (const p of parsed.passwords) {
+      if (!parsedCreds.extraPasswords.includes(p)) parsedCreds.extraPasswords.push(p);
+    }
+    for (const inv of parsed.invalidLogins) {
+      if (!parsedCreds.invalidLogins.includes(inv)) parsedCreds.invalidLogins.push(inv);
+    }
+  }
+  return { chatCombos, seenMessageIds };
 }
 
 // ============================================================================
@@ -2033,19 +2453,8 @@ async function getCandidateU7buyTabs(preferredTabId = null) {
 }
 
 function bgDecodeJwtExp(token) {
-  if (!token || typeof token !== 'string') return null;
-  const clean = token.replace(/^Bearer\s+/i, '').replace(/^u7buy_/i, '').trim();
-  const parts = clean.split('.');
-  if (parts.length < 2) return null;
-  try {
-    let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    while (b64.length % 4 !== 0) b64 += '=';
-    const payload = JSON.parse(atob(b64));
-    const exp = Number(payload?.exp);
-    return Number.isFinite(exp) && exp > 0 ? Math.floor(exp) : null;
-  } catch {
-    return null;
-  }
+  const exp = Number(bgDecodeJwtPayload(token)?.exp);
+  return Number.isFinite(exp) && exp > 0 ? Math.floor(exp) : null;
 }
 
 function bgIsTalkjsTokenValid(meta) {
@@ -2115,6 +2524,351 @@ async function collectU7buyCookieData() {
     accessToken,
     refreshToken,
     count: byName.size
+  };
+}
+
+const BG_U7_PAID_EVENT_RE =
+  /completes the payment|accepts u7buy review|order processed|pending for delivery|delivering|delivered|to receive|completed|refund|buyer requests to cancel|buyer cancelled/i;
+
+function bgHasU7buyPaidOrderEvent(events) {
+  if (!Array.isArray(events)) return false;
+  for (const item of events) {
+    const text = typeof item === 'string'
+      ? item
+      : item && typeof item === 'object'
+        ? String(item.content ?? item.title ?? item.desc ?? item.eventName ?? '')
+        : '';
+    if (text && BG_U7_PAID_EVENT_RE.test(text)) return true;
+  }
+  return false;
+}
+
+function bgIsUnpaidGhostU7buyOrder(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  const rawStatusCode = raw.orderStatus ?? raw.status;
+  const statusCode =
+    rawStatusCode !== null && rawStatusCode !== undefined && String(rawStatusCode).trim() !== ''
+      ? Number(rawStatusCode)
+      : NaN;
+  const statusName = String(raw.orderStatusName ?? raw.statusName ?? '').trim();
+  if (statusCode === 0 || /\bto pay\b|\bunpaid\b|\bawaiting payment\b/i.test(statusName)) {
+    return true;
+  }
+  if (Number.isFinite(statusCode) && statusCode >= 1 && statusCode <= 5) {
+    return false;
+  }
+  if (statusCode === 6 || statusCode === 7 || /cancel|refund|void|closed/i.test(statusName)) {
+    if (Array.isArray(raw.orderEventRecordList)) {
+      return !bgHasU7buyPaidOrderEvent(raw.orderEventRecordList);
+    }
+    if ('placedTime' in raw && raw.placedTime !== undefined && raw.placedTime !== null) {
+      return !(Number(raw.placedTime) > 0);
+    }
+    return true;
+  }
+  return false;
+}
+
+function bgAttachU7buyCachedChatId(order) {
+  if (!order || typeof order !== 'object') return order;
+  const id = String(order.orderId || order.id || '').replace(/^u7s/i, '').trim();
+  const cached = id ? bgU7buyOrderChatMap.get(id) : null;
+  if (cached && !order.chatId && !order.conversationId) {
+    return { ...order, chatId: cached };
+  }
+  return order;
+}
+
+async function bgU7buyFetch(path, init = {}) {
+  const [meta, cookieData] = await Promise.all([
+    loadU7buyMeta(),
+    collectU7buyCookieData()
+  ]);
+  const accessToken =
+    cookieData.accessToken ||
+    (typeof meta.accessToken === 'string' ? meta.accessToken.replace(/^Bearer\s+/i, '').trim() : '') ||
+    null;
+  const clientId = meta.clientId || U7BUY_DEFAULT_CLIENT_ID;
+  if (!accessToken && !cookieData.cookieString) {
+    return { ok: false, status: 401, data: null, error: 'Sign in on u7buy.com first.', authError: true };
+  }
+  if (
+    (cookieData.accessToken && cookieData.accessToken !== meta.accessToken) ||
+    (cookieData.refreshToken && cookieData.refreshToken !== meta.refreshToken)
+  ) {
+    await saveU7buyMeta({
+      accessToken: cookieData.accessToken || meta.accessToken,
+      refreshToken: cookieData.refreshToken || meta.refreshToken
+    }).catch(() => {});
+  }
+
+  const url = path.startsWith('http')
+    ? path
+    : `${U7BUY_API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
+  const headers = {
+    Accept: 'application/json, text/plain, */*',
+    'Content-Language': 'en',
+    'Content-Currency': 'USD',
+    clientid: clientId,
+    ...(init.headers || {})
+  };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+  if (init.body && !headers['Content-Type'] && !(init.body instanceof FormData)) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  let resp;
+  try {
+    resp = await fetch(url, {
+      ...init,
+      headers,
+      credentials: 'include',
+      cache: 'no-store'
+    });
+  } catch (err) {
+    return { ok: false, status: 0, data: null, error: err?.message || 'Network error reaching U7BUY', authError: false };
+  }
+
+  const text = await resp.text().catch(() => '');
+  const trimmed = text.trim();
+  if (trimmed.startsWith('<')) {
+    return {
+      ok: false,
+      status: resp.status,
+      data: null,
+      error: `U7BUY returned HTML/Cloudflare response (HTTP ${resp.status}).`,
+      authError: true
+    };
+  }
+  let json = null;
+  try {
+    json = trimmed ? JSON.parse(trimmed) : null;
+  } catch {
+    return { ok: false, status: resp.status, data: null, error: `Non-JSON response (HTTP ${resp.status})`, authError: false };
+  }
+  const apiCode = json && json.code !== undefined ? Number(json.code) : undefined;
+  if (!resp.ok || (Number.isFinite(apiCode) && apiCode !== 200)) {
+    const errMsg = json?.msg || json?.message || `U7BUY API error (HTTP ${resp.status})`;
+    const isAuth =
+      resp.status === 401 ||
+      resp.status === 403 ||
+      apiCode === 401 ||
+      apiCode === 403 ||
+      /login|token|unauth|expired/i.test(String(errMsg));
+    return { ok: false, status: resp.status, data: null, error: errMsg, authError: isAuth };
+  }
+  return {
+    ok: true,
+    status: resp.status,
+    data: json && 'data' in json ? json.data : json,
+    raw: json,
+    error: null,
+    authError: false
+  };
+}
+
+async function bgEnsureU7buyMemberInfo() {
+  const cur = await loadU7buyMeta();
+  if (cur.sellerId && cur.sellerChatUid) return cur;
+  const res = await bgU7buyFetch('/member/user/memberInfo', { method: 'GET' });
+  if (res.ok && res.data && typeof res.data === 'object') {
+    const sid = res.data.id || res.data.sellerId || res.data.memberId;
+    const cid = res.data.chatUid || res.data.uid;
+    return await saveU7buyMeta({
+      sellerId: sid !== undefined && sid !== null ? String(sid).trim() : undefined,
+      sellerChatUid: cid !== undefined && cid !== null ? String(cid).trim() : undefined
+    });
+  }
+  return cur;
+}
+
+async function bgResolveU7buyConversationId(orderId, orderDetail, chatIdHint) {
+  if (chatIdHint && String(chatIdHint).trim()) return String(chatIdHint).trim();
+  const cleanId = String(orderId || '').replace(/^u7s/i, '').trim();
+  if (cleanId && bgU7buyOrderChatMap.has(cleanId)) return bgU7buyOrderChatMap.get(cleanId);
+  const buyerMemberId = orderDetail?.memberId;
+  if (!cleanId || !buyerMemberId) return null;
+  const convRes = await bgU7buyFetch('/member/chat/createConversation', {
+    method: 'POST',
+    body: JSON.stringify({
+      orderId: cleanId,
+      orderNumber: orderDetail.orderNo || `u7s${cleanId}`,
+      productName: orderDetail.productName || 'U7Buy Order',
+      uid: String(buyerMemberId),
+      type: 2
+    })
+  });
+  if (!convRes.ok) return null;
+  const convId =
+    typeof convRes.data === 'string'
+      ? convRes.data.trim()
+      : typeof convRes.data?.conversationId === 'string'
+        ? convRes.data.conversationId.trim()
+        : '';
+  if (convId) bgU7buyOrderChatMap.set(cleanId, convId);
+  return convId || null;
+}
+
+async function bgPollRecentU7buyOrders(forceSync = false) {
+  try {
+    await bgEnsureU7buyMemberInfo();
+    const listRes = await bgU7buyFetch(
+      `/api/order/seller/list?pageNum=1&pageSize=${forceSync ? 50 : 20}`,
+      { method: 'GET' }
+    );
+    const listRows = Array.isArray(listRes.data?.rows) ? listRes.data.rows : [];
+    let rows = [];
+    if (forceSync) {
+      const dispRes = await bgU7buyFetch('/api/order/seller/dispute/list?pageNum=1&pageSize=30', { method: 'GET' });
+      const dispRows = Array.isArray(dispRes.data?.rows) ? dispRes.data.rows : [];
+      const byId = new Map();
+      for (const r of [...dispRows, ...listRows]) {
+        if (bgIsUnpaidGhostU7buyOrder(r)) continue;
+        const id = String(r?.orderId || r?.id || '').replace(/^u7s/i, '').trim();
+        if (id && !byId.has(id)) byId.set(id, bgAttachU7buyCachedChatId(r));
+      }
+      rows = Array.from(byId.values());
+    } else {
+      rows = listRows.filter((o) => !bgIsUnpaidGhostU7buyOrder(o)).map(bgAttachU7buyCachedChatId);
+    }
+    if (rows.length > 0) {
+      await processU7buyOrdersPayload(rows, null, forceSync);
+    }
+    return { ok: listRes.ok, ordersFound: rows.length, orders: rows, error: listRes.error || undefined };
+  } catch (err) {
+    return { ok: false, ordersFound: 0, error: err?.message || 'Background U7BUY poll failed.' };
+  }
+}
+
+async function pollRecentU7buyOrdersWithFallback() {
+  const tabs = await getCandidateU7buyTabs();
+  for (const tab of tabs) {
+    if (tab?.id === undefined) continue;
+    try {
+      const res = await chrome.tabs.sendMessage(tab.id, {
+        type: 'U7BUY_POLL_RECENT_ORDERS',
+        requestId: crypto.randomUUID()
+      });
+      if (res?.ok) return res;
+    } catch {}
+  }
+  return await bgPollRecentU7buyOrders(false);
+}
+
+async function bgExtractU7buyOrderContext(rawOrderId, opts = {}) {
+  const orderId = String(rawOrderId || '').replace(/^u7s/i, '').trim();
+  if (!orderId) return { error: 'Missing U7BUY order ID.' };
+
+  const meta = await bgEnsureU7buyMemberInfo();
+  const detailRes = await bgU7buyFetch(`/api/order/seller/detail/${encodeURIComponent(orderId)}`, {
+    method: 'GET'
+  });
+  if (!detailRes.ok || !detailRes.data) {
+    return { error: detailRes.error || 'Could not load U7BUY order detail.' };
+  }
+  let detail = detailRes.data;
+  const buyerUsername = String(detail.memberName || opts.buyerUsernameHint || '').trim() || orderId;
+  const buyerExternalId = detail.memberId !== undefined && detail.memberId !== null ? String(detail.memberId).trim() : null;
+
+  let parsedCreds = { checkoutCombos: [], extraEmails: [], extraPasswords: [], invalidLogins: [] };
+  if (Number(detail.viewFlag) !== 2) {
+    const deliveryRes = await bgU7buyFetch(
+      `/api/order/seller/delivery/view?orderId=${encodeURIComponent(orderId)}`,
+      { method: 'GET' }
+    );
+    if (deliveryRes.ok && deliveryRes.data) {
+      const root =
+        deliveryRes.data.data && typeof deliveryRes.data.data === 'object'
+          ? deliveryRes.data.data
+          : deliveryRes.data;
+      const entries = (Array.isArray(root.deliveryParams) ? root.deliveryParams : [])
+        .filter((p) => p && typeof p === 'object' && !(p.image && !p.value))
+        .map((p) => ({
+          key: p.name || p.typeName || p.label || '',
+          val: p.value
+        }));
+      parsedCreds = bgParseMarketplaceCredentials(entries, [root.deliveryContent, root.deliveryInfo]);
+    }
+  }
+
+  let deliveryStarted = false;
+  let deliveryStartError = null;
+  if (
+    opts.startDelivery !== false &&
+    Number(detail.orderStatus) === 2 &&
+    Number(detail.deliveryFlag ?? 0) !== 1 &&
+    Number(detail.payDisputeFlag ?? 0) !== 1 &&
+    Number(detail.disputeFlag ?? 0) !== 1 &&
+    Number(detail.cancelFlag ?? 0) !== 1
+  ) {
+    const startRes = await bgU7buyFetch('/api/order/seller/delivery/start', {
+      method: 'POST',
+      body: JSON.stringify({ orderId })
+    });
+    if (startRes.ok) {
+      deliveryStarted = true;
+      detail = { ...detail, orderStatus: 3, orderStatusName: 'Delivering' };
+    } else {
+      deliveryStartError = startRes.error || 'Could not start delivery.';
+    }
+  }
+
+  const conversationId = await bgResolveU7buyConversationId(orderId, detail, opts.chatId);
+  let chatCombos = [];
+  let seenMessageIds = [];
+  const effectiveSellerUid = meta.sellerChatUid ? String(meta.sellerChatUid).trim() : '';
+  const ignoredTokens = [buyerUsername, effectiveSellerUid];
+
+  if (bgIsTalkjsTokenValid(meta) && conversationId) {
+    let rpc = null;
+    try {
+      rpc = await bgOpenTalkjsRpc(meta.talkjsToken, effectiveSellerUid, 10000);
+      const histRes = await rpc.request(
+        'GET',
+        `/me/conversations/${encodeURIComponent(conversationId)}/messages`,
+        { limit: 40 }
+      );
+      const rawMsgs = Array.isArray(histRes.data?.data)
+        ? histRes.data.data
+        : Array.isArray(histRes.data?.messages)
+          ? histRes.data.messages
+          : [];
+      const extracted = bgExtractTalkjsChatCreds(
+        rawMsgs,
+        effectiveSellerUid,
+        conversationId,
+        ignoredTokens,
+        parsedCreds,
+        { isU7buy: true }
+      );
+      chatCombos = extracted.chatCombos;
+      seenMessageIds = extracted.seenMessageIds;
+    } catch {} finally {
+      rpc?.close();
+    }
+  }
+
+  return {
+    platform: 'u7buy',
+    buyerUsername,
+    buyerExternalId,
+    chatId: conversationId,
+    dealId: orderId,
+    deliveryStarted,
+    deliveryStartError,
+    checkoutCombos: parsedCreds.checkoutCombos,
+    chatCombos,
+    extraEmails: parsedCreds.extraEmails,
+    extraPasswords: parsedCreds.extraPasswords,
+    invalidLogins: parsedCreds.invalidLogins,
+    seenMessageIds,
+    orderForWebhook: {
+      ...detail,
+      orderId,
+      chatId: conversationId
+    }
   };
 }
 
@@ -2293,20 +3047,22 @@ async function maybeAutoAuthenticateU7buyOrders(orders, tabId) {
     if (done[key] || known[key] || autoAuthInFlight.has(key)) continue;
     const statusCode = Number(order?.orderStatus ?? order?.status);
     if (!U7BUY_ACTIVE_STATUS_CODES.has(statusCode)) continue;
-    const buyer = String(order?.memberName || order?.buyerUsername || '').trim();
+    const buyer = String(order?.memberName || order?.buyerUsername || order?.buyerName || order?.memberId || orderId).trim();
     if (!buyer) continue;
+    const orderChatId = String(order?.chatId || order?.conversationId || '').trim().toLowerCase();
 
     const alreadyOpen = activeEpicBuyersList.some((active) => {
       if (!active) return false;
       const aDeal = String(active.dealId || '').replace(/^u7s/i, '').trim().toLowerCase();
       if (aDeal && aDeal === orderId.toLowerCase()) return true;
+      if (orderChatId && active.chatId && String(active.chatId).trim().toLowerCase() === orderChatId) return true;
       return false;
     });
     if (alreadyOpen) continue;
 
     const rawTs = Number(order?.placedTime) > 0
       ? order.placedTime
-      : (order?.orderTimestamp ?? order?.createTime ?? order?.timestamp);
+      : (Number(order?.payTime) > 0 ? order.payTime : (order?.orderTimestamp ?? order?.createTime ?? order?.timestamp));
     const createdMs = bgParseU7buyTimestampMs(rawTs);
     if (!Number.isFinite(createdMs) || createdMs < enabledAt - AUTO_AUTH_BACKDATE_GRACE_MS) continue;
 
@@ -2342,7 +3098,17 @@ async function maybeAutoAuthenticateU7buyOrders(orders, tabId) {
               }
             } catch {}
           }
-          if (!context) return;
+          if (!context) {
+            const bgCtx = await bgExtractU7buyOrderContext(orderId, {
+              chatId: order?.chatId || order?.conversationId || undefined,
+              buyerUsernameHint: buyer,
+              startDelivery: true
+            });
+            if (bgCtx && !bgCtx.error) {
+              context = bgCtx;
+            }
+          }
+          if (!context || context.error) return;
           const res = await queueBuyerInEpicManager(context, usedTabId);
           if (!res?.ok) return;
           const curStored = await chrome.storage.local.get('autoAuthedDeals');
@@ -2358,7 +3124,7 @@ async function maybeAutoAuthenticateU7buyOrders(orders, tabId) {
               .forEach((k) => delete nextDone[k]);
           }
           await chrome.storage.local.set({ autoAuthedDeals: nextDone });
-          console.log('[U7BUY Bridge] Auto-authenticate started for buyer', buyer);
+          console.log('[U7BUY Bridge] Auto-authenticate started for buyer', context.buyerUsername || buyer);
         } catch (err) {
           console.warn('[U7BUY Bridge] Auto-authenticate failed:', err);
         } finally {
@@ -2774,15 +3540,24 @@ async function sendU7buyMessagesFromLedger(recipients, message) {
     const orderId = String(recipient?.orderId || '').replace(/^u7s/i, '').trim();
     let chatId = String(recipient?.chatId || '').trim();
 
-    if (!chatId && orderId && primaryTab?.id !== undefined) {
-      const ctx = await chrome.tabs.sendMessage(primaryTab.id, {
-        type: 'U7BUY_EXTRACT_ORDER_CONTEXT',
-        orderId,
-        buyerUsernameHint: buyerUsername,
-        fallbackTalkjsToken: u7Meta?.talkjsToken || undefined,
-        fallbackSellerChatUid: u7Meta?.sellerChatUid || undefined
-      }).catch(() => null);
-      if (ctx?.chatId) chatId = String(ctx.chatId).trim();
+    if (!chatId && orderId) {
+      if (primaryTab?.id !== undefined) {
+        const ctx = await chrome.tabs.sendMessage(primaryTab.id, {
+          type: 'U7BUY_EXTRACT_ORDER_CONTEXT',
+          orderId,
+          buyerUsernameHint: buyerUsername,
+          fallbackTalkjsToken: u7Meta?.talkjsToken || undefined,
+          fallbackSellerChatUid: u7Meta?.sellerChatUid || undefined
+        }).catch(() => null);
+        if (ctx?.chatId) chatId = String(ctx.chatId).trim();
+      }
+      if (!chatId) {
+        const bgCtx = await bgExtractU7buyOrderContext(orderId, {
+          buyerUsernameHint: buyerUsername,
+          startDelivery: false
+        }).catch(() => null);
+        if (bgCtx?.chatId) chatId = String(bgCtx.chatId).trim();
+      }
     }
 
     if (!chatId) {
@@ -2836,14 +3611,27 @@ async function handleU7buySyncAll(senderTabId) {
   const tab = tabs[0] || null;
   let ordersFound = 0;
   let ordersError = null;
+  let syncedViaTab = false;
   if (tab?.id !== undefined) {
     const syncRes = await chrome.tabs.sendMessage(tab.id, {
       type: 'U7BUY_SYNC_ORDERS_NOW'
     }).catch(() => null);
     if (syncRes?.ordersFound) ordersFound = Number(syncRes.ordersFound) || 0;
     if (syncRes?.error) ordersError = syncRes.error;
-    if (Array.isArray(syncRes?.orders) && syncRes.orders.length > 0) {
-      await processU7buyOrdersPayload(syncRes.orders, tab.id, true);
+    if (syncRes?.ok && Array.isArray(syncRes?.orders)) {
+      syncedViaTab = true;
+      if (syncRes.orders.length > 0) {
+        await processU7buyOrdersPayload(syncRes.orders, tab.id, true);
+      }
+    }
+  }
+  if (!syncedViaTab) {
+    const bgRes = await bgPollRecentU7buyOrders(true);
+    if (bgRes?.ok) {
+      ordersFound = Math.max(ordersFound, Number(bgRes.ordersFound || 0));
+      ordersError = null;
+    } else if (!ordersError && bgRes?.error) {
+      ordersError = bgRes.error;
     }
   }
   return {
@@ -2886,13 +3674,20 @@ async function getCandidateGameboostTabs(preferredTabId = null) {
 
 function bgDecodeJwtPayload(token) {
   if (!token || typeof token !== 'string') return null;
-  const clean = token.replace(/^Bearer\s+/i, '').trim();
+  const clean = token.replace(/^Bearer\s+/i, '').replace(/^u7buy_/i, '').trim();
   const parts = clean.split('.');
   if (parts.length < 2) return null;
   try {
     let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
     while (b64.length % 4 !== 0) b64 += '=';
-    const payload = JSON.parse(atob(b64));
+    const bin = atob(b64);
+    let jsonStr = bin;
+    if (typeof TextDecoder !== 'undefined') {
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      jsonStr = new TextDecoder('utf-8').decode(bytes);
+    }
+    const payload = JSON.parse(jsonStr);
     return payload && typeof payload === 'object' ? payload : null;
   } catch {
     return null;
@@ -3136,13 +3931,16 @@ async function maybeAutoAuthenticateGameboostOrders(orders, tabId) {
     if (done[key] || known[key] || autoAuthInFlight.has(key)) continue;
     const statusStr = String(order?.status || '').trim().toLowerCase();
     if (!GB_ACTIVE_STATUSES.has(statusStr)) continue;
-    const buyer = String(order?.buyer?.username || order?.buyerUsername || '').trim();
+    const buyer = String(order?.buyer?.username || order?.buyerUsername || order?.buyer?.id || orderId).trim();
     if (!buyer) continue;
+    const orderChatId = String(order?.conversation_id || order?.chatId || '').trim().toLowerCase();
 
     const alreadyOpen = activeEpicBuyersList.some((active) => {
       if (!active) return false;
       const aDeal = String(active.dealId || '').replace(/^gb:/i, '').replace(/^#/, '').trim().toLowerCase();
-      return Boolean(aDeal && aDeal === orderId.toLowerCase());
+      if (aDeal && aDeal === orderId.toLowerCase()) return true;
+      if (orderChatId && active.chatId && String(active.chatId).trim().toLowerCase() === orderChatId) return true;
+      return false;
     });
     if (alreadyOpen) continue;
 
@@ -3175,7 +3973,16 @@ async function maybeAutoAuthenticateGameboostOrders(orders, tabId) {
               }
             } catch {}
           }
-          if (!context) return;
+          if (!context) {
+            const bgCtx = await bgExtractGameboostOrderContext(orderId, {
+              chatId: order?.conversation_id || order?.chatId || undefined,
+              buyerUsernameHint: buyer
+            });
+            if (bgCtx && !bgCtx.error) {
+              context = bgCtx;
+            }
+          }
+          if (!context || context.error) return;
           const res = await queueBuyerInEpicManager(context, usedTabId);
           if (!res?.ok) return;
           const curStored = await chrome.storage.local.get('autoAuthedDeals');
@@ -3191,7 +3998,7 @@ async function maybeAutoAuthenticateGameboostOrders(orders, tabId) {
               .forEach((k) => delete nextDone[k]);
           }
           await chrome.storage.local.set({ autoAuthedDeals: nextDone });
-          console.log('[GameBoost Bridge] Auto-authenticate started for buyer', buyer);
+          console.log('[GameBoost Bridge] Auto-authenticate started for buyer', context.buyerUsername || buyer);
         } catch (err) {
           console.warn('[GameBoost Bridge] Auto-authenticate failed:', err);
         } finally {
@@ -3390,7 +4197,7 @@ function bgOpenGameboostTalkjsRpc(token, sellerChatUid, timeoutMs = 12000) {
 async function sendGameboostMessageDirectlyFromBg(chatId, text) {
   const cleanChatId = String(chatId || '').trim();
   if (!cleanChatId || !text) return { success: false };
-  const meta = await loadGameboostMeta();
+  const meta = await bgRefreshGameboostMetaIfNeeded();
   if (!bgIsTalkjsTokenValid(meta)) return { success: false, error: 'GameBoost TalkJS token missing or expired.' };
   let rpc = null;
   try {
@@ -3414,7 +4221,7 @@ async function sendGameboostMessageDirectlyFromBg(chatId, text) {
 async function pollGameboostChatMessagesDirectlyFromBg(chatId) {
   const cleanChatId = String(chatId || '').trim();
   if (!cleanChatId) return { ok: false, messages: [] };
-  const meta = await loadGameboostMeta();
+  const meta = await bgRefreshGameboostMetaIfNeeded();
   if (!bgIsTalkjsTokenValid(meta)) return { ok: false, messages: [] };
   const sellerUid = meta.sellerChatUid ? String(meta.sellerChatUid) : null;
   let rpc = null;
@@ -3586,13 +4393,21 @@ async function sendGameboostMessagesFromLedger(recipients, message) {
     const orderId = String(recipient?.orderId || '').replace(/^gb:/i, '').replace(/^#/, '').trim();
     let chatId = String(recipient?.chatId || '').trim();
 
-    if (!chatId && orderId && primaryTab?.id !== undefined) {
-      const ctx = await chrome.tabs.sendMessage(primaryTab.id, {
-        type: 'GAMEBOOST_EXTRACT_ORDER_CONTEXT',
-        orderId,
-        buyerUsernameHint: buyerUsername
-      }).catch(() => null);
-      if (ctx?.chatId) chatId = String(ctx.chatId).trim();
+    if (!chatId && orderId) {
+      if (primaryTab?.id !== undefined) {
+        const ctx = await chrome.tabs.sendMessage(primaryTab.id, {
+          type: 'GAMEBOOST_EXTRACT_ORDER_CONTEXT',
+          orderId,
+          buyerUsernameHint: buyerUsername
+        }).catch(() => null);
+        if (ctx?.chatId) chatId = String(ctx.chatId).trim();
+      }
+      if (!chatId) {
+        const bgCtx = await bgExtractGameboostOrderContext(orderId, {
+          buyerUsernameHint: buyerUsername
+        }).catch(() => null);
+        if (bgCtx?.chatId) chatId = String(bgCtx.chatId).trim();
+      }
     }
 
     if (!chatId) {
@@ -3644,14 +4459,27 @@ async function handleGameboostSyncAll(senderTabId) {
   const tab = tabs[0] || null;
   let ordersFound = 0;
   let ordersError = null;
+  let syncedViaTab = false;
   if (tab?.id !== undefined) {
     const syncRes = await chrome.tabs.sendMessage(tab.id, {
       type: 'GAMEBOOST_SYNC_ORDERS_NOW'
     }).catch(() => null);
     if (syncRes?.ordersFound) ordersFound = Number(syncRes.ordersFound) || 0;
     if (syncRes?.error) ordersError = syncRes.error;
-    if (Array.isArray(syncRes?.orders) && syncRes.orders.length > 0) {
-      await processGameboostOrdersPayload(syncRes.orders, tab.id, true, syncRes.eurToUsdRate);
+    if (syncRes?.ok && Array.isArray(syncRes?.orders)) {
+      syncedViaTab = true;
+      if (syncRes.orders.length > 0) {
+        await processGameboostOrdersPayload(syncRes.orders, tab.id, true, syncRes.eurToUsdRate);
+      }
+    }
+  }
+  if (!syncedViaTab) {
+    const bgRes = await bgPollRecentGameboostOrders(true);
+    if (bgRes?.ok) {
+      ordersFound = Math.max(ordersFound, Number(bgRes.ordersFound || 0));
+      ordersError = null;
+    } else if (!ordersError && bgRes?.error) {
+      ordersError = bgRes.error;
     }
   }
   return {
@@ -3744,7 +4572,8 @@ async function bgGameboostInertiaGet(path, partialComponent, partialData) {
   }
 
   if (resp.status === 409) {
-    const htmlResp = await fetch(url, {
+    const redirectUrl = resp.headers?.get?.('X-Inertia-Location') || url;
+    const htmlResp = await fetch(redirectUrl, {
       method: 'GET',
       credentials: 'include',
       cache: 'no-store'
@@ -3792,6 +4621,161 @@ async function bgGameboostInertiaGet(path, partialComponent, partialData) {
   }
   await bgPersistGameboostMetaFromPage(page);
   return { ok: true, page };
+}
+
+async function bgRefreshGameboostMetaIfNeeded() {
+  let meta = await loadGameboostMeta();
+  if (bgIsTalkjsTokenValid(meta) && meta.inertiaVersion && meta.sellerChatUid) {
+    return meta;
+  }
+  await bgGameboostInertiaGet('/analytics').catch(() => null);
+  meta = await loadGameboostMeta();
+  if (bgIsTalkjsTokenValid(meta)) return meta;
+  try {
+    const htmlResp = await fetch('https://partner.gameboost.com/analytics', {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store'
+    });
+    if (htmlResp.ok) {
+      const html = await htmlResp.text().catch(() => '');
+      const page = bgParseGameboostInertiaHtml(html);
+      if (page) {
+        await bgPersistGameboostMetaFromPage(page);
+        meta = await loadGameboostMeta();
+      }
+    }
+  } catch {}
+  return meta;
+}
+
+async function bgPollRecentGameboostOrders(forceSync = false) {
+  try {
+    const cookieData = await collectGameboostCookieData();
+    if (!cookieData.cookieString || !cookieData.hasNonAnalyticsCookie) {
+      return { ok: false, ordersFound: 0, error: 'Sign in on partner.gameboost.com first.' };
+    }
+    const perPage = forceSync ? 50 : 20;
+    const res = await bgGameboostInertiaGet(
+      `/top-ups/orders?page=1&per_page=${perPage}&sort=-sold_at`,
+      'dashboard/currencies/orders/index/page',
+      'currencyOrders,exchange_rates'
+    );
+    if (!res.ok) {
+      return { ok: false, ordersFound: 0, error: res.error };
+    }
+    const orders = Array.isArray(res.page?.props?.currencyOrders?.data)
+      ? res.page.props.currencyOrders.data
+      : [];
+    const meta = await loadGameboostMeta();
+    const rateRaw = Number(res.page?.props?.exchange_rates?.eur_to_usd);
+    const rate = Number.isFinite(rateRaw) && rateRaw > 0 ? rateRaw : meta.eurToUsdRate ?? null;
+    if (orders.length > 0) {
+      await processGameboostOrdersPayload(orders, null, forceSync, rate);
+    }
+    return { ok: true, ordersFound: orders.length, orders, eurToUsdRate: rate };
+  } catch (err) {
+    return { ok: false, ordersFound: 0, error: err?.message || 'Background GameBoost poll failed.' };
+  }
+}
+
+async function pollRecentGameboostOrdersWithFallback() {
+  const tabs = await getCandidateGameboostTabs();
+  for (const tab of tabs) {
+    if (tab?.id === undefined) continue;
+    try {
+      const res = await chrome.tabs.sendMessage(tab.id, {
+        type: 'GAMEBOOST_POLL_RECENT_ORDERS',
+        requestId: crypto.randomUUID()
+      });
+      if (res?.ok) return res;
+    } catch {}
+  }
+  return await bgPollRecentGameboostOrders(false);
+}
+
+async function bgExtractGameboostOrderContext(rawOrderId, opts = {}) {
+  const cleanId = String(rawOrderId || '').replace(/^gb:/i, '').replace(/^#/, '').trim();
+  if (!cleanId) return { error: 'Missing GameBoost order ID.' };
+
+  const res = await bgGameboostInertiaGet(`/currencies/orders/${encodeURIComponent(cleanId)}`);
+  const order = res.page?.props?.currencyOrder;
+  if (!res.ok || !order) {
+    return { error: res.error || 'Could not load GameBoost order detail.' };
+  }
+
+  let meta = await loadGameboostMeta();
+  if (!bgIsTalkjsTokenValid(meta)) {
+    meta = await bgRefreshGameboostMetaIfNeeded();
+  }
+
+  const buyerUsername = String(order.buyer?.username || opts.buyerUsernameHint || '').trim() || cleanId;
+  const buyerExternalId = order.buyer?.id !== undefined && order.buyer?.id !== null ? String(order.buyer.id).trim() : null;
+  const conversationId =
+    order.conversation_id !== undefined && order.conversation_id !== null
+      ? String(order.conversation_id).trim()
+      : opts.chatId
+        ? String(opts.chatId).trim()
+        : null;
+
+  const credEntries = order.credentials && typeof order.credentials === 'object'
+    ? Object.entries(order.credentials).map(([key, val]) => ({ key, val }))
+    : [];
+  const parsedCreds = bgParseMarketplaceCredentials(credEntries, []);
+
+  let chatCombos = [];
+  let seenMessageIds = [];
+  const sellerChatUid = meta.sellerChatUid ? String(meta.sellerChatUid).trim() : '';
+  const sellerUsername = meta.sellerUsername ? String(meta.sellerUsername).trim() : '';
+  const ignoredTokens = [buyerUsername, sellerUsername, sellerChatUid];
+
+  if (bgIsTalkjsTokenValid(meta) && conversationId) {
+    let rpc = null;
+    try {
+      rpc = await bgOpenGameboostTalkjsRpc(meta.talkjsToken, sellerChatUid, 10000);
+      const histRes = await rpc.request(
+        'GET',
+        `/me/conversations/${encodeURIComponent(conversationId)}/messages`,
+        { limit: 40 }
+      );
+      const rawList = Array.isArray(histRes.data?.data)
+        ? histRes.data.data
+        : Array.isArray(histRes.data?.messages)
+          ? histRes.data.messages
+          : [];
+      const extracted = bgExtractTalkjsChatCreds(
+        rawList,
+        sellerChatUid,
+        conversationId,
+        ignoredTokens,
+        parsedCreds,
+        { isU7buy: false }
+      );
+      chatCombos = extracted.chatCombos;
+      seenMessageIds = extracted.seenMessageIds;
+    } catch {} finally {
+      rpc?.close();
+    }
+  }
+
+  const rateRaw = Number(res.page?.props?.exchange_rates?.eur_to_usd);
+  const eurToUsdRate = Number.isFinite(rateRaw) && rateRaw > 0 ? rateRaw : meta.eurToUsdRate ?? null;
+
+  return {
+    platform: 'gameboost',
+    buyerUsername,
+    buyerExternalId,
+    chatId: conversationId,
+    dealId: `gb:${cleanId}`,
+    checkoutCombos: parsedCreds.checkoutCombos,
+    chatCombos,
+    extraEmails: parsedCreds.extraEmails,
+    extraPasswords: parsedCreds.extraPasswords,
+    invalidLogins: parsedCreds.invalidLogins,
+    seenMessageIds,
+    orderForWebhook: order,
+    eurToUsdRate
+  };
 }
 
 async function handleGameboostSyncOrder(orderId) {

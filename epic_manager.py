@@ -290,11 +290,17 @@ SESSION_EXPIRED_ERROR_RE = re.compile(
 )
 
 TRANSIENT_EPIC_ERROR_RE = re.compile(
-    r"service\s+is\s+temporarily\s+unavailable|temporarily\s+unavailable|try\s+back\s+later|try\s+again\s+later|"
-    r"timed\s+out|request\s+timeout|time-out|something\s+went\s+wrong|unexpected\s+error|network\s+error|"
-    r"connection\s+error|failed\s+to\s+fetch|too\s+many\s+requests|rate\s+limit|internal\s+server\s+error|"
-    r"bad\s+gateway|gateway\s+timeout|service\s+unavailable|\b50[234]\b|"
-    r"сервис\s+временно\s+недоступен|временно\s+недоступ|повторите\s+попытку\s+позже|попробуйте\s+позже|"
+    r"(?:epic\s+games\s+)?services?\s+(?:are\s+|is\s+)?(?:currently\s+|temporarily\s+)?unavailable|"
+    r"temporarily\s+unavailable|currently\s+unavailable|service\s+unavailable|service\s+disruption|"
+    r"try\s+back\s+later|try\s+again\s+later|please\s+try\s+again\s+later|"
+    r"timed\s+out|request\s+timeout|time-out|something\s+went\s+wrong|unexpected\s+error|"
+    r"(?:an?\s+)?error\s+(?:has\s+)?occurred|unable\s+to\s+(?:process|complete)|server\s+error|"
+    r"network\s+error|connection\s+error|failed\s+to\s+fetch|too\s+many\s+requests|rate\s+limit|"
+    r"internal\s+server\s+error|bad\s+gateway|gateway\s+timeout|temporarily\s+down|\b50[234]\b|"
+    r"(?:сервисы?|служб[аы])\s+(?:epic\s+games\s+)?(?:временно\s+|сейчас\s+)?недоступн|"
+    r"сервис\s+(?:epic\s+games\s+)?(?:временно\s+|сейчас\s+)?недоступен|сейчас\s+недоступн|"
+    r"повторите\s+попытку\s+позже|попробуйте\s+позже|не\s+удалось\s+(?:обработать|выполнить)|"
+    r"невозможно\s+обработать|произошла\s+ошибка|ошибка\s+сервера|"
     r"время\s+ожидания\s+истекло|превышено\s+время\s+ожидания|что-то\s+пошло\s+не\s+так|"
     r"произошла\s+непредвиденная\s+ошибка|ошибка\s+сети|слишком\s+много\s+запросов",
     re.IGNORECASE,
@@ -1936,11 +1942,28 @@ const resendCountdownMatch = bodyLower.match(/(?:resend(?:\s+(?:security\s+)?(?:
 const resendCountdownSec = resendCountdownMatch ? parseInt(resendCountdownMatch[1], 10) : null;
 const combinedErrText = (errorText + ' ' + bodyLower).trim();
 const isSessionExpiredError = /sign-in\s+session\s+has\s+expired|session\s+has\s+expired|session\s+expired|please\s+sign\s+in\s+again|сеанс\s+входа\s+ист[её]к|сессия\s+истекла|войдите\s+снова|войдите\s+повторно/i.test(combinedErrText);
-const isTransientError = /service\s+is\s+temporarily\s+unavailable|temporarily\s+unavailable|try\s+back\s+later|try\s+again\s+later|timed\s+out|request\s+timeout|time-out|something\s+went\s+wrong|unexpected\s+error|network\s+error|connection\s+error|failed\s+to\s+fetch|too\s+many\s+requests|rate\s+limit|internal\s+server\s+error|bad\s+gateway|gateway\s+timeout|service\s+unavailable|сервис\s+временно\s+недоступен|временно\s+недоступ|повторите\s+попытку\s+позже|попробуйте\s+позже|время\s+ожидания\s+истекло|превышено\s+время\s+ожидания|что-то\s+пошло\s+не\s+так|произошла\s+непредвиденная\s+ошибка|ошибка\s+сети|слишком\s+много\s+запросов/i.test(combinedErrText) || /\b50[234]\b/.test(errorText);
+const isTransientError = /(?:epic\s+games\s+)?services?\s+(?:are\s+|is\s+)?(?:currently\s+|temporarily\s+)?unavailable|temporarily\s+unavailable|currently\s+unavailable|service\s+unavailable|service\s+disruption|try\s+back\s+later|try\s+again\s+later|please\s+try\s+again\s+later|timed\s+out|request\s+timeout|time-out|something\s+went\s+wrong|unexpected\s+error|(?:an?\s+)?error\s+(?:has\s+)?occurred|unable\s+to\s+(?:process|complete)|server\s+error|network\s+error|connection\s+error|failed\s+to\s+fetch|too\s+many\s+requests|rate\s+limit|internal\s+server\s+error|bad\s+gateway|gateway\s+timeout|temporarily\s+down|(?:сервисы?|служб[аы])\s+(?:epic\s+games\s+)?(?:временно\s+|сейчас\s+)?недоступн|сервис\s+(?:epic\s+games\s+)?(?:временно\s+|сейчас\s+)?недоступен|сейчас\s+недоступн|повторите\s+попытку\s+позже|попробуйте\s+позже|не\s+удалось\s+(?:обработать|выполнить)|невозможно\s+обработать|произошла\s+ошибка|ошибка\s+сервера|время\s+ожидания\s+истекло|превышено\s+время\s+ожидания|что-то\s+пошло\s+не\s+так|произошла\s+непредвиденная\s+ошибка|ошибка\s+сети|слишком\s+много\s+запросов/i.test(combinedErrText) || /\b50[234]\b/.test(errorText);
 const hasInvalidCodeError = !isSessionExpiredError && !isTransientError && Boolean(
   /(?:security\s+code|verification\s+code|\bcode\b|код(?:\s+безопасности|\s+подтверждения)?).{0,45}(?:invalid|expired|incorrect|wrong|not\s+valid|неверн|истек|устарев|недействител)|(?:invalid|expired|incorrect|wrong|неверн|истек|устарев|недействител).{0,30}(?:security\s+code|verification\s+code|\bcode\b|код)/i.test(bodyLower) ||
   /invalid|expired|incorrect|неверн|истек|устарев/i.test(errorText.toLowerCase())
 );
+
+const backExactRe = /^(?:back|go back|previous|назад|вернуться)$/i;
+const backSoftRe = /\b(?:back|go back)\b|назад|вернуться/i;
+const backAttrRe = /(?:^|[-_])back(?:[-_]|$)|back[-_]?btn|btn[-_]?back|go[-_]?back/i;
+const hasBackButton = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex]')).some(el => {
+  if (!isVisible(el, 8, 8, true) || isInteractiveDisabled(el)) return false;
+  const t = (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+  const meta = [
+    el.id || '',
+    typeof el.getAttribute === 'function' ? (el.getAttribute('data-testid') || '') : '',
+    typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || '') : '',
+    typeof el.getAttribute === 'function' ? (el.getAttribute('title') || '') : '',
+  ].join(' ');
+  if (/try back later|feedback|callback|background|fallback/i.test(t + ' ' + meta)) return false;
+  if (t.length > 40) return false;
+  return backExactRe.test(t) || (t.length > 0 && backSoftRe.test(t)) || backAttrRe.test(meta);
+});
 
 const hasMfaSetupCopy = /protect your account|set up two-factor authentication|set up email 2fa|set up other 2fa|защитите свою уч[её]тную запись|защита уч[её]тной записи|настройте двухфакторн/i.test(bodyLower);
 const hasConfirm2faMethodsCopy = /confirm your two-factor authentication methods|we recommend setting up at least 2 authentication methods|update authentication methods|подтвердите.*двухфакторн|рекомендуем настроить.*2.*способ|обновить способы аутентификации/i.test(bodyLower);
@@ -2046,6 +2069,63 @@ const hasAppPushMfa = Boolean(
   )
 );
 const isMfaPrompt = !anyVisiblePasswordInput && (hasReadyOtpInput || hasAppPushMfa);
+const isLoggedOutOfId = /epicgames\.com/i.test(lowerHref) &&
+  !/\/id\/login\b|\/id\/register\b|\/id\/reset-password\b|\/id\/logout\b|\/id\/link\b|\/activate\b/i.test(lowerHref) &&
+  !hasMfaSetupCopy &&
+  !hasConfirm2faMethodsCopy &&
+  !hasLinkConsoleCopy &&
+  !hasContactInfoCopy;
+
+const hasStrictProfileCopy = /choose\s+(?:an?\s+)?account|select\s+(?:an?\s+)?account|pick\s+(?:an?\s+)?account|saved\s+account|continue\s+as|sign\s+in\s+as|выберите\s+(?:уч[её]тную\s+запись|аккаунт)|продолжить\s+как|войти\s+как/i.test(bodyLower);
+const hasProfileCopy = hasStrictProfileCopy || /use\s+another\s+account|sign\s+in\s+to\s+another\s+account|other\s+accounts?|другой\s+аккаунт/i.test(bodyLower);
+const profileHardExcludeRe = /use\s+another|another\s+account|different\s+account|add\s+account|sign\s+in\s+with|continue\s+with|google|apple|facebook|xbox|playstation|\bpsn\b|nintendo|steam|privacy|terms|create\s+account|sign\s+up|\bback\b|go\s+back|назад|вернуться|resend|try\s+another\s+way|trouble\s+signing|другой\s+аккаунт|добавить\s+аккаунт/i;
+const profileControlOnlyRe = /^(?:remove|delete|forget|forgot|continue|sign\s+in|log\s+in|next|confirm|maybe\s+later|done\s+linking|cancel|close|удалить|забыть|продолжить|войти|далее|подтвердить|готово|отмена|закрыть)$/i;
+const profileMetaExcludeRe = /remove|delete|forget|close|dismiss|another[-_]?account|add[-_]?account|social|back[-_]?btn|btn[-_]?back|privacy|terms/i;
+const profileEmailRe = /[a-z0-9*._%+\-]+@[a-z0-9*.\-]+\.[a-z*]{2,}/i;
+const profileCardMetaRe = /account[-_]?card|profile[-_]?card|saved[-_]?account|user[-_]?card|recent[-_]?account|account[-_]?item|account[-_]?tile|select[-_]?account/i;
+const profileCardEligible = Boolean(
+  !hasCaptcha &&
+  !isActivatePage &&
+  !isRegisterOrCreate &&
+  !isMfaSetupPrompt &&
+  !isConfirm2faMethodsPrompt &&
+  !isLinkConsolePrompt &&
+  !isContactInfoPrompt &&
+  !hasEmailChoice &&
+  !isMfaPrompt &&
+  !emailInput &&
+  !anyVisiblePasswordInput &&
+  !hasSignInWithEpic &&
+  !isLoggedOutOfId &&
+  !isTransientError &&
+  !isSessionExpiredError &&
+  /\/id\//i.test(lowerHref) &&
+  !(hasInboxCue || hasAppMfaCue || hasSmsMfaCue || hasTryAnotherWay)
+);
+const findProfilePickerEl = profileCardEligible
+  ? (Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex]')).find(el => {
+      if (!isVisible(el, 90, 34, true) || isInteractiveDisabled(el)) return false;
+      const t = (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+      const meta = [
+        el.id || '',
+        typeof el.getAttribute === 'function' ? (el.getAttribute('data-testid') || '') : '',
+        typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || '') : '',
+        typeof el.getAttribute === 'function' ? (el.getAttribute('title') || '') : '',
+        String(el.className || ''),
+      ].join(' ');
+      if (!t || t.length > 180) return false;
+      if (profileMetaExcludeRe.test(meta) || profileHardExcludeRe.test(t) || profileControlOnlyRe.test(t)) return false;
+      const hasEmail = profileEmailRe.test(t);
+      const hasCardMeta = profileCardMetaRe.test(meta);
+      const hasAvatar = typeof el.querySelector === 'function' && Boolean(el.querySelector('img, [class*="avatar" i], [data-testid*="avatar" i]'));
+      const hasContinueAs = /\bcontinue\s+as\b|\bsign\s+in\s+as\b|продолжить\s+как|войти\s+как/i.test(t);
+      const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+      const hasWideCard = hasStrictProfileCopy && r && r.width >= 140 && r.height >= 42;
+      return hasEmail || hasCardMeta || hasWideCard || (hasProfileCopy && (hasAvatar || hasContinueAs));
+    }) || null)
+  : null;
+const hasProfilePicker = Boolean(findProfilePickerEl);
+
 const isLoadingTransition = Boolean(
   !hasCaptcha &&
   !isActivatePage &&
@@ -2056,6 +2136,9 @@ const isLoadingTransition = Boolean(
   !isContactInfoPrompt &&
   !hasEmailChoice &&
   !isMfaPrompt &&
+  !hasProfilePicker &&
+  !isTransientError &&
+  !isSessionExpiredError &&
   (
     (anyVisiblePasswordInput && !passwordInput) ||
     (/\/id\/login\/mfa\b/i.test(lowerHref) && !hasReadyOtpInput && !hasAppPushMfa) ||
@@ -2063,12 +2146,6 @@ const isLoadingTransition = Boolean(
     ((hasConfirm2faMethodsCopy || hasLinkConsoleCopy || hasMfaSetupCopy || hasContactInfoCopy) && /epicgames\.com/i.test(lowerHref))
   )
 );
-const isLoggedOutOfId = /epicgames\.com/i.test(lowerHref) &&
-  !/\/id\/login\b|\/id\/register\b|\/id\/reset-password\b|\/id\/logout\b|\/id\/link\b|\/activate\b/i.test(lowerHref) &&
-  !hasMfaSetupCopy &&
-  !hasConfirm2faMethodsCopy &&
-  !hasLinkConsoleCopy &&
-  !hasContactInfoCopy;
 
 let kind = 'UNKNOWN';
 if (hasCaptcha) kind = 'CAPTCHA';
@@ -2084,6 +2161,7 @@ else if (isLoadingTransition) kind = 'LOADING';
 else if (emailInput && passwordInput) kind = 'COMBINED_LOGIN';
 else if (emailInput) kind = 'EMAIL_INPUT';
 else if (passwordInput) kind = 'PASSWORD_INPUT';
+else if (hasProfilePicker) kind = 'PROFILE_PICKER';
 else if (hasSignInWithEpic) kind = 'PROVIDER_CHOOSER';
 else if (isLoggedOutOfId && bodyTextRaw.length > 20) kind = 'LOGGED_IN';
 
@@ -2098,6 +2176,8 @@ return {
   hasDoneLinking,
   hasConfirmContactBtn,
   hasResendCode,
+  hasBackButton,
+  hasProfilePicker,
   resendCountdownSec,
   hasInvalidCodeError,
   isTransientError,
@@ -2113,6 +2193,7 @@ return {
   buttonTexts: buttonTexts.slice(0, 20),
   viewportCollapsed: window.innerWidth < 300 || window.innerHeight < 300,
   documentHidden: Boolean(document.hidden),
+  readyState: document.readyState || '',
 };
 """
 
@@ -3934,6 +4015,7 @@ class EpicManagerApp:
             session["email_wave_attempts"] = 0
             session["consecutive_required_errors"] = 0
             session["otp_fill_failures"] = 0
+            self._reset_transient_retries(session)
             if em or pw:
                 session["notified_wrong_email"] = False
                 session["notified_wrong_password"] = False
@@ -3963,6 +4045,7 @@ class EpicManagerApp:
             session["email_wave_attempts"] = 0
             session["consecutive_required_errors"] = 0
             session["otp_fill_failures"] = 0
+            self._reset_transient_retries(session)
             self._update_flat_button(
                 session["pause_btn"],
                 text="Pause",
@@ -3985,6 +4068,7 @@ class EpicManagerApp:
             session["pending_2fa_resend"] = True
             session["auto_paused"] = False
             session["auto_slept_state"] = None
+            self._reset_transient_retries(session)
             self._update_flat_button(
                 session["pause_btn"],
                 text="Pause",
@@ -5030,12 +5114,16 @@ class EpicManagerApp:
                 with target["input_lock"]:
                     target["pending_2fa_code"] = code
                     target["pending_2fa_resend"] = False
+                target["transient_2fa_retries"] = 0
+                target["transient_page_retries"] = 0
                 handled_kind = "2fa"
             elif is_2fa_resend_request(text):
                 since_last = time.time() - float(target.get("last_2fa_resend_at") or 0.0)
                 if since_last >= RESEND_2FA_MIN_COOLDOWN_SEC and not target.get("pending_2fa_resend"):
                     with target["input_lock"]:
                         target["pending_2fa_resend"] = True
+                    target["transient_2fa_retries"] = 0
+                    target["transient_page_retries"] = 0
                     handled_kind = "2fa_resend"
                     self._log_diag(
                         f"[CHAT] buyer={target.get('buyer_username')} requested 2FA resend"
@@ -5602,6 +5690,32 @@ class EpicManagerApp:
         )
         return "exhausted"
 
+    @staticmethod
+    def _reset_transient_retries(session):
+        if not session:
+            return
+        session["transient_pw_retries"] = 0
+        session["transient_email_retries"] = 0
+        session["transient_2fa_retries"] = 0
+        session["transient_page_retries"] = 0
+        session["transient_resend_retries"] = 0
+
+    def _prepare_reauth_from_recovery(self, session):
+        last_combo = session.get("last_tried_combo")
+        q = session.get("cred_queue")
+        was_marked = False
+        if isinstance(last_combo, tuple) and len(last_combo) == 2 and q is not None:
+            key = (str(last_combo[0] or "").strip().lower(), str(last_combo[1] or "").strip())
+            with q.lock:
+                was_marked = key in q.tried_combos
+            q.unmark_combo_tried(last_combo[0], last_combo[1])
+        if was_marked:
+            pw_wave_cur = int(session.get("pw_wave_attempts") or 0)
+            if pw_wave_cur > 0:
+                session["pw_wave_attempts"] = pw_wave_cur - 1
+        session["email_wave_attempts"] = 0
+        session["notified_2fa"] = False
+
     def _wait_while_captcha(self, session, prev_state):
         buyer_key = session["buyer_key"]
         self.set_session_status(buyer_key, "NEEDS_CAPTCHA")
@@ -5695,11 +5809,15 @@ class EpicManagerApp:
 
                 # Wait up to 4.5s per attempt for chooser screen or direct email prompt
                 deadline = time.time() + 4.5
-                while time.time() < deadline and self._session_alive(buyer_key):
+                polls = 0
+                while time.time() < deadline and polls < 22 and self._session_alive(buyer_key):
+                    polls += 1
                     st = self._detect_state_safe(session)
                     if st.get("kind") == "CAPTCHA":
                         st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
                     landed_kind = st.get("kind")
+                    if self._is_state_transient_error(st):
+                        return False
                     if landed_kind == "MFA_PROMPT" and st.get("mfaChannel") == "email":
                         self._log_diag(
                             f"[2FA_SWITCH] buyer={session.get('buyer_username')} landed=MFA_PROMPT(email)"
@@ -5760,12 +5878,19 @@ class EpicManagerApp:
 
         last_st = cur_st
         deadline = time.time() + 8.0
-        while time.time() < deadline and self._session_alive(buyer_key):
+        polls = 0
+        while time.time() < deadline and polls < 35 and self._session_alive(buyer_key):
+            polls += 1
             st = self._detect_state_safe(session)
             last_st = st
             if st.get("kind") == "CAPTCHA":
                 st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
                 last_st = st
+            if self._is_state_transient_error(st):
+                self._log_diag(
+                    f"[2FA_SWITCH] buyer={session.get('buyer_username')} switched=False transient_error"
+                )
+                return False
             if st.get("kind") == "MFA_PROMPT" and st.get("mfaChannel") == "email":
                 self._log_diag(
                     f"[2FA_SWITCH] buyer={session.get('buyer_username')} switched=True mfa=email"
@@ -5935,81 +6060,542 @@ class EpicManagerApp:
         except Exception:
             pass
 
-    def _try_resend_2fa_code(self, session, wait_cooldown_sec=35.0):
-        buyer_key = session["buyer_key"]
+    @staticmethod
+    def _build_back_button_click_js():
+        """Return JS expression locating the clickable Back button on Epic's login/MFA pages."""
+        return (
+            "(() => {\n"
+            + SHARED_VISIBILITY_JS
+            + r"""
+          const exactRe = /^(?:back|go back|previous|назад|вернуться)$/i;
+          const softRe = /\b(?:back|go back)\b|назад|вернуться/i;
+          const attrRe = /(?:^|[-_])back(?:[-_]|$)|back[-_]?btn|btn[-_]?back|go[-_]?back/i;
+          const norm = (el) => (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+          const getMeta = (el) => [
+            el.id || '',
+            typeof el.getAttribute === 'function' ? (el.getAttribute('data-testid') || '') : '',
+            typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || '') : '',
+            typeof el.getAttribute === 'function' ? (el.getAttribute('title') || '') : '',
+          ].join(' ');
+          const isDisabled = (el) => {
+            if (!el) return true;
+            if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
+            const p = typeof el.closest === 'function' ? el.closest('button, a, [role="button"]') : null;
+            return Boolean(p && (p.disabled || (typeof p.getAttribute === 'function' && p.getAttribute('aria-disabled') === 'true')));
+          };
+          const matches = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex]'))
+            .filter(el => isVisible(el, 8, 8, true) && !isDisabled(el))
+            .filter(el => {
+              const t = norm(el);
+              const meta = getMeta(el);
+              if (/try back later|feedback|callback|background|fallback/i.test(t + ' ' + meta)) return false;
+              if (t.length > 40) return false;
+              return exactRe.test(t) || (t.length > 0 && softRe.test(t)) || attrRe.test(meta);
+            });
+          if (!matches.length) return null;
+          matches.sort((a, b) => {
+            const aExact = exactRe.test(norm(a)) ? 0 : 1;
+            const bExact = exactRe.test(norm(b)) ? 0 : 1;
+            if (aExact !== bExact) return aExact - bExact;
+            const aAttr = attrRe.test(getMeta(a)) ? 0 : 1;
+            const bAttr = attrRe.test(getMeta(b)) ? 0 : 1;
+            if (aAttr !== bAttr) return aAttr - bAttr;
+            const aTop = typeof a.getBoundingClientRect === 'function' ? a.getBoundingClientRect().top : 0;
+            const bTop = typeof b.getBoundingClientRect === 'function' ? b.getBoundingClientRect().top : 0;
+            return aTop - bTop;
+          });
+          return matches[0];
+        })()
+        """
+        ).strip()
+
+    @staticmethod
+    def _build_profile_picker_click_js(preferred_email=""):
+        """Return JS expression locating the clickable saved profile card on Epic's account picker."""
+        pref_literal = json.dumps(str(preferred_email or "").strip().lower())
+        body = (
+            "(() => {\n"
+            + SHARED_VISIBILITY_JS
+            + f"\nconst preferred = {pref_literal};\n"
+            + r"""
+          let prefLocalPrefix = '';
+          let prefDomain = '';
+          if (preferred && preferred.includes('@')) {
+            const parts = preferred.split('@');
+            prefLocalPrefix = parts[0].slice(0, 1);
+            prefDomain = parts.slice(1).join('@');
+          }
+          const norm = (el) => (el.innerText || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '').replace(/\s+/g, ' ').trim();
+          const getMeta = (el) => [
+            el.id || '',
+            typeof el.getAttribute === 'function' ? (el.getAttribute('data-testid') || '') : '',
+            typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || '') : '',
+            typeof el.getAttribute === 'function' ? (el.getAttribute('title') || '') : '',
+            String(el.className || ''),
+          ].join(' ');
+          const isDisabled = (el) => {
+            if (!el) return true;
+            if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return true;
+            const p = typeof el.closest === 'function' ? el.closest('button, a, [role="button"]') : null;
+            return Boolean(p && (p.disabled || (typeof p.getAttribute === 'function' && p.getAttribute('aria-disabled') === 'true')));
+          };
+          const bodyLower = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          const hasStrictProfileCopy = /choose\s+(?:an?\s+)?account|select\s+(?:an?\s+)?account|pick\s+(?:an?\s+)?account|saved\s+account|continue\s+as|sign\s+in\s+as|выберите\s+(?:уч[её]тную\s+запись|аккаунт)|продолжить\s+как|войти\s+как/i.test(bodyLower);
+          const hasProfileCopy = hasStrictProfileCopy || /use\s+another\s+account|sign\s+in\s+to\s+another\s+account|other\s+accounts?|другой\s+аккаунт/i.test(bodyLower);
+          const hardExcludeRe = /use\s+another|another\s+account|different\s+account|add\s+account|sign\s+in\s+with|continue\s+with|google|apple|facebook|xbox|playstation|\bpsn\b|nintendo|steam|privacy|terms|create\s+account|sign\s+up|\bback\b|go\s+back|назад|вернуться|resend|try\s+another\s+way|trouble\s+signing|другой\s+аккаунт|добавить\s+аккаунт/i;
+          const controlOnlyRe = /^(?:remove|delete|forget|forgot|continue|sign\s+in|log\s+in|next|confirm|maybe\s+later|done\s+linking|cancel|close|удалить|забыть|продолжить|войти|далее|подтвердить|готово|отмена|закрыть)$/i;
+          const metaExcludeRe = /remove|delete|forget|close|dismiss|another[-_]?account|add[-_]?account|social|back[-_]?btn|btn[-_]?back|privacy|terms/i;
+          const emailRe = /[a-z0-9*._%+\-]+@[a-z0-9*.\-]+\.[a-z*]{2,}/i;
+          const cardMetaRe = /account[-_]?card|profile[-_]?card|saved[-_]?account|user[-_]?card|recent[-_]?account|account[-_]?item|account[-_]?tile|select[-_]?account/i;
+
+          const candidates = Array.from(document.querySelectorAll('button, a, [role="button"], [tabindex]'))
+            .filter(el => isVisible(el, 90, 34, true) && !isDisabled(el))
+            .map(el => ({ el, txt: norm(el), meta: getMeta(el) }))
+            .filter(item => {
+              const t = item.txt;
+              const meta = item.meta;
+              if (!t || t.length > 180) return false;
+              if (metaExcludeRe.test(meta) || hardExcludeRe.test(t) || controlOnlyRe.test(t)) return false;
+              const hasEmail = emailRe.test(t);
+              const hasCardMeta = cardMetaRe.test(meta);
+              const hasAvatar = typeof item.el.querySelector === 'function' && Boolean(item.el.querySelector('img, [class*="avatar" i], [data-testid*="avatar" i]'));
+              const hasContinueAs = /\bcontinue\s+as\b|\bsign\s+in\s+as\b|продолжить\s+как|войти\s+как/i.test(t);
+              const r = typeof item.el.getBoundingClientRect === 'function' ? item.el.getBoundingClientRect() : null;
+              const hasWideCard = hasStrictProfileCopy && r && r.width >= 140 && r.height >= 42;
+              return hasEmail || hasCardMeta || hasWideCard || (hasProfileCopy && (hasAvatar || hasContinueAs));
+            });
+
+          if (!candidates.length) return null;
+          const matchScore = (item) => {
+            const low = item.txt.toLowerCase();
+            if (preferred && low.includes(preferred)) return 0;
+            if (prefDomain && low.includes('@' + prefDomain) && (!prefLocalPrefix || low.includes(prefLocalPrefix))) return 1;
+            if (emailRe.test(item.txt)) return 2;
+            if (cardMetaRe.test(item.meta)) return 3;
+            return 4;
+          };
+          candidates.sort((a, b) => {
+            const sa = matchScore(a);
+            const sb = matchScore(b);
+            if (sa !== sb) return sa - sb;
+            const aHasChild = candidates.some(o => o.el !== a.el && typeof a.el.contains === 'function' && a.el.contains(o.el)) ? 1 : 0;
+            const bHasChild = candidates.some(o => o.el !== b.el && typeof b.el.contains === 'function' && b.el.contains(o.el)) ? 1 : 0;
+            if (aHasChild !== bHasChild) return aHasChild - bHasChild;
+            return a.txt.length - b.txt.length;
+          });
+          return candidates[0].el;
+        })()
+        """
+        )
+        return body.strip()
+
+    def _click_epic_back_button(self, session):
+        cdp = session.get("cdp")
+        if not cdp:
+            return None
+        back_js = self._build_back_button_click_js()
+        for attempt in range(2):
+            clicked = False
+            try:
+                clicked = bool(cdp.click_by_js(back_js))
+            except Exception:
+                clicked = False
+            if clicked:
+                self._log_diag(f"[RECOVERY] buyer={session.get('buyer_username')} back_clicked=dom")
+                return "dom"
+            if attempt == 0:
+                time.sleep(0.35)
+        try:
+            hist_len = cdp.eval_js("return window.history ? window.history.length : 0;")
+            if isinstance(hist_len, int) and hist_len > 1:
+                cdp.eval_js("window.history.back(); return true;")
+                self._log_diag(f"[RECOVERY] buyer={session.get('buyer_username')} back_clicked=history")
+                return "history"
+        except Exception:
+            pass
+        self._log_diag(f"[RECOVERY] buyer={session.get('buyer_username')} back_clicked=none")
+        return None
+
+    def _reload_epic_page(self, session):
         cdp = session.get("cdp")
         if not cdp:
             return False
-
-        self.set_session_status(buyer_key, "RESENDING_2FA", "Clicking Resend Code…")
-        self._clear_2fa_inputs(cdp)
-
-        started_at = time.time()
-        deadline = started_at + max(1.0, float(wait_cooldown_sec))
-        last_seen_countdown = None
-        saw_resend_ui = False
-
-        while time.time() < deadline and self._session_alive(buyer_key):
-            if session.get("auto_paused"):
+        try:
+            cdp.call("Page.reload", {"ignoreCache": False})
+            return True
+        except Exception:
+            try:
+                cdp.navigate("https://www.epicgames.com/id/login")
+                return True
+            except Exception:
                 return False
-            with session["input_lock"]:
-                if session.get("pending_2fa_code"):
-                    return False
 
+    def _click_profile_picker(self, session):
+        cdp = session.get("cdp")
+        if not cdp:
+            return False
+        q = session.get("cred_queue")
+        pref_email = session.get("current_email") or (q.get_next_email() if q else "") or ""
+        profile_js = self._build_profile_picker_click_js(pref_email)
+        clicked = False
+        for attempt in range(2):
+            try:
+                clicked = bool(cdp.click_by_js(profile_js))
+            except Exception:
+                clicked = False
+            if clicked:
+                break
+            if attempt == 0:
+                time.sleep(0.3)
+        self._log_diag(
+            f"[RECOVERY] buyer={session.get('buyer_username')} profile_clicked={clicked} pref={pref_email}"
+        )
+        return clicked
+
+    def _wait_for_epic_settle(self, session, timeout_sec=7.0, min_wait_sec=0.45, target_kinds=None):
+        buyer_key = session["buyer_key"]
+        if min_wait_sec > 0:
+            time.sleep(min_wait_sec)
+        poll_interval = 0.35
+        max_polls = max(3, int(round(max(1.0, float(timeout_sec)) / poll_interval)) + 2)
+        deadline = time.time() + max(0.5, float(timeout_sec))
+        last_st = {"kind": "UNKNOWN", "url": ""}
+        for _ in range(max_polls):
+            if not self._session_alive(buyer_key) or session.get("auto_paused") or session.get("sleeping"):
+                break
+            if time.time() >= deadline:
+                break
             st = self._detect_state_safe(session)
+            last_st = st
             kind = st.get("kind")
             if kind == "CAPTCHA":
-                self._wait_while_captcha(session, "RESENDING_2FA")
-                continue
-            if kind in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
-                return False
-            if kind != "MFA_PROMPT":
-                return False
+                st = self._wait_while_captcha(session, session.get("state"))
+                last_st = st
+                kind = st.get("kind")
+            if self._is_state_transient_error(st) or self._is_state_session_expired(st):
+                return st
+            if target_kinds:
+                if kind in target_kinds:
+                    return st
+            elif kind not in ("LOADING", "UNKNOWN", None):
+                return st
+            time.sleep(poll_interval)
+        return last_st
 
-            if st.get("hasResendCode"):
-                saw_resend_ui = True
+    def _ensure_email_2fa_after_profile(self, session, initial_st=None):
+        buyer_key = session["buyer_key"]
+        cdp = session.get("cdp")
+        session["mfa_email_switch_attempted"] = False
+        session["mfa_email_unavailable"] = False
+        last_st = initial_st if isinstance(initial_st, dict) else {"kind": "UNKNOWN", "url": ""}
+
+        deadline = time.time() + 10.0
+        for poll_idx in range(25):
+            if not self._session_alive(buyer_key) or session.get("auto_paused"):
+                return "stopped", last_st
+            if time.time() >= deadline and poll_idx > 0:
+                break
+
+            if poll_idx == 0 and isinstance(initial_st, dict) and initial_st.get("kind") not in (None, "LOADING", "UNKNOWN"):
+                st = initial_st
+            else:
+                st = self._detect_state_safe(session)
+            last_st = st
+            kind = st.get("kind")
+
+            if kind == "CAPTCHA":
+                st = self._wait_while_captcha(session, "SWITCHING_2FA_EMAIL")
+                last_st = st
+                kind = st.get("kind")
+
+            if self._is_state_transient_error(st):
+                return "transient", st
+            if self._is_state_session_expired(st):
+                return "session_expired", st
+            if kind in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
+                self._reset_transient_retries(session)
+                return "logged_in", st
+
+            if kind == "MFA_METHOD_CHOOSER":
+                session["mfa_email_switch_attempted"] = True
+                switched = self._try_switch_2fa_to_email(session, initial_kind="MFA_METHOD_CHOOSER")
+                post_st = self._detect_state_safe(session)
+                if self._is_state_transient_error(post_st):
+                    return "transient", post_st
+                if switched or (post_st.get("kind") == "MFA_PROMPT" and post_st.get("mfaChannel") == "email"):
+                    self._clear_2fa_inputs(cdp)
+                    session["wait_started_at_ms"] = int(time.time() * 1000)
+                    session["last_2fa_resend_at"] = time.time()
+                    return "email_2fa", post_st
+                session["mfa_email_unavailable"] = True
+                return "mfa_unavailable", post_st
+
+            if kind == "MFA_PROMPT":
+                channel = st.get("mfaChannel")
+                if channel in ("app", "sms") or (st.get("hasAppPushMfa") and channel != "email"):
+                    if st.get("hasTryAnotherWay") and not session.get("mfa_email_switch_attempted"):
+                        session["mfa_email_switch_attempted"] = True
+                        switched = self._try_switch_2fa_to_email(session, initial_kind="MFA_PROMPT")
+                        post_st = self._detect_state_safe(session)
+                        if self._is_state_transient_error(post_st):
+                            return "transient", post_st
+                        if switched or (post_st.get("kind") == "MFA_PROMPT" and post_st.get("mfaChannel") == "email"):
+                            self._clear_2fa_inputs(cdp)
+                            session["wait_started_at_ms"] = int(time.time() * 1000)
+                            session["last_2fa_resend_at"] = time.time()
+                            return "email_2fa", post_st
+                    session["mfa_email_unavailable"] = True
+                    return "app_2fa", st
+
+                if st.get("hasReadyOtpInput"):
+                    self._clear_2fa_inputs(cdp)
+                    session["wait_started_at_ms"] = int(time.time() * 1000)
+                    session["last_2fa_resend_at"] = time.time()
+                    return "email_2fa", st
+
+            if kind in ("PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER"):
+                self._prepare_reauth_from_recovery(session)
+                return "reauth", st
+
+            if kind == "PROFILE_PICKER" and poll_idx in (2, 8):
+                self._click_profile_picker(session)
+
+            time.sleep(0.35)
+
+        return "unknown", last_st
+
+    def _recover_via_back_to_profile(self, session, refresh_after_back=False, context_label="2FA", retry_key=None, _allow_escalate=True):
+        """
+        Recover or resend 2FA code by going Back -> Profile -> Email 2FA -> Wait.
+        When refresh_after_back=True (e.g. 'Epic Games services unavailable'), refreshes after Back;
+        if refresh does not land on PROFILE_PICKER, presses Back again without refreshing and picks profile.
+        """
+        buyer_key = session["buyer_key"]
+        cdp = session.get("cdp")
+        if not cdp:
+            return "unknown"
+
+        attempt_num = 0
+        if refresh_after_back and retry_key:
+            attempt_num = int(session.get(retry_key) or 0) + 1
+            session[retry_key] = attempt_num
+            if attempt_num > 3:
+                session[retry_key] = 0
+                self._log_diag(
+                    f"[RECOVERY] buyer={session.get('buyer_username')} {context_label} back->refresh->profile exhausted"
+                )
+                return "exhausted"
+
+        session["mfa_email_switch_attempted"] = False
+        session["mfa_email_unavailable"] = False
+        session["auto_slept_state"] = None
+        self._clear_2fa_inputs(cdp)
+
+        settled_targets = (
+            ("PROFILE_PICKER", "MFA_METHOD_CHOOSER", "MFA_PROMPT", "PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER", "LOGGED_IN", "ACTIVATE_PAGE")
+            + POST_LOGIN_PROMPT_KINDS
+        )
+
+        if not refresh_after_back:
+            self.set_session_status(buyer_key, "RESENDING_2FA", "Pressing Back button…")
+            back_res = self._click_epic_back_button(session)
+            st_back = self._wait_for_epic_settle(
+                session, timeout_sec=6.0, min_wait_sec=0.45, target_kinds=settled_targets
+            )
+            self._log_diag(
+                f"[RECOVERY] buyer={session.get('buyer_username')} ctx={context_label} flow=back_to_profile back={back_res} landed={st_back.get('kind')}"
+            )
+            if st_back.get("kind") in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
+                self._reset_transient_retries(session)
+                return "logged_in"
+
+            if self._is_state_transient_error(st_back):
+                if _allow_escalate:
+                    return self._recover_via_back_to_profile(
+                        session,
+                        refresh_after_back=True,
+                        context_label=f"{context_label}_TRANSIENT",
+                        retry_key=retry_key or "transient_2fa_retries",
+                        _allow_escalate=False,
+                    )
+                return "retry_needed"
+
+            if st_back.get("kind") == "PROFILE_PICKER":
+                self.set_session_status(buyer_key, "RESENDING_2FA", "Pressing profile…")
+                self._click_profile_picker(session)
+                post_profile_targets = (
+                    ("MFA_METHOD_CHOOSER", "MFA_PROMPT", "PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER", "LOGGED_IN", "ACTIVATE_PAGE")
+                    + POST_LOGIN_PROMPT_KINDS
+                )
+                post_prof = self._wait_for_epic_settle(
+                    session, timeout_sec=8.0, min_wait_sec=0.45, target_kinds=post_profile_targets
+                )
+                if self._is_state_transient_error(post_prof):
+                    if _allow_escalate:
+                        return self._recover_via_back_to_profile(
+                            session,
+                            refresh_after_back=True,
+                            context_label=f"{context_label}_TRANSIENT",
+                            retry_key=retry_key or "transient_2fa_retries",
+                            _allow_escalate=False,
+                        )
+                    return "retry_needed"
+                outcome, _ = self._ensure_email_2fa_after_profile(session, initial_st=post_prof)
+                if outcome == "transient" and _allow_escalate:
+                    return self._recover_via_back_to_profile(
+                        session,
+                        refresh_after_back=True,
+                        context_label=f"{context_label}_TRANSIENT",
+                        retry_key=retry_key or "transient_2fa_retries",
+                        _allow_escalate=False,
+                    )
+                self._log_diag(
+                    f"[RECOVERY] buyer={session.get('buyer_username')} ctx={context_label} flow=back_to_profile outcome={outcome}"
+                )
+                return outcome
+
+            if back_res is None and st_back.get("kind") == "MFA_PROMPT" and st_back.get("hasResendCode"):
                 clicked = cdp.click_by_js(self._build_resend_2fa_click_js())
                 if clicked:
                     time.sleep(0.8)
-                    post_st = self._detect_state_safe(session)
-                    if post_st.get("kind") == "CAPTCHA":
-                        self._wait_while_captcha(session, "RESENDING_2FA")
-                    elif self._is_state_transient_error(post_st):
-                        action = self._handle_transient_epic_error(
-                            session, "RESEND_2FA", "transient_resend_retries"
-                        )
-                        if action in ("retry", "reloaded"):
-                            continue
-                        return False
-                    session["transient_resend_retries"] = 0
+                    session["wait_started_at_ms"] = int(time.time() * 1000)
                     session["last_2fa_resend_at"] = time.time()
-                    self._log_diag(
-                        f"[2FA_RESEND] buyer={session.get('buyer_username')} resent=True"
+                    return "email_2fa"
+
+            if st_back.get("kind") == "MFA_PROMPT" and st_back.get("hasInvalidCodeError"):
+                if st_back.get("hasResendCode"):
+                    clicked = cdp.click_by_js(self._build_resend_2fa_click_js())
+                    if clicked:
+                        time.sleep(0.8)
+                        session["wait_started_at_ms"] = int(time.time() * 1000)
+                        session["last_2fa_resend_at"] = time.time()
+                        return "email_2fa"
+                return "unknown"
+
+            if st_back.get("kind") in ("MFA_METHOD_CHOOSER", "MFA_PROMPT", "PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER"):
+                outcome, _ = self._ensure_email_2fa_after_profile(session, initial_st=st_back)
+                if outcome == "transient" and _allow_escalate:
+                    return self._recover_via_back_to_profile(
+                        session,
+                        refresh_after_back=True,
+                        context_label=f"{context_label}_TRANSIENT",
+                        retry_key=retry_key or "transient_2fa_retries",
+                        _allow_escalate=False,
                     )
-                    return True
-                time.sleep(0.5)
-                continue
+                return outcome
 
-            cd_sec = st.get("resendCountdownSec")
-            if cd_sec is not None:
-                saw_resend_ui = True
-                if cd_sec != last_seen_countdown:
-                    last_seen_countdown = cd_sec
-                    self.set_session_status(buyer_key, "RESENDING_2FA", f"Waiting {cd_sec}s cooldown")
-                time.sleep(0.6)
-                continue
+            return "unknown"
 
-            if not saw_resend_ui and (time.time() - started_at) >= 3.0:
-                self._log_diag(
-                    f"[2FA_RESEND] buyer={session.get('buyer_username')} unavailable"
-                )
-                return False
-            time.sleep(0.45)
-
-        self._log_diag(
-            f"[2FA_RESEND] buyer={session.get('buyer_username')} timed_out=True"
+        # Flow 2: transient error ("Epic Games services unavailable", etc.):
+        # Back -> Refresh -> Profile Picker (or if not Profile Picker -> Back without refresh -> Profile Picker) -> Email 2FA -> Wait
+        step_prefix = f" ({attempt_num}/3)" if attempt_num > 0 else ""
+        self.set_session_status(buyer_key, "RESENDING_2FA", f"Epic error — Back{step_prefix}…")
+        back_res1 = self._click_epic_back_button(session)
+        st_back1 = self._wait_for_epic_settle(
+            session, timeout_sec=4.0, min_wait_sec=0.45, target_kinds=settled_targets
         )
-        return False
+        if st_back1.get("kind") in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
+            self._reset_transient_retries(session)
+            return "logged_in"
+
+        self.set_session_status(buyer_key, "RESENDING_2FA", f"Epic error — refreshing{step_prefix}…")
+        self._reload_epic_page(session)
+        st_refresh = self._wait_for_epic_settle(
+            session, timeout_sec=8.0, min_wait_sec=0.6, target_kinds=settled_targets
+        )
+        self._log_diag(
+            f"[RECOVERY] buyer={session.get('buyer_username')} ctx={context_label}{step_prefix} back1={back_res1} refresh_landed={st_refresh.get('kind')}"
+        )
+        if st_refresh.get("kind") in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
+            self._reset_transient_retries(session)
+            return "logged_in"
+
+        if st_refresh.get("kind") == "PROFILE_PICKER":
+            self.set_session_status(buyer_key, "RESENDING_2FA", "Pressing profile…")
+            self._click_profile_picker(session)
+            post_profile_targets = (
+                ("MFA_METHOD_CHOOSER", "MFA_PROMPT", "PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER", "LOGGED_IN", "ACTIVATE_PAGE")
+                + POST_LOGIN_PROMPT_KINDS
+            )
+            post_prof = self._wait_for_epic_settle(
+                session, timeout_sec=8.0, min_wait_sec=0.45, target_kinds=post_profile_targets
+            )
+            if self._is_state_transient_error(post_prof):
+                session["wake_event"].wait(timeout=1.5)
+                session["wake_event"].clear()
+                return "retry_needed"
+            outcome, _ = self._ensure_email_2fa_after_profile(session, initial_st=post_prof)
+            self._log_diag(
+                f"[RECOVERY] buyer={session.get('buyer_username')} ctx={context_label}{step_prefix} branch=refresh_profile outcome={outcome}"
+            )
+            if outcome == "transient":
+                session["wake_event"].wait(timeout=1.5)
+                session["wake_event"].clear()
+                return "retry_needed"
+            return outcome
+
+        # Refresh did not show Profile Picker -> press Back again WITHOUT refreshing -> Profile -> Email 2FA
+        self.set_session_status(buyer_key, "RESENDING_2FA", f"Pressing Back again{step_prefix}…")
+        back_res2 = self._click_epic_back_button(session)
+        st_back2 = self._wait_for_epic_settle(
+            session, timeout_sec=6.0, min_wait_sec=0.5, target_kinds=settled_targets
+        )
+        self._log_diag(
+            f"[RECOVERY] buyer={session.get('buyer_username')} ctx={context_label}{step_prefix} back2={back_res2} landed={st_back2.get('kind')}"
+        )
+        if st_back2.get("kind") in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
+            self._reset_transient_retries(session)
+            return "logged_in"
+
+        if st_back2.get("kind") == "PROFILE_PICKER":
+            self.set_session_status(buyer_key, "RESENDING_2FA", "Pressing profile…")
+            self._click_profile_picker(session)
+            post_profile_targets = (
+                ("MFA_METHOD_CHOOSER", "MFA_PROMPT", "PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER", "LOGGED_IN", "ACTIVATE_PAGE")
+                + POST_LOGIN_PROMPT_KINDS
+            )
+            post_prof2 = self._wait_for_epic_settle(
+                session, timeout_sec=8.0, min_wait_sec=0.45, target_kinds=post_profile_targets
+            )
+            if self._is_state_transient_error(post_prof2):
+                session["wake_event"].wait(timeout=1.5)
+                session["wake_event"].clear()
+                return "retry_needed"
+            outcome, _ = self._ensure_email_2fa_after_profile(session, initial_st=post_prof2)
+            self._log_diag(
+                f"[RECOVERY] buyer={session.get('buyer_username')} ctx={context_label}{step_prefix} branch=back2_profile outcome={outcome}"
+            )
+            if outcome == "transient":
+                session["wake_event"].wait(timeout=1.5)
+                session["wake_event"].clear()
+                return "retry_needed"
+            return outcome
+
+        if self._is_state_transient_error(st_back2):
+            session["wake_event"].wait(timeout=1.5)
+            session["wake_event"].clear()
+            return "retry_needed"
+
+        if st_back2.get("kind") in ("MFA_METHOD_CHOOSER", "MFA_PROMPT", "PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER"):
+            outcome, _ = self._ensure_email_2fa_after_profile(session, initial_st=st_back2)
+            if outcome == "transient":
+                session["wake_event"].wait(timeout=1.5)
+                session["wake_event"].clear()
+                return "retry_needed"
+            return outcome
+
+        session["wake_event"].wait(timeout=1.5)
+        session["wake_event"].clear()
+        return "retry_needed"
+
+    def _try_resend_2fa_code(self, session, wait_cooldown_sec=35.0):
+        outcome = self._recover_via_back_to_profile(
+            session,
+            refresh_after_back=False,
+            context_label="RESEND_2FA",
+            retry_key="transient_resend_retries",
+        )
+        return outcome == "email_2fa"
 
     def _run_ledger_auth(self, session):
         buyer_key = session["buyer_key"]
@@ -6242,20 +6828,25 @@ class EpicManagerApp:
 
         is_transient = self._is_state_transient_error(st)
         if is_transient:
-            last_combo = session.get("last_tried_combo")
-            if isinstance(last_combo, tuple) and len(last_combo) == 2:
-                q.unmark_combo_tried(last_combo[0], last_combo[1])
-            pw_wave_cur = int(session.get("pw_wave_attempts") or 0)
-            if pw_wave_cur > 0:
-                session["pw_wave_attempts"] = pw_wave_cur - 1
-            action = self._handle_transient_epic_error(
-                session, "PASSWORD", "transient_pw_retries"
+            self._prepare_reauth_from_recovery(session)
+            outcome = self._recover_via_back_to_profile(
+                session,
+                refresh_after_back=True,
+                context_label="PASSWORD",
+                retry_key="transient_pw_retries",
             )
-            if action == "exhausted":
+            if outcome == "exhausted":
                 self._enter_wait_and_sleep(
                     session,
                     "WAITING_CREDENTIALS",
                     detail="Epic temporarily unavailable",
+                )
+            elif outcome == "email_2fa":
+                self._enter_wait_and_sleep(
+                    session,
+                    "WAITING_2FA_EMAIL",
+                    notify_flag="notified_2fa",
+                    notify_msg=MSG_NEED_2FA_EMAIL,
                 )
             return
 
@@ -6542,11 +7133,26 @@ class EpicManagerApp:
 
                     if kind in ("LOADING", "UNKNOWN"):
                         if self._is_state_transient_error(st):
-                            action = self._handle_transient_epic_error(
-                                session, kind, "transient_page_retries"
+                            outcome = self._recover_via_back_to_profile(
+                                session,
+                                refresh_after_back=True,
+                                context_label=kind,
+                                retry_key="transient_page_retries",
                             )
-                            if action in ("retry", "reloaded"):
-                                continue
+                            if outcome == "exhausted":
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_CREDENTIALS",
+                                    detail="Epic temporarily unavailable — retry",
+                                )
+                            elif outcome == "email_2fa":
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_2FA_EMAIL",
+                                    notify_flag="notified_2fa",
+                                    notify_msg=MSG_NEED_2FA_EMAIL,
+                                )
+                            continue
                         now = time.time()
                         if kind != stuck_kind:
                             stuck_kind = kind
@@ -6580,7 +7186,8 @@ class EpicManagerApp:
                         stuck_kind = None
                         stuck_since = 0.0
                         soft_wake_sent = False
-                        session["transient_page_retries"] = 0
+                        if kind in ("EMAIL_INPUT", "LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS and not self._is_state_transient_error(st):
+                            session["transient_page_retries"] = 0
                         if kind != "EMAIL_INPUT":
                             session["_recovered_expired_on_email"] = False
 
@@ -6591,10 +7198,7 @@ class EpicManagerApp:
 
                     if kind == "LOGGED_IN":
                         session["auto_slept_state"] = None
-                        session["transient_pw_retries"] = 0
-                        session["transient_email_retries"] = 0
-                        session["transient_2fa_retries"] = 0
-                        session["transient_page_retries"] = 0
+                        self._reset_transient_retries(session)
                         session["session_expired_recoveries"] = 0
                         if self._run_ledger_auth(session):
                             return
@@ -6610,6 +7214,100 @@ class EpicManagerApp:
                                 border=LEDGER_THEME["info_border"],
                             )
                         )
+                        continue
+
+                    if kind == "PROFILE_PICKER":
+                        if self._is_state_transient_error(st):
+                            outcome = self._recover_via_back_to_profile(
+                                session,
+                                refresh_after_back=True,
+                                context_label="PROFILE_PICKER",
+                                retry_key="transient_page_retries",
+                            )
+                            if outcome == "exhausted":
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_CREDENTIALS",
+                                    detail="Epic temporarily unavailable — retry",
+                                )
+                            elif outcome == "email_2fa":
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_2FA_EMAIL",
+                                    notify_flag="notified_2fa",
+                                    notify_msg=MSG_NEED_2FA_EMAIL,
+                                )
+                            continue
+                        if bool(getattr(self, "manual_login_mode", False)):
+                            detail = "Select profile in browser"
+                            if session.get("state") != "MANUAL_LOGIN" or session.get("detail") != detail:
+                                self.set_session_status(buyer_key, "MANUAL_LOGIN", detail)
+                            session["wake_event"].wait(timeout=0.85)
+                            session["wake_event"].clear()
+                            continue
+                        session["mfa_email_switch_attempted"] = False
+                        session["mfa_email_unavailable"] = False
+                        if self._click_profile_picker(session):
+                            post_profile_targets = (
+                                ("MFA_METHOD_CHOOSER", "MFA_PROMPT", "PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER", "LOGGED_IN", "ACTIVATE_PAGE")
+                                + POST_LOGIN_PROMPT_KINDS
+                            )
+                            post_prof = self._wait_for_epic_settle(
+                                session, timeout_sec=8.0, min_wait_sec=0.45, target_kinds=post_profile_targets
+                            )
+                            if self._is_state_transient_error(post_prof):
+                                outcome = self._recover_via_back_to_profile(
+                                    session,
+                                    refresh_after_back=True,
+                                    context_label="PROFILE_PICKER",
+                                    retry_key="transient_page_retries",
+                                )
+                                if outcome == "exhausted":
+                                    self._enter_wait_and_sleep(
+                                        session,
+                                        "WAITING_CREDENTIALS",
+                                        detail="Epic temporarily unavailable — retry",
+                                    )
+                                elif outcome == "email_2fa":
+                                    self._enter_wait_and_sleep(
+                                        session,
+                                        "WAITING_2FA_EMAIL",
+                                        notify_flag="notified_2fa",
+                                        notify_msg=MSG_NEED_2FA_EMAIL,
+                                    )
+                                continue
+                            outcome, _ = self._ensure_email_2fa_after_profile(session, initial_st=post_prof)
+                            if outcome == "email_2fa":
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_2FA_EMAIL",
+                                    notify_flag="notified_2fa",
+                                    notify_msg=MSG_NEED_2FA_EMAIL,
+                                )
+                            elif outcome == "transient":
+                                outcome2 = self._recover_via_back_to_profile(
+                                    session,
+                                    refresh_after_back=True,
+                                    context_label="PROFILE_PICKER",
+                                    retry_key="transient_page_retries",
+                                )
+                                if outcome2 == "exhausted":
+                                    self._enter_wait_and_sleep(
+                                        session,
+                                        "WAITING_CREDENTIALS",
+                                        detail="Epic temporarily unavailable — retry",
+                                    )
+                                elif outcome2 == "email_2fa":
+                                    self._enter_wait_and_sleep(
+                                        session,
+                                        "WAITING_2FA_EMAIL",
+                                        notify_flag="notified_2fa",
+                                        notify_msg=MSG_NEED_2FA_EMAIL,
+                                    )
+                            elif outcome not in ("email_2fa", "logged_in", "reauth"):
+                                time.sleep(0.6)
+                            continue
+                        time.sleep(0.6)
                         continue
 
                     manual_login_active = bool(getattr(self, "manual_login_mode", False))
@@ -6676,6 +7374,27 @@ class EpicManagerApp:
                     if kind in ("MFA_METHOD_CHOOSER", "MFA_PROMPT"):
                         session["transient_pw_retries"] = 0
                         session["transient_email_retries"] = 0
+                        if self._is_state_transient_error(st):
+                            outcome = self._recover_via_back_to_profile(
+                                session,
+                                refresh_after_back=True,
+                                context_label="MFA",
+                                retry_key="transient_2fa_retries",
+                            )
+                            if outcome == "exhausted":
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_2FA_EMAIL",
+                                    detail="Epic temporarily unavailable — retry",
+                                )
+                            elif outcome == "email_2fa":
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_2FA_EMAIL",
+                                    notify_flag="notified_2fa",
+                                    notify_msg=MSG_NEED_2FA_EMAIL,
+                                )
+                            continue
                         if self._is_state_session_expired(st):
                             if not self._recover_from_session_expired(session, current_kind=kind):
                                 self._enter_wait_and_sleep(
@@ -6724,16 +7443,38 @@ class EpicManagerApp:
                                 session["pending_2fa_resend"] = False
 
                         if not code and resend_requested:
-                            resent = self._try_resend_2fa_code(session, wait_cooldown_sec=35.0)
+                            outcome = self._recover_via_back_to_profile(
+                                session,
+                                refresh_after_back=False,
+                                context_label="RESEND_2FA",
+                                retry_key="transient_2fa_retries",
+                            )
                             with session["input_lock"]:
                                 has_fresh_code = bool(session.get("pending_2fa_code"))
                             if has_fresh_code:
                                 continue
-                            if resent:
+                            if outcome == "email_2fa":
                                 session["notified_2fa"] = True
                                 session["wait_started_at_ms"] = int(time.time() * 1000)
+                                session["last_2fa_resend_at"] = time.time()
                                 self.send_playerok_message_for_session(session, MSG_RESENT_2FA)
-                            session["auto_slept_state"] = None
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_2FA_EMAIL",
+                                    notify_flag="notified_2fa",
+                                    notify_msg=MSG_RESENT_2FA,
+                                )
+                            elif outcome == "exhausted":
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_2FA_EMAIL",
+                                    detail="Epic temporarily unavailable — retry",
+                                )
+                            elif outcome == "reauth":
+                                session["notified_2fa"] = False
+                                session["auto_slept_state"] = None
+                            else:
+                                session["auto_slept_state"] = None
                             continue
 
                         if not code:
@@ -6797,7 +7538,7 @@ class EpicManagerApp:
                                 after_st = self._wait_while_captcha(session, "SUBMITTING_2FA")
                                 last_after_st = after_st
                             if after_st.get("kind") in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
-                                session["transient_2fa_retries"] = 0
+                                self._reset_transient_retries(session)
                                 session["session_expired_recoveries"] = 0
                                 saw_terminal = True
                                 break
@@ -6813,20 +7554,30 @@ class EpicManagerApp:
                                 saw_terminal = True
                                 break
                             if self._is_state_transient_error(after_st):
-                                action = self._handle_transient_epic_error(
-                                    session, "2FA", "transient_2fa_retries"
+                                outcome = self._recover_via_back_to_profile(
+                                    session,
+                                    refresh_after_back=True,
+                                    context_label="2FA",
+                                    retry_key="transient_2fa_retries",
                                 )
-                                if action in ("retry", "reloaded"):
-                                    if action == "retry":
-                                        self._clear_2fa_inputs(cdp)
-                                    with session["input_lock"]:
-                                        if not session.get("pending_2fa_code"):
-                                            session["pending_2fa_code"] = code
-                                else:
-                                    self.set_session_status(
-                                        buyer_key,
+                                with session["input_lock"]:
+                                    has_fresh_code = bool(session.get("pending_2fa_code"))
+                                if outcome == "email_2fa" and not has_fresh_code:
+                                    session["notified_2fa"] = True
+                                    session["wait_started_at_ms"] = int(time.time() * 1000)
+                                    session["last_2fa_resend_at"] = time.time()
+                                    self.send_playerok_message_for_session(session, MSG_RESENT_2FA)
+                                    self._enter_wait_and_sleep(
+                                        session,
                                         "WAITING_2FA_EMAIL",
-                                        "Epic temporarily unavailable — retry",
+                                        notify_flag="notified_2fa",
+                                        notify_msg=MSG_RESENT_2FA,
+                                    )
+                                elif outcome == "exhausted":
+                                    self._enter_wait_and_sleep(
+                                        session,
+                                        "WAITING_2FA_EMAIL",
+                                        detail="Epic temporarily unavailable — retry",
                                     )
                                 saw_terminal = True
                                 break
@@ -6844,19 +7595,44 @@ class EpicManagerApp:
                                 session["auto_slept_state"] = None
                                 session["notified_2fa"] = True
                                 self._clear_2fa_inputs(cdp)
-                                resent = False
-                                if time.time() - float(session.get("last_2fa_resend_at") or 0.0) >= 10.0:
-                                    resent = self._try_resend_2fa_code(session, wait_cooldown_sec=35.0)
+                                outcome = self._recover_via_back_to_profile(
+                                    session,
+                                    refresh_after_back=False,
+                                    context_label="2FA_INVALID",
+                                    retry_key="transient_2fa_retries",
+                                )
                                 with session["input_lock"]:
                                     has_fresh_code = bool(session.get("pending_2fa_code"))
-                                if has_fresh_code:
+                                if has_fresh_code or outcome == "logged_in":
                                     saw_terminal = True
                                     break
+                                if outcome == "reauth":
+                                    session["notified_2fa"] = False
+                                    saw_terminal = True
+                                    break
+                                if outcome == "exhausted":
+                                    self._enter_wait_and_sleep(
+                                        session,
+                                        "WAITING_2FA_EMAIL",
+                                        detail="Epic temporarily unavailable — retry",
+                                    )
+                                    saw_terminal = True
+                                    break
+                                resent = outcome == "email_2fa"
                                 session["wait_started_at_ms"] = int(time.time() * 1000)
+                                if resent:
+                                    session["last_2fa_resend_at"] = time.time()
                                 self.send_playerok_message_for_session(
                                     session,
                                     MSG_INVALID_2FA_RESENT if resent else MSG_INVALID_2FA,
                                 )
+                                if resent:
+                                    self._enter_wait_and_sleep(
+                                        session,
+                                        "WAITING_2FA_EMAIL",
+                                        notify_flag="notified_2fa",
+                                        notify_msg=MSG_INVALID_2FA_RESENT,
+                                    )
                                 saw_terminal = True
                                 break
                             time.sleep(0.5)
@@ -6865,20 +7641,30 @@ class EpicManagerApp:
                             and last_after_st.get("kind") == "MFA_PROMPT"
                             and last_after_st.get("hasReadyOtpInput")
                         ):
-                            action = self._handle_transient_epic_error(
-                                session, "2FA_TIMEOUT", "transient_2fa_retries"
+                            outcome = self._recover_via_back_to_profile(
+                                session,
+                                refresh_after_back=True,
+                                context_label="2FA_TIMEOUT",
+                                retry_key="transient_2fa_retries",
                             )
-                            if action in ("retry", "reloaded"):
-                                if action == "retry":
-                                    self._clear_2fa_inputs(cdp)
-                                with session["input_lock"]:
-                                    if not session.get("pending_2fa_code"):
-                                        session["pending_2fa_code"] = code
-                            else:
-                                self.set_session_status(
-                                    buyer_key,
+                            with session["input_lock"]:
+                                has_fresh_code = bool(session.get("pending_2fa_code"))
+                            if outcome == "email_2fa" and not has_fresh_code:
+                                session["notified_2fa"] = True
+                                session["wait_started_at_ms"] = int(time.time() * 1000)
+                                session["last_2fa_resend_at"] = time.time()
+                                self.send_playerok_message_for_session(session, MSG_RESENT_2FA)
+                                self._enter_wait_and_sleep(
+                                    session,
                                     "WAITING_2FA_EMAIL",
-                                    "Epic temporarily unavailable — retry",
+                                    notify_flag="notified_2fa",
+                                    notify_msg=MSG_RESENT_2FA,
+                                )
+                            elif outcome == "exhausted":
+                                self._enter_wait_and_sleep(
+                                    session,
+                                    "WAITING_2FA_EMAIL",
+                                    detail="Epic temporarily unavailable — retry",
                                 )
                         continue
 
