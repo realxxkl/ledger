@@ -25,7 +25,7 @@ import { isRecentActiveOrderTimestamp } from "@/lib/marketplace-greeting"
 import { getLatestU7buySession, isTalkjsTokenUsable, u7buyApiFetch } from "@/lib/u7buy-session"
 import { processLinkJobs } from "@/lib/worker/links"
 import { callRoute, type InternalPath } from "@/lib/worker/routes"
-import { getWorkerState, type Platform, type PlatformPollStatus, type WorkerState } from "@/lib/worker/store"
+import { getWorkerState, hasOpenManualJobs, type Platform, type PlatformPollStatus, type WorkerState } from "@/lib/worker/store"
 
 const FULL_SYNC_EVERY_MS = 5 * 60 * 1000
 const MAX_ORDER_AGE = "48 hours"
@@ -214,7 +214,7 @@ export async function closeFinishedJobs() {
        AND LOWER(COALESCE(e.order_status, '')) IN ('completed', 'delivered', 'fulfilled', 'refunded', 'cancelled')`)
   // Gift orders picked up before they were recognised: closing the job also closes its browser on the PC.
   const { rows } = await pool.query(
-    "SELECT j.id, e.service FROM auth_jobs j JOIN entries e ON e.id = j.entry_id WHERE j.status NOT IN ('done', 'cancelled')",
+    "SELECT j.id, e.service FROM auth_jobs j JOIN entries e ON e.id = j.entry_id WHERE NOT j.manual AND j.status NOT IN ('done', 'cancelled')",
   )
   const gifts = rows.filter((row) => isGiftOrder(String(row.service ?? ""))).map((row) => row.id)
   if (gifts.length > 0) {
@@ -230,12 +230,19 @@ export async function closeFinishedJobs() {
 export async function runPoll() {
   const lease = await pool.query(
     `UPDATE worker_state SET poll_lease_until = now() + interval '90 seconds'
-      WHERE id = 1 AND enabled AND (poll_lease_until IS NULL OR poll_lease_until < now()) RETURNING id`,
+      WHERE id = 1 AND (enabled OR $1) AND (poll_lease_until IS NULL OR poll_lease_until < now()) RETURNING id`,
+    [await hasOpenManualJobs()],
   )
   const state = await getWorkerState()
   if (!lease.rowCount) return { ok: true, skipped: state.enabled ? "already running" : "off" }
 
   try {
+    if (!state.enabled) {
+      // Only orders added by hand: follow those up without looking for new ones.
+      await closeFinishedJobs()
+      await processLinkJobs(state)
+      return { ok: true, created: 0 }
+    }
     const previous = state.poll_status
     const run = async (platform: Platform, poll: (fullDue: boolean) => Promise<PollResult>) => {
       const now = Date.now()

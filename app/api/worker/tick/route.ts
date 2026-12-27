@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { pool } from "@/lib/db"
 import { buildLoginContext } from "@/lib/worker/marketplaces"
-import { authorizeWorker, getWorkerState, selectJobs, setJob, type JobStatus } from "@/lib/worker/store"
+import { authorizeWorker, getWorkerState, hasOpenManualJobs, selectJobs, setJob, type JobStatus } from "@/lib/worker/store"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -61,14 +61,15 @@ export async function POST(request: NextRequest) {
   const state = await getWorkerState()
   const jobs = []
   const capacity = Math.max(0, Math.min(3, Math.floor(Number(body?.capacity) || 0)))
-  if (state.enabled && capacity > 0) {
+  const manualOpen = await hasOpenManualJobs()
+  if ((state.enabled || manualOpen) && capacity > 0) {
     const { rows } = await pool.query(
       `UPDATE auth_jobs SET status = 'active', attempts = attempts + 1, detail = 'Opening on the PC', updated_at = now()
-        WHERE id IN (SELECT id FROM auth_jobs WHERE mode = 'login' AND status = 'queued'
+        WHERE id IN (SELECT id FROM auth_jobs WHERE mode = 'login' AND status = 'queued' AND ($2 OR manual)
                        AND (attempts = 0 OR updated_at < now() - interval '30 seconds')
-                      ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
+                      ORDER BY manual DESC, id LIMIT $1 FOR UPDATE SKIP LOCKED)
         RETURNING id`,
-      [capacity],
+      [capacity, state.enabled],
     )
     for (const job of await selectJobs("WHERE j.id = ANY($1) ORDER BY j.id", [rows.map((row) => row.id)])) {
       try {
@@ -98,7 +99,9 @@ export async function POST(request: NextRequest) {
   ])
   const watching = Boolean(state.watch_until && state.watch_until.getTime() > Date.now())
   return NextResponse.json({
-    enabled: state.enabled,
+    // "enabled" keeps the PC awake and checking; orders added by hand need that too.
+    enabled: state.enabled || manualOpen,
+    autoAuth: state.enabled,
     jobs,
     inputs: inputs.rows
       .sort((a, b) => Number(a.id) - Number(b.id))

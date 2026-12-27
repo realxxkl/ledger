@@ -27,6 +27,8 @@ export type AuthJob = {
   sleeping: boolean
   attempts: number
   link_sent_at: Date | null
+  /** Added by hand, so it runs even while auto-auth is off. */
+  manual: boolean
   created_at: Date
   updated_at: Date
 }
@@ -107,6 +109,7 @@ export async function ensureWorkerSchema() {
           created_at timestamptz NOT NULL DEFAULT now(),
           updated_at timestamptz NOT NULL DEFAULT now()
         );
+        ALTER TABLE auth_jobs ADD COLUMN IF NOT EXISTS manual boolean NOT NULL DEFAULT false;
         CREATE INDEX IF NOT EXISTS auth_jobs_status_idx ON auth_jobs (status, mode);
         CREATE TABLE IF NOT EXISTS live_frames (
           job_id integer PRIMARY KEY REFERENCES auth_jobs(id) ON DELETE CASCADE,
@@ -160,6 +163,13 @@ export async function setJob(
     id,
     ...keys.map((key) => patch[key]),
   ])
+}
+
+export async function hasOpenManualJobs(): Promise<boolean> {
+  const { rowCount } = await pool.query(
+    "SELECT 1 FROM auth_jobs WHERE manual AND status IN ('queued', 'active', 'waiting', 'captcha', 'expired') LIMIT 1",
+  )
+  return Boolean(rowCount)
 }
 
 function hashToken(token: string) {

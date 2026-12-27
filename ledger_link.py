@@ -257,11 +257,12 @@ class LedgerLink:
         self.watching = bool(data.get("watching"))
         self.watch_job_id = data.get("watchJobId")
         self.poll_status = data.get("pollStatus") or {}
+        auto_auth = bool(data.get("autoAuth", self.enabled))
         self._keep_pc_awake(self.enabled)
-        problems = [k for k, v in self.poll_status.items() if not v.get("ok")] if self.enabled else []
+        problems = [k for k, v in self.poll_status.items() if not v.get("ok")] if auto_auth else []
         self._set_status(
             f"Ledger: check {', '.join(problems)}" if problems
-            else "Ledger: connected, auto-auth on" if self.enabled
+            else "Ledger: connected, auto-auth on" if auto_auth
             else "Ledger: connected, auto-auth off",
             not problems,
         )

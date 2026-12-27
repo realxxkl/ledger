@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { pool } from "@/lib/db"
 import { sendApprovalLink } from "@/lib/worker/links"
+import { enqueueOrder } from "@/lib/worker/queue"
 import { isOwner } from "@/lib/worker/session"
 import { getWorkerState, pairWorker, selectJobs, setJob } from "@/lib/worker/store"
 
@@ -29,6 +30,17 @@ export async function POST(request: NextRequest) {
     case "setLinkSend":
       await pool.query("UPDATE worker_state SET link_send_enabled = $1 WHERE id = 1", [body.value === true])
       return NextResponse.json({ ok: true })
+    case "enqueue": {
+      const ids = Array.isArray(body.orderIds) ? body.orderIds : []
+      if (ids.length < 1 || ids.length > 10 || !ids.every((id) => Number.isInteger(id) && id > 0)) {
+        return fail("Choose between 1 and 10 orders.")
+      }
+      const mode = body.mode === "link" ? "link" : "login"
+      const results = []
+      for (const id of new Set(ids as number[])) results.push(await enqueueOrder(id, mode))
+      const { last_seen_at } = await getWorkerState()
+      return NextResponse.json({ results, pcOnline: Boolean(last_seen_at && Date.now() - last_seen_at.getTime() < 45_000) })
+    }
     case "setLinkMessages": {
       const en = typeof body.en === "string" ? body.en.trim() : ""
       const ru = typeof body.ru === "string" ? body.ru.trim() : ""
@@ -49,6 +61,7 @@ export async function POST(request: NextRequest) {
       return result.ok ? NextResponse.json({ ok: true }) : fail(result.error ?? "Could not send the link", 502)
     }
     case "retry":
+      await pool.query("UPDATE auth_jobs SET manual = true WHERE id = $1", [job.id])
       await setJob(job.id, { status: "queued", attempts: 0, detail: job.mode === "link" ? "Approval link ready to send" : "Waiting for the PC" })
       return NextResponse.json({ ok: true })
     case "setMode": {

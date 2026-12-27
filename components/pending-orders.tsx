@@ -1,5 +1,6 @@
 "use client"
 
+import { AuthQueueButton } from "@/components/auth-queue-button"
 import { gameboostOrderUrl, parseGameboostOrderRef } from "@/lib/gameboost-order-ref"
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react"
 import Link from "next/link"
@@ -1693,6 +1694,7 @@ export function PendingOrders({
               Some Playerok orders do not have a saved buyer username. Sync those orders again to make them checkable.
             </p>
           )}
+          <AuthQueueButton bulk orderIds={selectedPresenceOrders.map((order) => order.id)} />
           {presenceError && <p role="alert" className="mt-2 text-xs font-bold text-destructive">{presenceError}</p>}
           {presenceNotice && <p role="status" className="mt-2 text-xs font-bold text-primary">{presenceNotice}</p>}
           <div className="mt-4 border-t border-border pt-4">
@@ -1870,6 +1872,9 @@ export function PendingOrders({
                     )}
                   </div>
                 )}
+                {(isPlayerokEntry(order) || isU7buyEntry(order) || isGameboostEntry(order)) &&
+                  !isTerminalOrderStatus(order.orderStatus) &&
+                  !epicAccounts[Number(order.id)] && <AuthQueueButton orderIds={[order.id]} />}
                 {celebration?.orderId === order.id && (
                   <div className={`mt-4 grid overflow-hidden transition-[grid-template-rows,margin,opacity] duration-300 ease-in motion-reduce:transition-none ${celebrationCollapsing ? "mt-0 grid-rows-[0fr] opacity-0" : "grid-rows-[1fr]"}`} aria-hidden={celebrationCollapsing || undefined}>
                     <div className="min-h-0 overflow-hidden">
