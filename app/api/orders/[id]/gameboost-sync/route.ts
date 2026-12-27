@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { eq } from "drizzle-orm"
+import { and, eq, ne, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
@@ -9,18 +9,20 @@ import {
   fetchGameboostV2Conversations,
   fetchGameboostV2CurrencyOrder,
   fetchGameboostV2CurrencySalePayments,
+  findGameboostV2OrderByNumber,
   getGameboostApiKey,
   normalizeGameboostV2OrderForLedger,
 } from "@/lib/gameboost-api"
 import { fetchGameboostOrderDetail } from "@/lib/gameboost-fulfillment"
 import {
   extractGameboostOrderFinancials,
+  formatGameboostExternalOrderId,
   isGameboostOrderRecord,
   mergeGameboostOrderUpdate,
   normalizeGameboostOrderId,
   parseGameboostTimestamp,
 } from "@/lib/gameboost-order-utils"
-import { parseGameboostOrderRef } from "@/lib/gameboost-order-ref"
+import { isUntypedGameboostOrderId, parseGameboostOrderRef } from "@/lib/gameboost-order-ref"
 import { getLatestGameboostSession } from "@/lib/gameboost-session"
 import { maybeSendGameboostGreeting } from "@/lib/marketplace-greeting"
 import { sanitizePlatformChatId } from "@/lib/u7buy-order-utils"
@@ -81,7 +83,8 @@ export async function POST(
     ])
 
     let eurToUsdRate: number | null = gbSession?.eurToUsdRate ?? null
-    const cleanNumericId = normalizeGameboostOrderId(extId)
+    let cleanNumericId = normalizeGameboostOrderId(extId)
+    let linkedOrderId: string | null = null
 
     let mergeInput: Parameters<typeof mergeGameboostOrderUpdate>[0] | null = null
     let rawStatusForGreeting: string | null = null
@@ -137,8 +140,41 @@ export async function POST(
         savedPresets,
       }
     } else if (apiKeyInfo) {
-      const [orderRes, paymentsRes, convsRes] = await Promise.all([
-        fetchGameboostV2CurrencyOrder(apiKeyInfo.key, cleanNumericId),
+      const orderRes = isUntypedGameboostOrderId(extId)
+        ? await findGameboostV2OrderByNumber(apiKeyInfo.key, cleanNumericId, existing.vbucksAmount)
+        : await fetchGameboostV2CurrencyOrder(apiKeyInfo.key, cleanNumericId)
+
+      if (!orderRes.ok) {
+        return NextResponse.json(
+          { error: orderRes.error || "Could not load GameBoost v2 order detail." },
+          { status: [401, 403, 404, 409].includes(orderRes.status) ? orderRes.status : 502 },
+        )
+      }
+
+      if (isUntypedGameboostOrderId(extId)) {
+        cleanNumericId = normalizeGameboostOrderId(orderRes.order.id)
+        linkedOrderId = formatGameboostExternalOrderId(cleanNumericId)
+        const duplicates = await db
+          .select({ id: entries.id })
+          .from(entries)
+          .where(
+            and(
+              ne(entries.id, orderId),
+              sql`(LOWER(${entries.externalOrderId}) = LOWER(${linkedOrderId}) OR LOWER(${entries.u7buyOrderId}) = LOWER(${linkedOrderId}))`,
+            ),
+          )
+          .limit(1)
+        if (duplicates[0]) {
+          return NextResponse.json(
+            {
+              error: `This GameBoost order is already in the ledger as entry #${duplicates[0].id}. Delete one of the two copies.`,
+            },
+            { status: 409 },
+          )
+        }
+      }
+
+      const [paymentsRes, convsRes] = await Promise.all([
         fetchGameboostV2CurrencySalePayments(apiKeyInfo.key, {
           kind: parseGameboostOrderRef(cleanNumericId).kind,
           perPage: 50,
@@ -147,13 +183,6 @@ export async function POST(
           ? fetchGameboostV2Conversations(apiKeyInfo.key, { limit: 50 })
           : Promise.resolve(null),
       ])
-
-      if (!orderRes.ok) {
-        return NextResponse.json(
-          { error: orderRes.error || "Could not load GameBoost v2 order detail." },
-          { status: orderRes.status === 401 || orderRes.status === 403 || orderRes.status === 404 ? orderRes.status : 502 },
-        )
-      }
 
       const v2Normalized = normalizeGameboostV2OrderForLedger(orderRes.order, {
         payment: paymentsRes.ok ? paymentsRes.paymentsByOrderId.get(cleanNumericId) ?? null : null,
@@ -241,7 +270,10 @@ export async function POST(
 
     const { updates } = mergeGameboostOrderUpdate(mergeInput)
 
-    await db.update(entries).set(updates).where(eq(entries.id, orderId))
+    await db
+      .update(entries)
+      .set(linkedOrderId ? { ...updates, externalOrderId: linkedOrderId, u7buyOrderId: linkedOrderId } : updates)
+      .where(eq(entries.id, orderId))
 
     await maybeSendGameboostGreeting({
       entryId: orderId,

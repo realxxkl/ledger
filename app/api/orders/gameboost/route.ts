@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { desc, eq, sql } from "drizzle-orm"
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
@@ -22,6 +22,7 @@ import {
   normalizeGameboostOrderId,
   parseGameboostTimestamp,
 } from "@/lib/gameboost-order-utils"
+import { parseGameboostOrderRef } from "@/lib/gameboost-order-ref"
 import { getGameboostApiKey, type NormalizedGameboostV2Order } from "@/lib/gameboost-api"
 import { getLatestGameboostSession, type GameboostSessionRecord } from "@/lib/gameboost-session"
 import { maybeSendGameboostGreeting } from "@/lib/marketplace-greeting"
@@ -147,7 +148,33 @@ export async function upsertSingleGameboostOrder(
     .orderBy(desc(entries.createdAt), desc(entries.id))
     .limit(1)
 
-  const existing = existingRows[0]
+  let existing = existingRows[0]
+  let linkManualEntry = false
+  if (!existing && v2) {
+    // Adopt a hand-entered copy (plain order number) instead of creating a duplicate.
+    const { id: orderNumber } = parseGameboostOrderRef(cleanId)
+    const manualIds = [orderNumber, `#${orderNumber}`]
+    const manualRows = await db
+      .select(EXISTING_ENTRY_SELECTION)
+      .from(entries)
+      .where(
+        and(
+          or(
+            eq(entries.source, GAMEBOOST_SOURCE),
+            sql`LOWER(TRIM(COALESCE(${entries.platform}, ''))) IN ('gameboost', 'gb')`,
+          ),
+          or(inArray(entries.externalOrderId, manualIds), inArray(entries.u7buyOrderId, manualIds)),
+        ),
+      )
+      .limit(2)
+    const incomingVbucks = parseVbucksAmount(incomingTitle)
+    const manual = manualRows.length === 1 ? manualRows[0] : undefined
+    // Currency and item orders can share a number, so require the same V-Bucks amount.
+    if (manual && incomingVbucks && manual.vbucksAmount === incomingVbucks) {
+      existing = manual
+      linkManualEntry = true
+    }
+  }
   if (existing) {
     const { updates } = mergeGameboostOrderUpdate({
       existing,
@@ -165,7 +192,10 @@ export async function upsertSingleGameboostOrder(
       preserveExistingAmount: Boolean(v2?.amountIsGrossOnly),
       savedPresets,
     })
-    await db.update(entries).set(updates).where(eq(entries.id, existing.id))
+    await db
+      .update(entries)
+      .set(linkManualEntry ? { ...updates, externalOrderId, u7buyOrderId: externalOrderId } : updates)
+      .where(eq(entries.id, existing.id))
     if (!options?.skipAutoGreeting) {
       await maybeSendGameboostGreeting({
         entryId: existing.id,

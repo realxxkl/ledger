@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm"
 import { db } from "@/lib/db"
 import { ensureBotSchema } from "@/lib/db/ensure-bot-schema"
 import { botSettings } from "@/lib/db/schema"
+import { parseVbucksAmount } from "@/lib/bot-status"
 import {
   formatGameboostExternalOrderId,
   mapGameboostStatus,
@@ -491,6 +492,50 @@ export async function fetchGameboostV2CurrencyOrder(
     return { ok: false, status: 404, error: `GameBoost order #${cleanId} returned no data.` }
   }
   return { ok: true, order: withGameboostOrderRef(parseGameboostOrderRef(cleanId).kind, order) }
+}
+
+/**
+ * Finds the order behind a hand-entered number, which may be a currency or an item order.
+ * The V-Bucks amount rules out an unrelated order that happens to share the number.
+ */
+export async function findGameboostV2OrderByNumber(
+  apiKey: string,
+  orderNumber: string | number,
+  expectedVbucks?: number | null,
+  fetchImpl?: typeof fetch,
+): Promise<{ ok: true; order: GameboostV2CurrencyOrder } | { ok: false; status: number; error: string }> {
+  const results = await Promise.all(
+    (["currency", "item"] as const).map((kind) =>
+      fetchGameboostV2CurrencyOrder(apiKey, toGameboostOrderRef(kind, orderNumber), fetchImpl),
+    ),
+  )
+  const failure = results.find((res) => !res.ok && res.status !== 404)
+  if (failure && !failure.ok) return failure
+
+  const found = results.flatMap((res) => (res.ok ? [res.order] : []))
+  const { id } = parseGameboostOrderRef(orderNumber)
+  if (found.length === 0) {
+    return {
+      ok: false,
+      status: 404,
+      error: `GameBoost has no currency or item order #${id} on this account.`,
+    }
+  }
+  const matching = found.filter((order) => {
+    const vbucks = parseVbucksAmount(buildGameboostV2OrderTitle(order))
+    return !expectedVbucks || !vbucks || vbucks === expectedVbucks
+  })
+  if (matching.length !== 1) {
+    return {
+      ok: false,
+      status: 409,
+      error:
+        matching.length === 0
+          ? `GameBoost order #${id} is for a different V-Bucks amount than this entry.`
+          : `GameBoost has both a currency and an item order #${id}. Use "gb:${id}" or "gb:item-${id}" as the order ID.`,
+    }
+  }
+  return { ok: true, order: matching[0] }
 }
 
 export async function completeGameboostV2CurrencyOrder(

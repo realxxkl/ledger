@@ -23,6 +23,11 @@ export function toGameboostOrderRef(kind: GameboostOrderKind, value?: string | n
   return kind === "item" ? `item-${id}` : id
 }
 
+/** Hand-entered orders are stored as a plain number, so their type is unknown until looked up. */
+export function isUntypedGameboostOrderId(value?: string | number | null): boolean {
+  return /^#?\d+$/.test(String(value ?? "").trim())
+}
+
 export function gameboostOrderUrl(value?: string | number | null): string {
   const { kind, id } = parseGameboostOrderRef(value)
   const section = kind === "item" ? "items" : "currencies"
