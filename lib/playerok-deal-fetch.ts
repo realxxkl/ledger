@@ -1172,6 +1172,124 @@ export async function fetchPlayerokDealDetails(
   }
 }
 
+export type RefundedDealsScan = {
+  dealsById: Map<string, DealNode>
+  pages: number
+  /** True only when Playerok confirmed there are no further pages. */
+  complete: boolean
+  error: string | null
+}
+
+/**
+ * Reads every page of the refunded sales tab. Only deals that Playerok itself reports as refunded
+ * are returned, so an ignored status filter can never mark a good order as refunded.
+ */
+export async function scanRefundedDeals(params: {
+  session: PlayerokSessionRecord
+  ordersQuery: string
+  ordersVariables: Record<string, unknown>
+  maxPages?: number
+  timeBudgetMs?: number
+}): Promise<RefundedDealsScan> {
+  const query = deduplicateGraphQLFragments(params.ordersQuery)
+  const operationName = extractOperationName(query)
+  const maxPages = Math.max(1, params.maxPages ?? 100)
+  const deadline = Date.now() + (params.timeBudgetMs ?? 45_000)
+  const best: RefundedDealsScan = { dealsById: new Map(), pages: 0, complete: false, error: null }
+
+  async function fetchPage(variables: Record<string, unknown>): Promise<{ data?: unknown; error?: string }> {
+    let error = "Playerok did not respond."
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 500 * attempt))
+      try {
+        const resp = await playerokFetch(params.session, PLAYEROK_GRAPHQL_URL, {
+          method: "POST",
+          headers: buildPlayerokRequestHeaders(params.session.cookies, {
+            op: operationName,
+            referer: "https://playerok.com/",
+            userAgent: params.session.userAgent,
+          }),
+          body: JSON.stringify({ ...(operationName ? { operationName } : {}), query, variables }),
+        })
+        if (!resp.ok) {
+          error = `HTTP ${resp.status}`
+          if (resp.status === 429 || resp.status >= 500) continue
+          return { error }
+        }
+        const payload = (await resp.json()) as { data?: unknown; errors?: Array<{ message?: string }> }
+        if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+          return { error: payload.errors.map((e) => e?.message || "GraphQL error").join("; ") }
+        }
+        return { data: payload.data ?? payload }
+      } catch (err) {
+        error = err instanceof Error ? err.message : "Network error"
+      }
+    }
+    return { error }
+  }
+
+  for (const status of ["ROLLED_BACK", "rolled-back", "REFUNDED"]) {
+    let variables = buildStatusVariantVariables(params.ordersVariables, [status])
+    if (!variables) {
+      best.error = "the saved sales query has no status filter"
+      break
+    }
+
+    const seenIds = new Set<string>()
+    const seenCursors = new Set<string>()
+    let scanError: string | null = null
+    let complete = false
+
+    for (let page = 1; ; page++) {
+      if (page > maxPages || Date.now() > deadline) {
+        scanError = `stopped after ${page - 1} page(s)`
+        break
+      }
+      const res = await fetchPage(variables)
+      if (res.error) {
+        scanError = res.error
+        break
+      }
+      best.pages += 1
+
+      const pageDeals = new Map<string, DealNode>()
+      findDealsInObject(res.data, pageDeals)
+      const sizeBefore = seenIds.size
+      let refundedOnPage = 0
+      for (const [key, deal] of pageDeals) {
+        seenIds.add(key)
+        if (!isPlayerokDealRefunded(deal)) continue
+        refundedOnPage += 1
+        upsertDealIntoMap(best.dealsById, deal)
+      }
+      if (pageDeals.size > 0 && refundedOnPage === 0) {
+        scanError = "Playerok ignored the refunded filter"
+        break
+      }
+
+      const pageInfo = findPageInfo(res.data)
+      if (pageInfo && !pageInfo.hasNextPage) {
+        complete = true
+        break
+      }
+      if (!pageInfo?.cursor || seenCursors.has(pageInfo.cursor) || seenIds.size === sizeBefore) {
+        scanError = "Playerok did not return the next page"
+        break
+      }
+      seenCursors.add(pageInfo.cursor)
+      variables = setNextCursor(variables, pageInfo.cursor, query)
+      await new Promise((r) => setTimeout(r, 100))
+    }
+
+    best.complete = complete
+    // Report the first spelling's failure: later ones are only guesses at the same filter.
+    best.error = complete ? null : best.error ?? scanError
+    if (complete || best.dealsById.size > 0 || Date.now() > deadline) break
+  }
+
+  return best
+}
+
 export async function scanOrdersQueryForDeals(params: {
   cookieString: string
   session?: PlayerokSessionRecord

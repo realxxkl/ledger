@@ -18,7 +18,6 @@ import {
   type DealFetchContext,
   type DealNode,
   buildPlayerokRequestHeaders,
-  buildStatusVariantVariables,
   deduplicateGraphQLFragments,
   extractOperationName,
   fetchPlayerokDealDetails,
@@ -30,6 +29,7 @@ import {
   isPlayerokDealRefunded,
   isRecord,
   scanOrdersQueryForDeals,
+  scanRefundedDeals,
   setNextCursor,
   upsertDealIntoMap,
 } from "@/lib/playerok-deal-fetch"
@@ -201,31 +201,13 @@ export async function POST(request: NextRequest) {
       upsertDealIntoMap(nodesById, node)
     }
 
-    const rolledBackStatusOptions = ["ROLLED_BACK", "rolled-back", "REFUNDED"]
-    for (const rbStatus of rolledBackStatusOptions) {
-      const rbVars = buildStatusVariantVariables(parsedVariables, [rbStatus])
-      if (!rbVars) continue
-      try {
-        const rbResp = await playerokFetch(playerokSessionRecord, PLAYEROK_GRAPHQL_URL, {
-          method: "POST",
-          headers: getOrdersRequestHeaders(),
-          body: JSON.stringify({
-            ...(operationName ? { operationName } : {}),
-            query: cleanQuery,
-            variables: rbVars,
-          }),
-        })
-        if (rbResp.ok) {
-          const rbData = (await rbResp.json()) as { data?: unknown; errors?: unknown[] }
-          if (!rbData.errors || rbData.errors.length === 0) {
-            findDealsInObject(rbData?.data ?? rbData, nodesById)
-            const hasMore = findPageInfo(rbData?.data ?? rbData)
-            if (hasMore) break
-          }
-        }
-      } catch {
-        // Non-fatal fallback query error.
-      }
+    const refundScan = await scanRefundedDeals({
+      session: playerokSessionRecord,
+      ordersQuery: cleanQuery,
+      ordersVariables: parsedVariables,
+    })
+    for (const node of refundScan.dealsById.values()) {
+      upsertDealIntoMap(nodesById, node)
     }
 
     try {
@@ -247,7 +229,7 @@ export async function POST(request: NextRequest) {
         return null
       }
       const profileUserId = findUserId(parsedVariables)
-      if (profileUserId) {
+      if (profileUserId && !refundScan.complete) {
         const htmlResp = await playerokFetch(
           playerokSessionRecord,
           `https://playerok.com/profile/${encodeURIComponent(profileUserId)}/sales?status=rolled-back`,
@@ -449,6 +431,29 @@ export async function POST(request: NextRequest) {
     }
 
     let refundedCount = 0
+    let newlyRefunded = 0
+    let refundedNotInLedger = 0
+
+    // Look refunded deals up in bulk so a long refund history does not cost one query per deal.
+    const refundedKeys = Array.from(nodesById.entries())
+      .filter(([, deal]) => isPlayerokDealRefunded(deal))
+      .map(([key]) => key)
+    const ledgerStatusByDealId = new Map<string, string>()
+    for (let i = 0; i < refundedKeys.length; i += 200) {
+      const keys = refundedKeys.slice(i, i + 200)
+      const externalKey = sql<string>`LOWER(${entries.externalOrderId})`
+      const manualKey = sql<string>`LOWER(${entries.u7buyOrderId})`
+      const rows = await db
+        .select({ externalKey, manualKey, orderStatus: entries.orderStatus })
+        .from(entries)
+        .where(or(inArray(externalKey, keys), inArray(manualKey, keys)))
+      for (const row of rows) {
+        for (const key of [row.externalKey, row.manualKey]) {
+          if (key) ledgerStatusByDealId.set(key, (row.orderStatus ?? "").trim().toLowerCase())
+        }
+      }
+    }
+    const incompleteKeys = new Set(corruptedOrderDealIds.map((id) => id.toLowerCase()))
 
     for (const deal of nodesById.values()) {
       const orderId = String(deal.id || "").trim()
@@ -468,6 +473,17 @@ export async function POST(request: NextRequest) {
       const isRefunded = isPlayerokDealRefunded(deal)
       if (isRefunded) {
         refundedCount += 1
+        const ledgerStatus = ledgerStatusByDealId.get(orderKey)
+        if (ledgerStatus === undefined) {
+          if (!activeScanDealIds.has(orderKey)) {
+            refundedNotInLedger += 1
+            continue
+          }
+        } else if (ledgerStatus !== "refunded") {
+          newlyRefunded += 1
+        } else if (!incompleteKeys.has(orderKey)) {
+          continue
+        }
       }
 
       const price = extractDealPriceRub(deal)
@@ -599,12 +615,16 @@ export async function POST(request: NextRequest) {
     const debugSnippet = JSON.stringify(lastResponseData || {}).slice(0, 160)
     const baseMessage =
       nodesById.size > 0
-        ? `Found ${nodesById.size} order(s): ${accepted} new, ${updated} updated${repairedCount > 0 ? `, ${repairedCount} repaired` : ""}${refundedCount > 0 ? `, ${refundedCount} refunded` : ""}.`
+        ? `Found ${nodesById.size} order(s): ${accepted} new, ${updated} updated${repairedCount > 0 ? `, ${repairedCount} repaired` : ""}${refundedCount > 0 ? `. ${refundedCount} refunded on Playerok: ${newlyRefunded} newly marked refunded here${refundedNotInLedger > 0 ? `, ${refundedNotInLedger} not in this ledger` : ""}` : ""}.`
         : `Found 0 order(s) (op: ${operationName || "none"}, data: ${debugSnippet})`
     const corruptedSuffix =
       remainingCorrupted > 0
         ? ` (${remainingCorrupted} incomplete order(s) could not be loaded: ${fetchCtx.authFailedError || detailErrors[0] || "not returned by Playerok"})`
         : ""
+
+    const refundSuffix = refundScan.complete
+      ? ""
+      : ` Refund check incomplete (${refundScan.error || "unknown reason"}), so some refunds may be missing.`
 
     return NextResponse.json({
       success: true,
@@ -614,9 +634,12 @@ export async function POST(request: NextRequest) {
       repaired: repairedCount,
       alreadyLogged,
       refunded: refundedCount,
+      newlyRefunded,
+      refundedNotInLedger,
+      refundScanComplete: refundScan.complete,
       remainingCorrupted,
       detailErrors,
-      message: `${baseMessage}${corruptedSuffix}`,
+      message: `${baseMessage}${corruptedSuffix}${refundSuffix}`,
     })
   } catch (error) {
     console.error("[Playerok Sync] Error:", error)
