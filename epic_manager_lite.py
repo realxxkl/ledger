@@ -84,6 +84,11 @@ COMPLETED_REAP_INTERVAL_SEC = 12.0
 MANUAL_REAP_GRACE_SEC = 60.0
 MAX_AUTO_PW_ATTEMPTS_PER_WAVE = 3
 MAX_AUTO_EMAIL_ATTEMPTS_PER_WAVE = 3
+LINK_PAGE_RELOAD_SEC = 45.0
+# A slow link lets queued buyers use the browser slot after this long, then takes it back.
+LINK_SLOT_TURN_SEC = 60.0
+# How long Epic gets to answer a submitted 2FA code before it is tried again.
+CODE_ANSWER_WAIT_SEC = 45.0
 PW_RETRY_COOLDOWNS = (4.5, 8.0, 12.0)
 EMAIL_RETRY_COOLDOWN_RANGE = (3.5, 5.5)
 
@@ -4521,6 +4526,8 @@ class EpicManagerApp:
     def _slot_priority_for_session(self, session):
         if not session:
             return 2
+        if session.get("link_yielded"):
+            return 3
         if (
             bool(session.get("pending_2fa_code"))
             or session.get("state") in ("SUBMITTING_2FA", "LINKING_LEDGER")
@@ -6799,6 +6806,72 @@ class EpicManagerApp:
         )
         return outcome == "email_2fa"
 
+    def _others_waiting_for_slot(self, buyer_key):
+        self._ensure_slot_sync()
+        with self._active_slot_cond:
+            self._prune_dead_slot_waiters_locked()
+            return any(k != buyer_key for k in self._slot_waiters)
+
+    def _yield_slot_while_linking(self, session, ledger_order_id, device_code, deadline):
+        """Let queued buyers go first while this link code stays valid. None = slot is back, keep linking."""
+        buyer_key = session["buyer_key"]
+        session["link_yielded"] = True
+        try:
+            self.set_session_status(buyer_key, "LINKING_LEDGER", "link still valid, letting others go first")
+            self._release_browser_slot(buyer_key)
+            last_poll_at = time.time()
+            while time.time() < deadline and self._session_alive(buyer_key) and not session.get("auto_paused"):
+                time.sleep(1.0)
+                if time.time() - last_poll_at >= 5.0:
+                    last_poll_at = time.time()
+                    result = self._check_link_status(session, ledger_order_id, device_code)
+                    if result is not None:
+                        return result
+                if self._try_acquire_browser_slot_now(buyer_key, priority=3):
+                    return None
+            return None
+        finally:
+            session["link_yielded"] = False
+
+    def _check_link_status(self, session, ledger_order_id, device_code):
+        """True = linked, False = failed, "expired" = code ran out, None = still waiting."""
+        buyer_key = session["buyer_key"]
+        st_code, st_data = self._ledger_post(
+            "/api/epic/status",
+            {"orderId": ledger_order_id, "deviceCode": device_code},
+        )
+        if st_code != 200 or not isinstance(st_data, dict):
+            return None
+        epic_status = st_data.get("status")
+        if epic_status == "completed":
+            disp = st_data.get("displayName") or session.get("buyer_username")
+            vb = st_data.get("vbucksBefore")
+            detail = f"{disp}" + (f" · {vb} VB" if vb is not None else "")
+            session["cred_queue"].clear()
+            session["auto_slept_state"] = None
+            self.set_session_status(buyer_key, "AUTHENTICATED", detail)
+            self._save_session_meta(session)
+            if session.get("cdp"):
+                self._sync_banner_now(session)
+                time.sleep(0.25)
+                if (
+                    bool(getattr(self, "manual_login_mode", False))
+                    and bool(getattr(self, "auto_minimize_on_wait", True))
+                    and not session.get("parked_offscreen")
+                ):
+                    self.minimize_buyer_window(buyer_key)
+            self.set_session_sleeping(buyer_key, True)
+            return True
+        if epic_status == "expired":
+            return "expired"
+        if epic_status == "superseded":
+            self.set_session_status(buyer_key, "AUTH_FAILED", "A newer link replaced this one")
+            return False
+        if epic_status == "error":
+            self.set_session_status(buyer_key, "AUTH_FAILED", str(st_data.get("error") or epic_status)[:50])
+            return False
+        return None
+
     def _run_ledger_auth(self, session):
         buyer_key = session["buyer_key"]
         cdp = session["cdp"]
@@ -6865,10 +6938,18 @@ class EpicManagerApp:
             self.set_session_status(buyer_key, "AUTH_FAILED", str(exc)[:50])
             return False
 
+        # Epic says how long this link code is valid. Keep trying until then instead of giving up early.
+        try:
+            valid_for = float(gen_data.get("expires_in") or 600)
+        except (TypeError, ValueError):
+            valid_for = 600.0
+        deadline = time.time() + max(75.0, valid_for)
         time.sleep(2.0)
-        deadline = time.time() + 75.0
         last_poll_at = 0.0
         last_click_at = 0.0
+        last_on_page_at = time.time()
+        last_minutes = None
+        turn_started_at = time.time()
 
         while time.time() < deadline and self._session_alive(buyer_key):
             if not self._wait_if_paused_or_sleeping(session):
@@ -6877,9 +6958,25 @@ class EpicManagerApp:
             st = self._detect_state_safe(session)
             if st.get("kind") == "CAPTCHA":
                 st = self._wait_while_captcha(session, "LINKING_LEDGER")
-                self.set_session_status(buyer_key, "LINKING_LEDGER")
+                last_minutes = None
 
             now = time.time()
+            minutes = max(1, int((deadline - now + 59) // 60))
+            if minutes != last_minutes:
+                last_minutes = minutes
+                self.set_session_status(buyer_key, "LINKING_LEDGER", f"code valid for {minutes} more min")
+            if st.get("kind") == "ACTIVATE_PAGE" or st.get("kind") in POST_LOGIN_PROMPT_KINDS:
+                last_on_page_at = now
+            elif now - last_on_page_at >= LINK_PAGE_RELOAD_SEC:
+                # Epic wandered off to another page: go back to the same code while it is still valid.
+                last_on_page_at = now
+                try:
+                    cdp.navigate(verify_url)
+                except Exception as exc:
+                    self._log_diag(f"[LINK] reopen failed buyer={buyer_key}: {exc}")
+                time.sleep(2.0)
+                continue
+
             if st.get("kind") in POST_LOGIN_PROMPT_KINDS and now - last_click_at >= 2.0:
                 last_click_at = now
                 self._dismiss_post_login_prompt(session, st.get("kind"))
@@ -6919,39 +7016,25 @@ class EpicManagerApp:
 
             if now - last_poll_at >= 2.5:
                 last_poll_at = now
-                st_code, st_data = self._ledger_post(
-                    "/api/epic/status",
-                    {"orderId": ledger_order_id, "deviceCode": device_code},
-                )
-                if st_code == 200 and isinstance(st_data, dict):
-                    epic_status = st_data.get("status")
-                    if epic_status == "completed":
-                        disp = st_data.get("displayName") or session.get("buyer_username")
-                        vb = st_data.get("vbucksBefore")
-                        detail = f"{disp}" + (f" · {vb} VB" if vb is not None else "")
-                        session["cred_queue"].clear()
-                        session["auto_slept_state"] = None
-                        self.set_session_status(buyer_key, "AUTHENTICATED", detail)
-                        self._save_session_meta(session)
-                        if session.get("cdp"):
-                            self._sync_banner_now(session)
-                            time.sleep(0.25)
-                            if (
-                                bool(getattr(self, "manual_login_mode", False))
-                                and bool(getattr(self, "auto_minimize_on_wait", True))
-                                and not session.get("parked_offscreen")
-                            ):
-                                self.minimize_buyer_window(buyer_key)
-                        self.set_session_sleeping(buyer_key, True)
-                        return True
-                    if epic_status in ("expired", "error"):
-                        err_txt = st_data.get("error") or epic_status
-                        self.set_session_status(buyer_key, "AUTH_FAILED", str(err_txt)[:50])
-                        return False
+                result = self._check_link_status(session, ledger_order_id, device_code)
+                if result == "expired":
+                    break
+                if result is not None:
+                    return result
+
+            if now - turn_started_at >= LINK_SLOT_TURN_SEC and self._others_waiting_for_slot(buyer_key):
+                result = self._yield_slot_while_linking(session, ledger_order_id, device_code, deadline)
+                if result == "expired":
+                    break
+                if result is not None:
+                    return result
+                turn_started_at = last_on_page_at = time.time()
+                last_minutes = None
 
             time.sleep(0.8)
 
-        self.set_session_status(buyer_key, "AUTH_FAILED", "Timed out confirming")
+        if self._session_alive(buyer_key):
+            self.set_session_status(buyer_key, "AUTH_FAILED", "Link code expired. Press Auto for a new one")
         return False
 
     def _resolve_missing_email_wait_state(self, q):
@@ -7730,7 +7813,8 @@ class EpicManagerApp:
                         if check_st.get("kind") in ("MFA_PROMPT", "MFA_METHOD_CHOOSER", "UNKNOWN"):
                             self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
 
-                        deadline = time.time() + 10.0
+                        deadline = time.time() + CODE_ANSWER_WAIT_SEC
+                        next_click_at = time.time() + 10.0
                         saw_terminal = False
                         last_after_st = check_st
                         while time.time() < deadline and self._session_alive(buyer_key):
@@ -7837,7 +7921,23 @@ class EpicManagerApp:
                                     )
                                 saw_terminal = True
                                 break
+                            if after_st.get("kind") == "MFA_PROMPT" and time.time() >= next_click_at:
+                                next_click_at = time.time() + 10.0
+                                self._click_primary_continue_button(cdp, wait_enabled_sec=0.0)
                             time.sleep(0.5)
+                        if (
+                            not saw_terminal
+                            and last_after_st.get("kind") == "MFA_PROMPT"
+                            and last_after_st.get("hasReadyOtpInput")
+                            and session.get("unanswered_2fa_code") != code
+                        ):
+                            # Epic never answered, so the code may still be good. A new email would cancel it.
+                            session["unanswered_2fa_code"] = code
+                            self._clear_2fa_inputs(cdp)
+                            with session["input_lock"]:
+                                if not session.get("pending_2fa_code"):
+                                    session["pending_2fa_code"] = code
+                            continue
                         if (
                             not saw_terminal
                             and last_after_st.get("kind") == "MFA_PROMPT"
