@@ -80,6 +80,8 @@ export async function upsertSingleGameboostOrder(
     gbSession?: GameboostSessionRecord | null
     apiKey?: string | null
     autoGreetingEnabled?: boolean
+    /** Do not create entries for orders already finished before this time (updates still apply). */
+    skipNewFinishedBeforeMs?: number
   },
 ): Promise<{ status: "created" | "updated" | "skipped"; externalOrderId?: string; entryId?: number }> {
   const v2 = options?.v2Normalized ?? null
@@ -199,6 +201,13 @@ export async function upsertSingleGameboostOrder(
   const amountStr = financials.amountUsd.toFixed(2)
   const feeStr = resolvedFee.feeUsd.toFixed(2)
   const isCompleted = isFulfilledOrCompletedStatus(statusInfo.ledgerStatus)
+  if (
+    options?.skipNewFinishedBeforeMs !== undefined &&
+    (isCompleted || statusInfo.isRefunded) &&
+    Date.parse(waitingSince) < options.skipNewFinishedBeforeMs
+  ) {
+    return { status: "skipped", externalOrderId }
+  }
 
   const [inserted] = await db
     .insert(entries)

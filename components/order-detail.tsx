@@ -1,5 +1,6 @@
 "use client"
 
+import { gameboostOrderUrl } from "@/lib/gameboost-order-ref"
 import Link from "next/link"
 import { ArrowLeft, ArrowRight, Check, LoaderCircle, RefreshCw, SlidersHorizontal } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
@@ -233,7 +234,7 @@ export function OrderDetail({ orderId }: { orderId: string }) {
       : null
   const gameboostDealUrl =
     order.u7buyOrderId && isGameboostOrder
-      ? `https://partner.gameboost.com/currencies/orders/${encodeURIComponent(order.u7buyOrderId.replace(/^gb:/i, "").replace(/^#/, ""))}`
+      ? gameboostOrderUrl(order.u7buyOrderId)
       : null
   const externalDealUrl = gameboostDealUrl || u7buyDealUrl || playerokDealUrl
   const externalLabel = gameboostDealUrl ? "GameBoost" : u7buyDealUrl ? "U7BUY" : "PlayerOK"

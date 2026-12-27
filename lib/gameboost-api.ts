@@ -9,6 +9,11 @@ import {
   normalizeGameboostOrderId,
   parseGameboostTimestamp,
 } from "@/lib/gameboost-order-utils"
+import {
+  parseGameboostOrderRef,
+  toGameboostOrderRef,
+  type GameboostOrderKind,
+} from "@/lib/gameboost-order-ref"
 import { sanitizePlatformChatId } from "@/lib/u7buy-order-utils"
 
 export const GAMEBOOST_V2_API_BASE = "https://api.gameboost.com"
@@ -317,6 +322,28 @@ function extractV2ErrorMessage(data: unknown, rawText: string, status: number): 
   return `GameBoost v2 API request failed (HTTP ${status}).`
 }
 
+function gameboostV2OrderPath(orderRef: string | number): string {
+  const { kind, id } = parseGameboostOrderRef(orderRef)
+  return `/v2/${kind}-orders/${encodeURIComponent(id)}`
+}
+
+/** Tags item orders with their "item-" ref so every later lookup reaches the right endpoint. */
+function withGameboostOrderRef(
+  kind: GameboostOrderKind,
+  order: GameboostV2CurrencyOrder,
+): GameboostV2CurrencyOrder {
+  return kind === "item" ? { ...order, id: toGameboostOrderRef("item", order.id) } : order
+}
+
+/** Accepts both documented spellings: "item_order" (conversations) and "ItemOrder" (payments). */
+function gameboostOrderKindFromType(orderType: unknown): GameboostOrderKind | "other" | null {
+  if (typeof orderType !== "string" || !orderType.trim()) return null
+  const compact = orderType.toLowerCase().replace(/[^a-z]/g, "")
+  if (compact.endsWith("currencyorder")) return "currency"
+  if (compact.endsWith("itemorder")) return "item"
+  return "other"
+}
+
 async function gameboostV2Request<T>(
   apiKey: string,
   path: string,
@@ -402,6 +429,7 @@ export async function verifyGameboostApiKey(
 export async function fetchGameboostV2CurrencyOrders(
   apiKey: string,
   opts?: {
+    kind?: GameboostOrderKind
     status?: GameboostV2CurrencyOrderStatus
     page?: number
     perPage?: number
@@ -420,7 +448,8 @@ export async function fetchGameboostV2CurrencyOrders(
   }
   if (opts?.sort?.trim()) params.set("sort", opts.sort.trim())
   const qs = params.toString()
-  const path = qs ? `/v2/currency-orders?${qs}` : "/v2/currency-orders"
+  const kind = opts?.kind ?? "currency"
+  const path = qs ? `/v2/${kind}-orders?${qs}` : `/v2/${kind}-orders`
 
   const res = await gameboostV2Request<{
     data?: GameboostV2CurrencyOrder[]
@@ -433,7 +462,9 @@ export async function fetchGameboostV2CurrencyOrders(
 
   return {
     ok: true,
-    orders: Array.isArray(res.data?.data) ? res.data.data : [],
+    orders: Array.isArray(res.data?.data)
+      ? res.data.data.map((order) => withGameboostOrderRef(kind, order))
+      : [],
     meta: res.data?.meta,
   }
 }
@@ -449,7 +480,7 @@ export async function fetchGameboostV2CurrencyOrder(
   }
   const res = await gameboostV2Request<{ data?: GameboostV2CurrencyOrder }>(
     apiKey,
-    `/v2/currency-orders/${encodeURIComponent(cleanId)}`,
+    gameboostV2OrderPath(cleanId),
     { method: "GET", fetchImpl },
   )
   if (!res.ok) {
@@ -459,7 +490,7 @@ export async function fetchGameboostV2CurrencyOrder(
   if (!order || typeof order !== "object") {
     return { ok: false, status: 404, error: `GameBoost order #${cleanId} returned no data.` }
   }
-  return { ok: true, order }
+  return { ok: true, order: withGameboostOrderRef(parseGameboostOrderRef(cleanId).kind, order) }
 }
 
 export async function completeGameboostV2CurrencyOrder(
@@ -474,12 +505,12 @@ export async function completeGameboostV2CurrencyOrder(
   if (!cleanId) {
     return { ok: false, status: 400, error: "GameBoost order ID is required." }
   }
-  // OpenAPI spec: POST /v2/currency-orders/{currencyOrder}/complete takes NO request body.
+  // OpenAPI spec: POST /v2/{currency,item}-orders/{id}/complete takes NO request body.
   const res = await gameboostV2Request<{
     action?: string
     message?: string
     data?: GameboostV2CurrencyOrder
-  }>(apiKey, `/v2/currency-orders/${encodeURIComponent(cleanId)}/complete`, {
+  }>(apiKey, `${gameboostV2OrderPath(cleanId)}/complete`, {
     method: "POST",
     body: undefined,
     fetchImpl,
@@ -491,7 +522,9 @@ export async function completeGameboostV2CurrencyOrder(
 
   return {
     ok: true,
-    order: res.data?.data ?? null,
+    order: res.data?.data
+      ? withGameboostOrderRef(parseGameboostOrderRef(cleanId).kind, res.data.data)
+      : null,
     message: typeof res.data?.message === "string" ? res.data.message : null,
   }
 }
@@ -510,7 +543,7 @@ export async function sendGameboostV2CurrencyOrderMessage(
 
   const res = await gameboostV2Request<{ message?: string; data?: unknown }>(
     apiKey,
-    `/v2/currency-orders/${encodeURIComponent(cleanId)}/messages`,
+    `${gameboostV2OrderPath(cleanId)}/messages`,
     {
       method: "POST",
       body: { message: cleanMsg },
@@ -541,7 +574,7 @@ export async function fetchGameboostV2CurrencyOrderMessages(
   const res = await gameboostV2Request<{
     data?: GameboostV2Message[]
     message?: string
-  }>(apiKey, `/v2/currency-orders/${encodeURIComponent(cleanId)}/messages`, {
+  }>(apiKey, `${gameboostV2OrderPath(cleanId)}/messages`, {
     method: "GET",
     fetchImpl,
   })
@@ -556,7 +589,7 @@ export async function fetchGameboostV2CurrencyOrderMessages(
 
 export async function fetchGameboostV2Conversations(
   apiKey: string,
-  opts?: { limit?: number; cursor?: string; orderType?: string; fetchImpl?: typeof fetch },
+  opts?: { limit?: number; cursor?: string; fetchImpl?: typeof fetch },
 ): Promise<
   | {
       ok: true
@@ -586,12 +619,12 @@ export async function fetchGameboostV2Conversations(
 
   const list = Array.isArray(res.data?.data) ? res.data.data : []
   const conversationsByOrderId = new Map<string, string>()
-  const wantedType = opts?.orderType?.trim().toLowerCase() || "currency_order"
   for (const conv of list) {
     const convId = sanitizePlatformChatId(typeof conv.id === "string" ? conv.id : null)
-    const orderId = conv.order_id !== undefined && conv.order_id !== null ? normalizeGameboostOrderId(conv.order_id) : ""
-    const convType = typeof conv.order_type === "string" ? conv.order_type.trim().toLowerCase() : ""
-    if (convId && orderId && (!convType || convType === wantedType)) {
+    const kind = gameboostOrderKindFromType(conv.order_type) ?? "currency"
+    if (kind === "other") continue
+    const orderId = toGameboostOrderRef(kind, conv.order_id)
+    if (convId && orderId) {
       conversationsByOrderId.set(orderId, convId)
     }
   }
@@ -611,7 +644,7 @@ export async function fetchGameboostV2Conversations(
 
 export async function fetchGameboostV2CurrencySalePayments(
   apiKey: string,
-  opts?: { page?: number; perPage?: number; fetchImpl?: typeof fetch },
+  opts?: { kind?: GameboostOrderKind; page?: number; perPage?: number; fetchImpl?: typeof fetch },
 ): Promise<
   | {
       ok: true
@@ -622,7 +655,8 @@ export async function fetchGameboostV2CurrencySalePayments(
   | { ok: false; status: number; error: string }
 > {
   const params = new URLSearchParams()
-  params.set("filter[type]", "currency_sale")
+  const kind = opts?.kind ?? "currency"
+  params.set("filter[type]", `${kind}_sale`)
   if (opts?.page && opts.page > 0) params.set("page", String(Math.floor(opts.page)))
   params.set("per_page", String(Math.min(50, Math.max(1, Math.floor(opts?.perPage ?? 50)))))
 
@@ -641,9 +675,8 @@ export async function fetchGameboostV2CurrencySalePayments(
   const payments = Array.isArray(res.data?.data) ? res.data.data : []
   const paymentsByOrderId = new Map<string, { amountUsd: number; amountEur: number }>()
   for (const p of payments) {
-    const orderType = typeof p.order_type === "string" ? p.order_type.trim().toLowerCase() : ""
-    if (orderType && orderType !== "currency_order") continue
-    const orderId = p.order_id !== undefined && p.order_id !== null ? normalizeGameboostOrderId(p.order_id) : ""
+    if ((gameboostOrderKindFromType(p.order_type) ?? kind) !== kind) continue
+    const orderId = toGameboostOrderRef(kind, p.order_id)
     if (!orderId) continue
     const amountUsd = Number(p.amount_usd ?? 0)
     const amountEur = Number(p.amount_eur ?? 0)

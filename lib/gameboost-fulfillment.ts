@@ -18,6 +18,7 @@ import {
   isGameboostOrderRecord,
   normalizeGameboostOrderId,
 } from "@/lib/gameboost-order-utils"
+import { parseGameboostOrderRef } from "@/lib/gameboost-order-ref"
 import {
   gameboostApiMutate,
   gameboostInertiaGet,
@@ -35,6 +36,9 @@ export const GAMEBOOST_COMPLETION_MESSAGE =
   "Done ✅\nWe've logged out of your account and removed your data from our end 😊👍"
 export const GAMEBOOST_AUTH_MESSAGE =
   "Your top-up is currently being processed, you will be notified once it's finished⌛\n\nNote: Due to high system load, the top-up process may take longer than expected."
+
+const GAMEBOOST_ITEM_API_KEY_REQUIRED =
+  "GameBoost item orders need a GameBoost v2 API key. Add one in Settings."
 
 export type GameboostOrderDetail = {
   id?: string | number
@@ -72,6 +76,18 @@ export async function fetchGameboostOrderDetail(
   rawOrderId: string | number,
 ) {
   const cleanId = normalizeGameboostOrderId(rawOrderId)
+  if (parseGameboostOrderRef(cleanId).kind === "item") {
+    // The partner-page fallback only knows currency orders.
+    return {
+      ok: false,
+      status: 400,
+      error: GAMEBOOST_ITEM_API_KEY_REQUIRED,
+      authError: false,
+      props: undefined,
+      order: null,
+      eurToUsdRate: session.eurToUsdRate,
+    }
+  }
   const res = await gameboostInertiaGet<{
     currencyOrder?: GameboostOrderDetail
     exchange_rates?: { eur_to_usd?: number | string }
@@ -552,6 +568,8 @@ export async function fulfillOrderOnGameboost(params: {
             errors.push(`Mark delivered failed: ${v2Complete.error}`)
           }
         }
+      } else if (parseGameboostOrderRef(cleanOrderId).kind === "item") {
+        errors.push(GAMEBOOST_ITEM_API_KEY_REQUIRED)
       } else if (!gbSession) {
         errors.push("No GameBoost v2 API key or partner session configured.")
       } else if (!imageBuffer) {

@@ -12,12 +12,16 @@ import {
   type GameboostV2CurrencyOrder,
 } from "@/lib/gameboost-api"
 import { normalizeGameboostOrderId } from "@/lib/gameboost-order-utils"
+import { parseGameboostOrderRef } from "@/lib/gameboost-order-ref"
 import { gameboostInertiaGet, getLatestGameboostSession } from "@/lib/gameboost-session"
 import { isAutoGreetingEnabled } from "@/lib/marketplace-greeting"
 import { upsertSingleGameboostOrder } from "@/app/api/orders/gameboost/route"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
+
+// The first item sync must not backfill old finished sales that may already be logged by hand.
+const FINISHED_ITEM_ORDER_IMPORT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 
 export async function POST(request: NextRequest) {
   try {
@@ -51,6 +55,7 @@ export async function POST(request: NextRequest) {
     let updated = 0
     let skipped = 0
     let ordersFound = 0
+    let itemOrdersError: string | null = null
 
     if (body && Array.isArray(body.orders)) {
       const rows = body.orders.filter(
@@ -72,13 +77,31 @@ export async function POST(request: NextRequest) {
         else skipped += 1
       }
     } else if (apiKeyInfo) {
-      const [inDeliveryRes, pendingRes, recentRes, paymentsRes, convsRes] = await Promise.all([
+      const [
+        inDeliveryRes,
+        pendingRes,
+        recentRes,
+        paymentsRes,
+        convsRes,
+        itemInDeliveryRes,
+        itemPendingRes,
+        itemRecentRes,
+        itemPaymentsRes,
+      ] = await Promise.all([
         fetchGameboostV2CurrencyOrders(apiKeyInfo.key, { status: "in_delivery", perPage: 50, sort: "-created_at" }),
         fetchGameboostV2CurrencyOrders(apiKeyInfo.key, { status: "pending", perPage: 50, sort: "-created_at" }),
         fetchGameboostV2CurrencyOrders(apiKeyInfo.key, { perPage: 50, sort: "-created_at" }),
         fetchGameboostV2CurrencySalePayments(apiKeyInfo.key, { perPage: 50 }),
         fetchGameboostV2Conversations(apiKeyInfo.key, { limit: 50 }),
+        fetchGameboostV2CurrencyOrders(apiKeyInfo.key, { kind: "item", status: "in_delivery", perPage: 50, sort: "-created_at" }),
+        fetchGameboostV2CurrencyOrders(apiKeyInfo.key, { kind: "item", status: "pending", perPage: 50, sort: "-created_at" }),
+        fetchGameboostV2CurrencyOrders(apiKeyInfo.key, { kind: "item", perPage: 50, sort: "-created_at" }),
+        fetchGameboostV2CurrencySalePayments(apiKeyInfo.key, { kind: "item", perPage: 50 }),
       ])
+      // An item failure must not block currency orders, but it has to be visible.
+      for (const res of [itemInDeliveryRes, itemPendingRes, itemRecentRes]) {
+        if (!res.ok) itemOrdersError = res.error || "Could not fetch GameBoost item orders."
+      }
 
       const firstErr = !inDeliveryRes.ok
         ? inDeliveryRes
@@ -95,7 +118,14 @@ export async function POST(request: NextRequest) {
       }
 
       const byOrderId = new Map<string, GameboostV2CurrencyOrder>()
-      for (const batch of [inDeliveryRes, pendingRes, recentRes]) {
+      for (const batch of [
+        inDeliveryRes,
+        pendingRes,
+        recentRes,
+        itemInDeliveryRes,
+        itemPendingRes,
+        itemRecentRes,
+      ]) {
         if (!batch.ok) continue
         for (const ord of batch.orders) {
           const cleanId = normalizeGameboostOrderId(ord.id)
@@ -105,7 +135,10 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      const paymentsByOrderId = paymentsRes.ok ? paymentsRes.paymentsByOrderId : new Map()
+      const paymentsByOrderId = new Map([
+        ...(paymentsRes.ok ? paymentsRes.paymentsByOrderId : []),
+        ...(itemPaymentsRes.ok ? itemPaymentsRes.paymentsByOrderId : []),
+      ])
       const conversationsByOrderId = convsRes.ok ? convsRes.conversationsByOrderId : new Map()
 
       ordersFound = byOrderId.size
@@ -129,6 +162,9 @@ export async function POST(request: NextRequest) {
             gbSession,
             apiKey: apiKeyInfo.key,
             autoGreetingEnabled,
+            ...(parseGameboostOrderRef(cleanId).kind === "item"
+              ? { skipNewFinishedBeforeMs: Date.now() - FINISHED_ITEM_ORDER_IMPORT_WINDOW_MS }
+              : {}),
           },
         )
         if (up.status === "created") created += 1
@@ -189,6 +225,12 @@ export async function POST(request: NextRequest) {
       created,
       updated,
       skipped,
+      ...(itemOrdersError
+        ? {
+            itemOrdersError,
+            message: `GameBoost sync finished, but item orders may be incomplete: ${itemOrdersError}`,
+          }
+        : {}),
     })
   } catch (err) {
     console.error("[GameBoost] POST /api/gameboost/sync-orders failed:", err)

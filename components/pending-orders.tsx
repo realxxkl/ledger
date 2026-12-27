@@ -1,5 +1,6 @@
 "use client"
 
+import { gameboostOrderUrl, parseGameboostOrderRef } from "@/lib/gameboost-order-ref"
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react"
 import Link from "next/link"
 import { Check, LoaderCircle, MessageCircle, PackageCheck, Plus, RefreshCw, Search } from "lucide-react"
@@ -1840,13 +1841,13 @@ export function PendingOrders({
                     </a>
                   ) : order.u7buyOrderId && isGameboostEntry(order) ? (
                     <a
-                      href={`https://partner.gameboost.com/currencies/orders/${encodeURIComponent(order.u7buyOrderId.replace(/^gb:/i, "").replace(/^#/, ""))}`}
+                      href={gameboostOrderUrl(order.u7buyOrderId)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="underline decoration-border underline-offset-2 hover:text-primary"
                       aria-label={`Open GameBoost order ${order.u7buyOrderId}`}
                     >
-                      #{order.u7buyOrderId.replace(/^gb:/i, "").replace(/^#/, "")}
+                      #{parseGameboostOrderRef(order.u7buyOrderId).id}
                     </a>
                   ) : <span>{order.u7buyOrderId}</span>}
                   <span aria-hidden="true">·</span>

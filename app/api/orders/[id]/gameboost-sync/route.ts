@@ -20,6 +20,7 @@ import {
   normalizeGameboostOrderId,
   parseGameboostTimestamp,
 } from "@/lib/gameboost-order-utils"
+import { parseGameboostOrderRef } from "@/lib/gameboost-order-ref"
 import { getLatestGameboostSession } from "@/lib/gameboost-session"
 import { maybeSendGameboostGreeting } from "@/lib/marketplace-greeting"
 import { sanitizePlatformChatId } from "@/lib/u7buy-order-utils"
@@ -138,7 +139,10 @@ export async function POST(
     } else if (apiKeyInfo) {
       const [orderRes, paymentsRes, convsRes] = await Promise.all([
         fetchGameboostV2CurrencyOrder(apiKeyInfo.key, cleanNumericId),
-        fetchGameboostV2CurrencySalePayments(apiKeyInfo.key, { perPage: 50 }),
+        fetchGameboostV2CurrencySalePayments(apiKeyInfo.key, {
+          kind: parseGameboostOrderRef(cleanNumericId).kind,
+          perPage: 50,
+        }),
         !sanitizePlatformChatId(existing.chatId)
           ? fetchGameboostV2Conversations(apiKeyInfo.key, { limit: 50 })
           : Promise.resolve(null),

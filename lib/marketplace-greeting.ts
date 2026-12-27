@@ -149,6 +149,7 @@ export function hasSellerMessageInGameboostV2History(
 
   for (const m of messages) {
     const text =
+      (typeof m.text === "string" && m.text) ||
       (typeof m.message === "string" && m.message) ||
       (typeof m.body === "string" && m.body) ||
       (typeof m.content === "string" && m.content) ||
