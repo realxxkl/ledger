@@ -10,6 +10,7 @@ import { POST as playerokSession } from "@/app/api/playerok/session/route"
 import { POST as u7buyMessages } from "@/app/api/u7buy/messages/route"
 import { POST as u7buySession } from "@/app/api/u7buy/session/route"
 import { POST as u7buySync } from "@/app/api/u7buy/sync-orders/route"
+import { INTERNAL_HEADER, internalKey } from "@/lib/internal-request"
 
 type Handler = (request: NextRequest) => Promise<NextResponse>
 
@@ -41,17 +42,15 @@ export const WORKER_RPC_PATHS: ReadonlySet<string> = new Set<InternalPath>([
   "/api/u7buy/session",
 ])
 
-/** Runs an existing route in-process, so the shared secret never leaves the server. */
+/** Runs an existing route in-process, without any shared secret. */
 export async function callRoute(
   path: InternalPath,
   body: unknown = {},
 ): Promise<{ status: number; data: Record<string, unknown> }> {
-  const secret = process.env.WEBHOOK_SECRET
-  if (!secret) return { status: 500, data: { error: "WEBHOOK_SECRET is not set on the Ledger." } }
   const response = await HANDLERS[path](
     new NextRequest(`http://ledger.internal${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-webhook-secret": secret },
+      headers: { "content-type": "application/json", [INTERNAL_HEADER]: internalKey },
       body: JSON.stringify(body),
     }),
   )

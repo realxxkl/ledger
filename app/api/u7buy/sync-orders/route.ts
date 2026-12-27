@@ -1,3 +1,4 @@
+import { isInternalRequest } from "@/lib/internal-request"
 import { NextRequest, NextResponse } from "next/server"
 import { desc, eq, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
@@ -82,7 +83,7 @@ export async function POST(request: NextRequest) {
   try {
     const sessionUser = await auth.api.getSession({ headers: request.headers }).catch(() => null)
     const webhookSecret = request.headers.get("x-webhook-secret")
-    const isWebhookAuthorized = Boolean(
+    const isWebhookAuthorized = isInternalRequest(request) || Boolean(
       webhookSecret &&
         process.env.WEBHOOK_SECRET &&
         webhookSecret === process.env.WEBHOOK_SECRET,

@@ -1,3 +1,4 @@
+import { isInternalRequest } from "@/lib/internal-request"
 import { NextRequest, NextResponse } from "next/server"
 import { desc, eq, ne } from "drizzle-orm"
 import { auth } from "@/lib/auth"
@@ -14,6 +15,7 @@ function isAuthorized(request: NextRequest, sessionUser: boolean) {
   const webhookSecret = request.headers.get("x-webhook-secret")
   return (
     sessionUser ||
+    isInternalRequest(request) ||
     (Boolean(webhookSecret) &&
       Boolean(process.env.WEBHOOK_SECRET) &&
       webhookSecret === process.env.WEBHOOK_SECRET)

@@ -1,3 +1,4 @@
+import { isInternalRequest } from "@/lib/internal-request"
 import { NextRequest, NextResponse } from "next/server"
 import { auth } from "@/lib/auth"
 import {
@@ -24,6 +25,7 @@ function jsonResponse(body: unknown, status = 200) {
 async function isAuthorized(request: NextRequest): Promise<boolean> {
   const session = await auth.api.getSession({ headers: request.headers }).catch(() => null)
   if (session?.user) return true
+  if (isInternalRequest(request)) return true
   const webhookSecret = request.headers.get("x-webhook-secret")
   return Boolean(
     webhookSecret &&

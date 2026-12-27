@@ -30,6 +30,7 @@ POLL_EVERY_SEC = 20.0
 CHAT_EVERY_SEC = 6.0
 TICK_IDLE_SEC, TICK_BUSY_SEC, TICK_WATCHED_SEC = 10.0, 3.0, 0.7
 MAX_OPEN_LOGINS = 12
+MESSAGE_RETRY_SEC = (5, 15, 30, 60, 120, 300)
 
 KEY_CODES = {
     "Enter": 13, "Backspace": 8, "Tab": 9, "Escape": 27,
@@ -129,18 +130,65 @@ class LedgerLink:
             return self.post("/api/worker/rpc", {"path": path, "payload": payload})
 
         def send_message(msg_id, recipient, text, delay_sec=12.0, **kwargs):
-            if self.paired and msg_id:
+            if not self.paired:
+                return original_send(msg_id, recipient, text, delay_sec, **kwargs)
+            if msg_id:
                 # Take the message back from the extension's outbox so it can only be sent once.
                 with app.outbox_lock:
                     item = next((m for m in app.extension_outbox if m.get("id") == msg_id), None)
-                    if item is not None and item.get("state", "pending") == "pending":
+                    if item is None or item.get("state", "pending") != "pending":
+                        item = None
+                    else:
                         app.extension_outbox.remove(item)
                         app._outbox_events.pop(msg_id, None)
-                        msg_id, delay_sec = None, 0.0
-            return original_send(msg_id, recipient, text, delay_sec, **kwargs)
+                if item is None:
+                    return original_send(msg_id, recipient, text, delay_sec, **kwargs)
+            self._send_to_buyer(recipient, text, kwargs.get("platform") or "playerok")
 
         app._ledger_post = ledger_post
         app._fallback_ledger_send_if_unacked = send_message
+
+    def _send_to_buyer(self, recipient, text, platform):
+        """Send one chat message, retrying only when the Ledger is sure it was not delivered."""
+        platform = self.m.normalize_platform(platform)
+        buyer = recipient.get("buyerUsername")
+
+        def session():
+            with self.app.sessions_lock:
+                return next((s for s in self.app.active_sessions.values() if s.get("buyer_username") == buyer), None)
+
+        waiting_state = None
+        for wait in (*MESSAGE_RETRY_SEC, None):
+            status, data = self.post(
+                "/api/worker/rpc",
+                {"path": f"/api/{platform}/messages", "payload": {"recipients": [recipient], "messageText": text}},
+            )
+            result = (data.get("results") or [{}])[0]
+            outcome = result.get("status")
+            current = session()
+            if outcome == "sent":
+                self.app._log_diag(f"[MSG] sent buyer={buyer}")
+                if current and current.pop("_ledger_message_error", None):
+                    self.app.set_session_status(current["buyer_key"], current.get("state"), None)
+                return
+            error = result.get("detail") or data.get("error") or f"HTTP {status}"
+            self.app._log_diag(f"[MSG] not sent buyer={buyer}: {error}")
+            unsure = status == 0 or outcome == "uncertain"
+            if current:
+                current["_ledger_message_error"] = True
+                label = "Message may not have arrived" if unsure else "Buyer NOT messaged"
+                self.app.set_session_status(
+                    current["buyer_key"], current.get("state"), f"{label}: {str(error)[:90]}"
+                )
+            # No answer or an uncertain one may still have been delivered, so do not risk a duplicate.
+            if unsure or wait is None:
+                return
+            time.sleep(wait)
+            # The order moved on or was closed, so the old message no longer applies.
+            latest = session()
+            if latest is None or latest is not current or waiting_state not in (None, latest.get("state")):
+                return
+            waiting_state = latest.get("state")
 
     # ---------- Sessions ----------
 

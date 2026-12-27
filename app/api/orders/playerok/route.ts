@@ -1,3 +1,4 @@
+import { isInternalRequest } from "@/lib/internal-request"
 import { NextRequest, NextResponse } from "next/server"
 import { desc, eq, sql } from "drizzle-orm"
 import { db } from "@/lib/db"
@@ -55,7 +56,7 @@ export async function OPTIONS() {
 
 export async function POST(request: NextRequest) {
   try {
-    if (process.env.WEBHOOK_SECRET && request.headers.get("x-webhook-secret") !== process.env.WEBHOOK_SECRET) {
+    if (!isInternalRequest(request) && process.env.WEBHOOK_SECRET && request.headers.get("x-webhook-secret") !== process.env.WEBHOOK_SECRET) {
       return jsonResponse({ error: "Unauthorized" }, 401)
     }
 
