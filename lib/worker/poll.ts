@@ -21,6 +21,7 @@ import {
 import { extractDealPriceRub, isPlaceholderPlayerokTitle } from "@/lib/playerok-order-utils"
 import { getLatestPlayerokSession, isPlayerokGraphqlAuthError, playerokFetch, refreshPlayerokSessionCookies } from "@/lib/playerok-session"
 import { normalizeU7buyOrderId } from "@/lib/u7buy-order-utils"
+import { isRecentActiveOrderTimestamp } from "@/lib/marketplace-greeting"
 import { getLatestU7buySession, isTalkjsTokenUsable, u7buyApiFetch } from "@/lib/u7buy-session"
 import { processLinkJobs } from "@/lib/worker/links"
 import { callRoute, type InternalPath } from "@/lib/worker/routes"
@@ -161,11 +162,19 @@ async function pollGameboost(fullDue: boolean): Promise<PollResult> {
 const LINK_TITLE = /(?:log\s*-?\s*in|sign\s*-?\s*in|login|вход)\s*(?:via|by|with|through|по|через)\s*(?:a\s+)?(?:link|url|ссылк)|(?:via|by|по)\s*(?:link|ссылк)/i
 const FORTNITE_TITLE = /fortnite|v[\s-]*bucks|фортнайт|в-?бакс/i
 
+// Gifts are sent to the buyer's username, so they never need a login unless the title asks for one.
+const GIFT_TITLE = /gift|подар|гифт/i
+const LOGIN_TITLE = /log\s*-?\s*in|sign\s*-?\s*in|вход/i
+
+export function isGiftOrder(title: string): boolean {
+  return GIFT_TITLE.test(title) && !LOGIN_TITLE.test(title)
+}
+
 /** Turns orders that arrived after auto-auth was switched on into jobs. Older orders are left alone. */
 export async function createJobs(state: WorkerState): Promise<number> {
   if (!state.enabled || !state.enabled_at) return 0
   const { rows } = await pool.query(
-    `SELECT e.id, e.service, e.vbucks_amount, e.source, e.platform
+    `SELECT e.id, e.service, e.vbucks_amount, e.source, e.platform, e.waiting_since, e.date
        FROM entries e LEFT JOIN auth_jobs j ON j.entry_id = e.id
       WHERE j.id IS NULL
         AND e.created_at >= $1 AND e.created_at > now() - interval '${MAX_ORDER_AGE}'
@@ -179,6 +188,9 @@ export async function createJobs(state: WorkerState): Promise<number> {
   let created = 0
   for (const row of rows) {
     const title = String(row.service ?? "")
+    if (isGiftOrder(title)) continue
+    // An old open order can enter the Ledger late, so check when it was bought, not when it was added.
+    if (!isRecentActiveOrderTimestamp(row.waiting_since, row.date)) continue
     if (!FORTNITE_TITLE.test(title) && !(row.vbucks_amount ?? parseVbucksAmount(title))) continue
     if (hasUsableEpicSession(await getEpicSession(row.id))) continue
     const origin = `${row.source ?? ""} ${row.platform ?? ""}`.toLowerCase()
@@ -194,12 +206,23 @@ export async function createJobs(state: WorkerState): Promise<number> {
 }
 
 /** Orders finished elsewhere no longer need a login. */
-async function closeFinishedJobs() {
+export async function closeFinishedJobs() {
   await pool.query(`
     UPDATE auth_jobs j SET status = 'cancelled', detail = 'Order is ' || LOWER(e.order_status), updated_at = now()
       FROM entries e
      WHERE e.id = j.entry_id AND j.status NOT IN ('done', 'cancelled')
        AND LOWER(COALESCE(e.order_status, '')) IN ('completed', 'delivered', 'fulfilled', 'refunded', 'cancelled')`)
+  // Gift orders picked up before they were recognised: closing the job also closes its browser on the PC.
+  const { rows } = await pool.query(
+    "SELECT j.id, e.service FROM auth_jobs j JOIN entries e ON e.id = j.entry_id WHERE j.status NOT IN ('done', 'cancelled')",
+  )
+  const gifts = rows.filter((row) => isGiftOrder(String(row.service ?? ""))).map((row) => row.id)
+  if (gifts.length > 0) {
+    await pool.query(
+      "UPDATE auth_jobs SET status = 'cancelled', detail = 'Gift order, no login needed', updated_at = now() WHERE id = ANY($1)",
+      [gifts],
+    )
+  }
   await pool.query("DELETE FROM live_frames f USING auth_jobs j WHERE j.id = f.job_id AND j.status IN ('done', 'cancelled')")
   await pool.query("DELETE FROM live_inputs WHERE created_at < now() - interval '1 minute'")
 }
