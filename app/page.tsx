@@ -1,5 +1,6 @@
 "use client"
 
+import Link from "next/link"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { LoaderCircle, Unlock } from "lucide-react"
 import { useLedger } from "@/lib/use-ledger"
@@ -201,6 +202,9 @@ export default function Page() {
                 >
                   Orders
                 </button>
+                <Link href="/live" className="border-2 border-border px-3 py-2 text-xs font-bold uppercase tracking-wider transition-colors hover:border-primary hover:text-primary">
+                  Live logins
+                </Link>
                 <SignOutButton />
               </div>
               {unlockQueueError && (

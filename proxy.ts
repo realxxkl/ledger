@@ -9,6 +9,7 @@ const PUBLIC_PATHS = [
   "/api/orders/playerok",
   "/api/bot",
   "/api/media",
+  "/api/worker",
 ]
 
 const WEBHOOK_SECRET_PATHS = [

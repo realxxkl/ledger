@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from "next/server"
-import { headers } from "next/headers"
 import { and, desc, eq, or, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
@@ -120,7 +119,7 @@ async function resolveLedgerOrderId(body: Record<string, unknown>): Promise<numb
 
 export async function POST(request: NextRequest) {
   try {
-    const reqHeaders = await headers()
+    const reqHeaders = request.headers
     const session = await auth.api.getSession({ headers: reqHeaders })
     const webhookSecret = reqHeaders.get("x-webhook-secret")
     const isWebhookAuthorized = Boolean(
