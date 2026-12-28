@@ -1276,6 +1276,18 @@ class CredentialQueue:
             }
 
 
+def otp_boxes_js():
+    """JS expression for Epic's one-digit code boxes, first to last."""
+    return (
+        f"(() => {{ {SHARED_VISIBILITY_JS}\n "
+        "return Array.from(document.querySelectorAll('input'))"
+        ".filter(el => !el.disabled && !el.readOnly && isVisible(el, 16, 16) "
+        "&& !['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].includes((el.type || '').toLowerCase()) "
+        "&& (Number(el.maxLength) === 1 || /code|otp|digit|pin/i.test(getInputMeta(el))))"
+        ".sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left); })()"
+    )
+
+
 class CDPClient:
     """Thread-safe Chrome DevTools Protocol client for one buyer Chrome instance."""
 
@@ -1618,120 +1630,118 @@ class CDPClient:
         )
         return bool(verified)
 
+    def _focus_otp_box(self, boxes_expr, idx):
+        """Put the cursor in one code box and make sure it stays there."""
+        for _ in range(4):
+            self.eval_js(
+                f"""
+                const b = {boxes_expr}[{int(idx)}];
+                if (b && document.activeElement !== b) b.focus();
+                return true;
+                """
+            )
+            time.sleep(0.04)
+            if self.eval_js(f"const b = {boxes_expr}[{int(idx)}]; return Boolean(b) && document.activeElement === b;"):
+                return True
+        return False
+
+    def reset_otp_boxes(self, boxes_expr):
+        """Empty the code boxes and leave the cursor in the first one.
+
+        Epic moves the cursor to the next box on every input event, so boxes that are already empty
+        are left alone and filled ones are emptied from last to first.
+        """
+        try:
+            self.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except Exception:
+            pass
+        for _ in range(6):
+            left = self.eval_js(
+                f"""
+                const boxes = {boxes_expr}.slice(0, 6);
+                const filled = boxes.map((b, i) => (b.value ? i : -1)).filter(i => i >= 0);
+                return filled.length ? filled[filled.length - 1] : -1;
+                """
+            )
+            if not isinstance(left, int) or left < 0:
+                break
+            for idx in range(left, -1, -1):
+                self.eval_js(
+                    f"""
+                    const b = {boxes_expr}[{idx}];
+                    if (!b || !b.value) return false;
+                    b.focus();
+                    const tracker = b._valueTracker;
+                    if (tracker) tracker.setValue('__clear__');
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                    if (setter) setter.call(b, ''); else b.value = '';
+                    b.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'deleteContentBackward' }}));
+                    return true;
+                    """
+                )
+                time.sleep(0.02)
+            time.sleep(0.05)
+        # Late cursor moves from the clearing above land within a moment; settle, then take box one.
+        time.sleep(0.08)
+        self.eval_js("if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); return true;")
+        return self._focus_otp_box(boxes_expr, 0)
+
     def fill_2fa_code(self, code):
         digits = re.sub(r"\D", "", str(code or ""))
         if len(digits) != 6:
             return False
 
-        otp_boxes_list_expr = (
-            f"(() => {{ {SHARED_VISIBILITY_JS}\n "
-            "return Array.from(document.querySelectorAll('input'))"
-            ".filter(el => !el.disabled && !el.readOnly && isVisible(el, 16, 16) "
-            "&& !['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].includes((el.type || '').toLowerCase()) "
-            "&& (Number(el.maxLength) === 1 || /code|otp|digit|pin/i.test(getInputMeta(el))))"
-            ".sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left); })()"
-        )
+        otp_boxes_list_expr = otp_boxes_js()
 
         count = self.eval_js(f"return ({otp_boxes_list_expr}).length;")
         if isinstance(count, int) and count >= 6:
-            clear_all_js = f"""
-            const boxes = {otp_boxes_list_expr}.slice(0, 6);
-            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-            for (const b of boxes) {{
-              if (b.value) {{
-                const tracker = b._valueTracker;
-                if (tracker) tracker.setValue('__clear__');
-                if (setter) setter.call(b, '');
-                else b.value = '';
-                b.dispatchEvent(new Event('input', {{ bubbles: true }}));
-              }}
-            }}
-            const first = boxes[0];
-            if (!first) return null;
-            first.scrollIntoView({{ block: 'center', inline: 'center' }});
-            first.focus();
-            const r = first.getBoundingClientRect();
-            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
-            """
-            first_rect = self.eval_js(clear_all_js)
-            if first_rect:
-                try:
-                    x, y = float(first_rect["x"]), float(first_rect["y"])
-                    self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
-                    self.call(
-                        "Input.dispatchMouseEvent",
-                        {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
-                    )
-                    self.call(
-                        "Input.dispatchMouseEvent",
-                        {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
-                    )
-                except Exception:
-                    pass
+            value_js = f"const bs = {otp_boxes_list_expr}.slice(0, 6); return [bs.length, bs.map(b => b.value || '').join('')];"
 
-            pasted_ok = self.eval_js(
-                f"""
-                const boxes = {otp_boxes_list_expr}.slice(0, 6);
-                const first = boxes[0];
-                if (!first) return false;
-                first.focus();
-                try {{
-                  const dt = new DataTransfer();
-                  dt.setData('text/plain', {json.dumps(digits)});
-                  const evt = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }});
-                  first.dispatchEvent(evt);
-                }} catch (_) {{
-                  return false;
-                }}
-                return true;
-                """
-            )
-            if pasted_ok:
-                time.sleep(0.15)
-                if self.eval_js(
-                    f"const boxes = {otp_boxes_list_expr}.slice(0, 6); "
-                    f"return boxes.length === 6 && boxes.map(b => b.value || '').join('') === {json.dumps(digits)};"
-                ):
+            def entered(wait_sec):
+                """True once all six digits sit in order, or the page took them and moved on."""
+                end = time.time() + wait_sec
+                while True:
+                    got = self.eval_js(value_js)
+                    if isinstance(got, list) and len(got) == 2:
+                        if got[1] == digits or (isinstance(got[0], int) and got[0] < 6):
+                            return True
+                    if time.time() >= end:
+                        return False
+                    time.sleep(0.1)
+
+            # Paste first: it is what a person does. Epic pastes from the box it thinks is active,
+            # so the cursor has to be settled in the first box before anything is entered.
+            if self.reset_otp_boxes(otp_boxes_list_expr):
+                self.eval_js(
+                    f"""
+                    const first = {otp_boxes_list_expr}[0];
+                    if (!first) return false;
+                    try {{
+                      const dt = new DataTransfer();
+                      dt.setData('text/plain', {json.dumps(digits)});
+                      first.dispatchEvent(new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }}));
+                    }} catch (_) {{ return false; }}
+                    return true;
+                    """
+                )
+                if entered(0.8):
                     return True
 
-            self.eval_js(clear_all_js)
-            time.sleep(0.05)
-            for idx in range(6):
-                self.eval_js(
-                    f"""
-                    const boxes = {otp_boxes_list_expr};
-                    const b = boxes[{idx}];
-                    if (b && document.activeElement !== b) b.focus();
-                    """
-                )
-                try:
-                    self.call("Input.insertText", {"text": digits[idx]})
-                except Exception:
-                    pass
-                time.sleep(0.07)
-                self.eval_js(
-                    f"""
-                    const boxes = {otp_boxes_list_expr};
-                    const b = boxes[{idx}];
-                    if (!b || b.value === {json.dumps(digits[idx])}) return true;
-                    const tracker = b._valueTracker;
-                    if (tracker) tracker.setValue('');
-                    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-                    if (setter) setter.call(b, {json.dumps(digits[idx])});
-                    else b.value = {json.dumps(digits[idx])};
-                    b.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: {json.dumps(digits[idx])}, inputType: 'insertText' }}));
-                    b.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                    return b.value === {json.dumps(digits[idx])};
-                    """
-                )
-
-            verified = self.eval_js(
-                f"""
-                const boxes = {otp_boxes_list_expr}.slice(0, 6);
-                return boxes.length === 6 && boxes.map(b => b.value || '').join('') === {json.dumps(digits)};
-                """
-            )
-            return bool(verified)
+            # Paste was not taken: type one digit per box, checking the cursor before each one.
+            for _attempt in range(2):
+                if not self.reset_otp_boxes(otp_boxes_list_expr):
+                    continue
+                for idx in range(6):
+                    if not self._focus_otp_box(otp_boxes_list_expr, idx):
+                        break
+                    try:
+                        self.call("Input.insertText", {"text": digits[idx]})
+                    except Exception:
+                        break
+                    time.sleep(0.07)
+                if entered(0.6):
+                    return True
+            return False
 
         single_expr = (
             f"(() => {{ {SHARED_VISIBILITY_JS}\n "
@@ -5317,8 +5327,15 @@ class EpicManagerApp:
                 return {"ok": True, "stale": True}
 
         handled_kind = None
-        if state in ("WAITING_2FA_EMAIL", "WAITING_2FA_APP"):
+        if state in ("WAITING_2FA_EMAIL", "WAITING_2FA_APP", "RESENDING_2FA", "SUBMITTING_2FA"):
             code = extract_2fa_code(text)
+            if code and state == "RESENDING_2FA" and not (
+                target.get("code_asked_at_ms") or target.get("new_code_sent")
+            ):
+                # Belongs to the email that is being replaced right now.
+                return {"ok": True, "stale": True}
+            if code and state == "SUBMITTING_2FA" and code == target.get("submitting_2fa_code"):
+                return {"ok": True, "duplicate": True}
             if code:
                 with target["input_lock"]:
                     target["pending_2fa_code"] = code
@@ -5337,6 +5354,12 @@ class EpicManagerApp:
                     self._log_diag(
                         f"[CHAT] buyer={target.get('buyer_username')} requested 2FA resend"
                     )
+                elif state in ("WAITING_2FA_EMAIL", "WAITING_2FA_APP") and not target.get("pending_2fa_resend"):
+                    # A code went out seconds ago and another would cancel it, so just say so.
+                    self.send_playerok_message_for_session(target, MSG_RESENT_2FA)
+                    return {"ok": True, "handled": "2fa_already_sent"}
+                else:
+                    return {"ok": True, "ignored": True}
 
         if not handled_kind:
             ignored = {target.get("buyer_username"), target.get("buyer_key")}
@@ -5945,9 +5968,12 @@ class EpicManagerApp:
               const btns = Array.from(document.querySelectorAll('button[type="submit"], button')).filter(
                 b => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && isVisible(b, 20, 14)
               );
-              const submit = btns.find(b => b.type === 'submit' && !/google|apple|facebook|xbox|playstation|nintendo|steam/i.test(b.innerText || ''));
-              if (submit) return submit;
-              return btns.find(b => /^(continue|sign in|log in|next|verify|confirm|allow|send code|продолжить|войти|далее|подтвердить|отправить)$/i.test((b.innerText || '').trim())) || null;
+              // A <button> without a type counts as "submit", so Back or Resend can look like the main button.
+              const label = b => ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.id || '')).trim();
+              const wrong = b => /google|apple|facebook|xbox|playstation|nintendo|steam|\\bback\\b|resend|new code|cancel|close|another|назад|вернуться|повторно|ещ[её] раз|новый код|отмена|другой/i.test(label(b));
+              const ok = btns.filter(b => !wrong(b));
+              const named = b => /^(continue|sign in|log in|next|verify|confirm|allow|send code|продолжить|войти|далее|подтвердить|отправить)$/i.test((b.innerText || '').trim());
+              return ok.find(b => b.type === 'submit' && named(b)) || ok.find(b => b.type === 'submit') || ok.find(named) || null;
             }})()
         """
         deadline = time.time() + max(0.0, float(wait_enabled_sec))
@@ -6050,6 +6076,7 @@ class EpicManagerApp:
                 )
                 return False
 
+        self._note_code_asked(session)
         clicked_email = cdp.click_by_js(
             rf"""
             (() => {{
@@ -6247,25 +6274,10 @@ class EpicManagerApp:
         if not cdp:
             return
         try:
-            cdp.eval_js(
-                f"""
-                {SHARED_VISIBILITY_JS}
-                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-                const inputs = Array.from(document.querySelectorAll('input')).filter(
-                  el => !el.disabled && !el.readOnly && isVisible(el, 16, 16) &&
-                  (Number(el.maxLength) === 1 || /code|otp|digit|pin|totp|mfa|token|one-time-code|код/i.test(getInputMeta(el)))
-                );
-                for (const el of inputs) {{
-                  const tracker = el._valueTracker;
-                  if (tracker) tracker.setValue('__clear__');
-                  if (setter) setter.call(el, '');
-                  else el.value = '';
-                  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                }}
-                return inputs.length;
-                """
-            )
+            boxes = otp_boxes_js()
+            count = cdp.eval_js(f"return ({boxes}).length;")
+            if isinstance(count, int) and count >= 6:
+                cdp.reset_otp_boxes(boxes)
         except Exception:
             pass
 
@@ -6446,6 +6458,7 @@ class EpicManagerApp:
         q = session.get("cred_queue")
         pref_email = session.get("current_email") or (q.get_next_email() if q else "") or ""
         profile_js = self._build_profile_picker_click_js(pref_email)
+        self._note_code_asked(session)
         clicked = False
         for attempt in range(2):
             try:
@@ -6533,8 +6546,7 @@ class EpicManagerApp:
                     return "transient", post_st
                 if switched or (post_st.get("kind") == "MFA_PROMPT" and post_st.get("mfaChannel") == "email"):
                     self._clear_2fa_inputs(cdp)
-                    session["wait_started_at_ms"] = int(time.time() * 1000)
-                    session["last_2fa_resend_at"] = time.time()
+                    self._note_code_sent(session)
                     return "email_2fa", post_st
                 session["mfa_email_unavailable"] = True
                 return "mfa_unavailable", post_st
@@ -6550,16 +6562,14 @@ class EpicManagerApp:
                             return "transient", post_st
                         if switched or (post_st.get("kind") == "MFA_PROMPT" and post_st.get("mfaChannel") == "email"):
                             self._clear_2fa_inputs(cdp)
-                            session["wait_started_at_ms"] = int(time.time() * 1000)
-                            session["last_2fa_resend_at"] = time.time()
+                            self._note_code_sent(session)
                             return "email_2fa", post_st
                     session["mfa_email_unavailable"] = True
                     return "app_2fa", st
 
                 if st.get("hasReadyOtpInput"):
                     self._clear_2fa_inputs(cdp)
-                    session["wait_started_at_ms"] = int(time.time() * 1000)
-                    session["last_2fa_resend_at"] = time.time()
+                    self._note_code_sent(session)
                     return "email_2fa", st
 
             if kind in ("PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER"):
@@ -6572,6 +6582,87 @@ class EpicManagerApp:
             time.sleep(0.35)
 
         return "unknown", last_st
+
+    def _begin_new_code_request(self, session):
+        """From here on only codes that arrive after Epic is asked again count."""
+        session["new_code_sent"] = False
+        session["code_asked_at_ms"] = 0
+
+    def _note_code_asked(self, session):
+        """Called right before the click that makes Epic email a code."""
+        now = time.time()
+        session["code_asked_at_ms"] = int(now * 1000)
+        session["wait_started_at_ms"] = int(now * 1000)
+        session["last_2fa_resend_at"] = now
+
+    def _note_code_sent(self, session):
+        """Epic shows a fresh code page. The buyer is told when the wait starts."""
+        if not session.get("code_asked_at_ms"):
+            self._note_code_asked(session)
+        session["code_asked_at_ms"] = 0
+        session["new_code_sent"] = True
+        session["resend_failures"] = 0
+        with session["input_lock"]:
+            session["pending_2fa_resend"] = False
+
+    def _click_resend_button(self, session):
+        """Press Epic's own Resend button on the code page. True only if the click landed."""
+        cdp = session.get("cdp")
+        st = self._detect_state_safe(session)
+        if st.get("kind") != "MFA_PROMPT" or not st.get("hasResendCode"):
+            return False
+        self.set_session_status(session["buyer_key"], "RESENDING_2FA", "Pressing Resend…")
+        self._note_code_asked(session)
+        try:
+            clicked = bool(cdp.click_by_js(self._build_resend_2fa_click_js()))
+        except Exception:
+            clicked = False
+        self._log_diag(f"[RESEND] buyer={session.get('buyer_username')} resend_button={clicked}")
+        if not clicked:
+            session["code_asked_at_ms"] = 0
+            return False
+        time.sleep(1.2)
+        after = self._detect_state_safe(session)
+        if after.get("kind") != "MFA_PROMPT" or self._is_state_transient_error(after):
+            session["code_asked_at_ms"] = 0
+            return False
+        self._clear_2fa_inputs(cdp)
+        self._note_code_sent(session)
+        return True
+
+    def _finish_resend(self, session, outcome, message, exhausted_state="WAITING_2FA_EMAIL"):
+        """One place that decides what follows a request for a new code."""
+        buyer_key = session["buyer_key"]
+        self._log_diag(f"[RESEND] buyer={session.get('buyer_username')} outcome={outcome}")
+        if outcome in ("logged_in", "stopped"):
+            return
+        if outcome == "email_2fa":
+            session["resend_message"] = message
+            with session["input_lock"]:
+                has_fresh_code = bool(session.get("pending_2fa_code"))
+            if not has_fresh_code:
+                self._enter_wait_and_sleep(session, "WAITING_2FA_EMAIL")
+            return
+        session["auto_slept_state"] = None
+        # The next code page, however it is reached, is announced with this message.
+        session["resend_message"] = message
+        if outcome in ("reauth", "session_expired"):
+            session["notified_2fa"] = False
+            session["resend_message"] = None
+            return
+        if outcome in ("app_2fa", "mfa_unavailable"):
+            return
+        failures = int(session.get("resend_failures") or 0) + 1
+        session["resend_failures"] = failures
+        if outcome != "exhausted" and failures < 2:
+            with session["input_lock"]:
+                if not session.get("pending_2fa_code"):
+                    session["pending_2fa_resend"] = True
+            self.set_session_status(buyer_key, "RESENDING_2FA", f"Not sent yet, trying again ({failures + 1}/2)")
+            time.sleep(1.5)
+            return
+        session["resend_failures"] = 0
+        self._enter_wait_and_sleep(session, exhausted_state, detail="New code NOT sent. Press Resend 2FA")
 
     def _recover_via_back_to_profile(self, session, refresh_after_back=False, context_label="2FA", retry_key=None, _allow_escalate=True):
         """
@@ -6598,12 +6689,17 @@ class EpicManagerApp:
         session["mfa_email_switch_attempted"] = False
         session["mfa_email_unavailable"] = False
         session["auto_slept_state"] = None
-        self._clear_2fa_inputs(cdp)
+        self._begin_new_code_request(session)
+        # Starting on the code page, that same page still showing means Back has not worked yet.
+        # It must not be mistaken for a new code page.
+        from_code_page = self._detect_state_safe(session).get("kind") == "MFA_PROMPT"
 
         settled_targets = (
             ("PROFILE_PICKER", "MFA_METHOD_CHOOSER", "MFA_PROMPT", "PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER", "LOGGED_IN", "ACTIVATE_PAGE")
             + POST_LOGIN_PROMPT_KINDS
         )
+        if from_code_page:
+            settled_targets = tuple(k for k in settled_targets if k != "MFA_PROMPT")
 
         if not refresh_after_back:
             self.set_session_status(buyer_key, "RESENDING_2FA", "Pressing Back button…")
@@ -6663,23 +6759,19 @@ class EpicManagerApp:
                 )
                 return outcome
 
-            if back_res is None and st_back.get("kind") == "MFA_PROMPT" and st_back.get("hasResendCode"):
-                clicked = cdp.click_by_js(self._build_resend_2fa_click_js())
-                if clicked:
-                    time.sleep(0.8)
-                    session["wait_started_at_ms"] = int(time.time() * 1000)
-                    session["last_2fa_resend_at"] = time.time()
+            if from_code_page and st_back.get("kind") == "MFA_PROMPT":
+                # Back never left the code page, so nothing was sent.
+                if self._click_resend_button(session):
                     return "email_2fa"
-
-            if st_back.get("kind") == "MFA_PROMPT" and st_back.get("hasInvalidCodeError"):
-                if st_back.get("hasResendCode"):
-                    clicked = cdp.click_by_js(self._build_resend_2fa_click_js())
-                    if clicked:
-                        time.sleep(0.8)
-                        session["wait_started_at_ms"] = int(time.time() * 1000)
-                        session["last_2fa_resend_at"] = time.time()
-                        return "email_2fa"
-                return "unknown"
+                if _allow_escalate:
+                    return self._recover_via_back_to_profile(
+                        session,
+                        refresh_after_back=True,
+                        context_label=f"{context_label}_STUCK",
+                        retry_key=retry_key or "transient_2fa_retries",
+                        _allow_escalate=False,
+                    )
+                return "retry_needed"
 
             if st_back.get("kind") in ("MFA_METHOD_CHOOSER", "MFA_PROMPT", "PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER"):
                 outcome, _ = self._ensure_email_2fa_after_profile(session, initial_st=st_back)
@@ -6698,7 +6790,7 @@ class EpicManagerApp:
         # Flow 2: transient error ("Epic Games services unavailable", etc.):
         # Back -> Refresh -> Profile Picker (or if not Profile Picker -> Back without refresh -> Profile Picker) -> Email 2FA -> Wait
         step_prefix = f" ({attempt_num}/3)" if attempt_num > 0 else ""
-        self.set_session_status(buyer_key, "RESENDING_2FA", f"Epic error — Back{step_prefix}…")
+        self.set_session_status(buyer_key, "RESENDING_2FA", f"Back{step_prefix}…")
         back_res1 = self._click_epic_back_button(session)
         st_back1 = self._wait_for_epic_settle(
             session, timeout_sec=4.0, min_wait_sec=0.45, target_kinds=settled_targets
@@ -6707,7 +6799,7 @@ class EpicManagerApp:
             self._reset_transient_retries(session)
             return "logged_in"
 
-        self.set_session_status(buyer_key, "RESENDING_2FA", f"Epic error — refreshing{step_prefix}…")
+        self.set_session_status(buyer_key, "RESENDING_2FA", f"Refreshing{step_prefix}…")
         self._reload_epic_page(session)
         st_refresh = self._wait_for_epic_settle(
             session, timeout_sec=8.0, min_wait_sec=0.6, target_kinds=settled_targets
@@ -6785,6 +6877,9 @@ class EpicManagerApp:
             session["wake_event"].clear()
             return "retry_needed"
 
+        if from_code_page and st_back2.get("kind") == "MFA_PROMPT":
+            return "email_2fa" if self._click_resend_button(session) else "retry_needed"
+
         if st_back2.get("kind") in ("MFA_METHOD_CHOOSER", "MFA_PROMPT", "PASSWORD_INPUT", "COMBINED_LOGIN", "EMAIL_INPUT", "PROVIDER_CHOOSER"):
             outcome, _ = self._ensure_email_2fa_after_profile(session, initial_st=st_back2)
             if outcome == "transient":
@@ -6796,15 +6891,6 @@ class EpicManagerApp:
         session["wake_event"].wait(timeout=1.5)
         session["wake_event"].clear()
         return "retry_needed"
-
-    def _try_resend_2fa_code(self, session, wait_cooldown_sec=35.0):
-        outcome = self._recover_via_back_to_profile(
-            session,
-            refresh_after_back=False,
-            context_label="RESEND_2FA",
-            retry_key="transient_resend_retries",
-        )
-        return outcome == "email_2fa"
 
     def _others_waiting_for_slot(self, buyer_key):
         self._ensure_slot_sync()
@@ -7055,7 +7141,16 @@ class EpicManagerApp:
     def _enter_wait_and_sleep(self, session, wait_state, detail=None, notify_flag=None, notify_msg=None):
         buyer_key = session["buyer_key"]
         self.set_session_status(buyer_key, wait_state, detail)
-        if notify_flag and notify_msg and not session.get(notify_flag):
+        if wait_state == "WAITING_2FA_EMAIL" and session.get("new_code_sent"):
+            # Every new code gets exactly one message, whichever way the page was reached.
+            session["new_code_sent"] = False
+            message = session.get("resend_message") or (
+                MSG_RESENT_2FA if session.get("notified_2fa") else MSG_NEED_2FA_EMAIL
+            )
+            session["resend_message"] = None
+            session["notified_2fa"] = True
+            self.send_playerok_message_for_session(session, message, dedup_window_sec=0.0)
+        elif notify_flag and notify_msg and not session.get(notify_flag):
             session[notify_flag] = True
             session["wait_started_at_ms"] = int(time.time() * 1000)
             self.send_playerok_message_for_session(session, notify_msg)
@@ -7734,32 +7829,7 @@ class EpicManagerApp:
                                 context_label="RESEND_2FA",
                                 retry_key="transient_2fa_retries",
                             )
-                            with session["input_lock"]:
-                                has_fresh_code = bool(session.get("pending_2fa_code"))
-                            if has_fresh_code:
-                                continue
-                            if outcome == "email_2fa":
-                                session["notified_2fa"] = True
-                                session["wait_started_at_ms"] = int(time.time() * 1000)
-                                session["last_2fa_resend_at"] = time.time()
-                                self.send_playerok_message_for_session(session, MSG_RESENT_2FA)
-                                self._enter_wait_and_sleep(
-                                    session,
-                                    "WAITING_2FA_EMAIL",
-                                    notify_flag="notified_2fa",
-                                    notify_msg=MSG_RESENT_2FA,
-                                )
-                            elif outcome == "exhausted":
-                                self._enter_wait_and_sleep(
-                                    session,
-                                    "WAITING_2FA_EMAIL",
-                                    detail="Epic temporarily unavailable — retry",
-                                )
-                            elif outcome == "reauth":
-                                session["notified_2fa"] = False
-                                session["auto_slept_state"] = None
-                            else:
-                                session["auto_slept_state"] = None
+                            self._finish_resend(session, outcome, MSG_RESENT_2FA)
                             continue
 
                         if not code:
@@ -7777,6 +7847,7 @@ class EpicManagerApp:
                             continue
 
                         session["auto_slept_state"] = None
+                        session["submitting_2fa_code"] = code
                         self.set_session_status(buyer_key, "SUBMITTING_2FA")
                         filled = cdp.fill_2fa_code(code)
                         if not filled:
@@ -7826,6 +7897,11 @@ class EpicManagerApp:
                             if after_st.get("kind") in ("LOGGED_IN", "ACTIVATE_PAGE") + POST_LOGIN_PROMPT_KINDS:
                                 self._reset_transient_retries(session)
                                 session["session_expired_recoveries"] = 0
+                                with session["input_lock"]:
+                                    session["pending_2fa_code"] = None
+                                    session["pending_2fa_resend"] = False
+                                session["new_code_sent"] = False
+                                session["resend_message"] = None
                                 saw_terminal = True
                                 break
                             if self._is_state_session_expired(after_st):
@@ -7846,25 +7922,7 @@ class EpicManagerApp:
                                     context_label="2FA",
                                     retry_key="transient_2fa_retries",
                                 )
-                                with session["input_lock"]:
-                                    has_fresh_code = bool(session.get("pending_2fa_code"))
-                                if outcome == "email_2fa" and not has_fresh_code:
-                                    session["notified_2fa"] = True
-                                    session["wait_started_at_ms"] = int(time.time() * 1000)
-                                    session["last_2fa_resend_at"] = time.time()
-                                    self.send_playerok_message_for_session(session, MSG_RESENT_2FA)
-                                    self._enter_wait_and_sleep(
-                                        session,
-                                        "WAITING_2FA_EMAIL",
-                                        notify_flag="notified_2fa",
-                                        notify_msg=MSG_RESENT_2FA,
-                                    )
-                                elif outcome == "exhausted":
-                                    self._enter_wait_and_sleep(
-                                        session,
-                                        "WAITING_2FA_EMAIL",
-                                        detail="Epic temporarily unavailable — retry",
-                                    )
+                                self._finish_resend(session, outcome, MSG_RESENT_2FA)
                                 saw_terminal = True
                                 break
                             err_low = (after_st.get("errorText") or "").lower()
@@ -7879,46 +7937,19 @@ class EpicManagerApp:
                             if is_invalid:
                                 session["transient_2fa_retries"] = 0
                                 session["auto_slept_state"] = None
-                                session["notified_2fa"] = True
-                                self._clear_2fa_inputs(cdp)
+                                with session["input_lock"]:
+                                    has_fresh_code = bool(session.get("pending_2fa_code"))
+                                if has_fresh_code:
+                                    # The buyer already sent another code. A resend would cancel it.
+                                    saw_terminal = True
+                                    break
                                 outcome = self._recover_via_back_to_profile(
                                     session,
                                     refresh_after_back=False,
                                     context_label="2FA_INVALID",
                                     retry_key="transient_2fa_retries",
                                 )
-                                with session["input_lock"]:
-                                    has_fresh_code = bool(session.get("pending_2fa_code"))
-                                if has_fresh_code or outcome == "logged_in":
-                                    saw_terminal = True
-                                    break
-                                if outcome == "reauth":
-                                    session["notified_2fa"] = False
-                                    saw_terminal = True
-                                    break
-                                if outcome == "exhausted":
-                                    self._enter_wait_and_sleep(
-                                        session,
-                                        "WAITING_2FA_EMAIL",
-                                        detail="Epic temporarily unavailable — retry",
-                                    )
-                                    saw_terminal = True
-                                    break
-                                resent = outcome == "email_2fa"
-                                session["wait_started_at_ms"] = int(time.time() * 1000)
-                                if resent:
-                                    session["last_2fa_resend_at"] = time.time()
-                                self.send_playerok_message_for_session(
-                                    session,
-                                    MSG_INVALID_2FA_RESENT if resent else MSG_INVALID_2FA,
-                                )
-                                if resent:
-                                    self._enter_wait_and_sleep(
-                                        session,
-                                        "WAITING_2FA_EMAIL",
-                                        notify_flag="notified_2fa",
-                                        notify_msg=MSG_INVALID_2FA_RESENT,
-                                    )
+                                self._finish_resend(session, outcome, MSG_INVALID_2FA_RESENT)
                                 saw_terminal = True
                                 break
                             if after_st.get("kind") == "MFA_PROMPT" and time.time() >= next_click_at:
@@ -7949,25 +7980,7 @@ class EpicManagerApp:
                                 context_label="2FA_TIMEOUT",
                                 retry_key="transient_2fa_retries",
                             )
-                            with session["input_lock"]:
-                                has_fresh_code = bool(session.get("pending_2fa_code"))
-                            if outcome == "email_2fa" and not has_fresh_code:
-                                session["notified_2fa"] = True
-                                session["wait_started_at_ms"] = int(time.time() * 1000)
-                                session["last_2fa_resend_at"] = time.time()
-                                self.send_playerok_message_for_session(session, MSG_RESENT_2FA)
-                                self._enter_wait_and_sleep(
-                                    session,
-                                    "WAITING_2FA_EMAIL",
-                                    notify_flag="notified_2fa",
-                                    notify_msg=MSG_RESENT_2FA,
-                                )
-                            elif outcome == "exhausted":
-                                self._enter_wait_and_sleep(
-                                    session,
-                                    "WAITING_2FA_EMAIL",
-                                    detail="Epic temporarily unavailable — retry",
-                                )
+                            self._finish_resend(session, outcome, MSG_RESENT_2FA)
                         continue
 
                     if kind == "EMAIL_INPUT":
