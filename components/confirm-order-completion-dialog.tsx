@@ -2,6 +2,7 @@
 
 import { ImagePlus, LoaderCircle, Receipt, Trash2 } from "lucide-react"
 import { type ChangeEvent, type ClipboardEvent, type DragEvent, useCallback, useEffect, useRef, useState } from "react"
+import { PhoneShotButton } from "@/components/phone-shot-button"
 
 export const DEFAULT_PLAYEROK_COMPLETION_MESSAGE =
   "Готово ✅\nМы вышли из вашей учетной записи и удалили ваши данные со своей стороны 😊👍"
@@ -38,6 +39,8 @@ function dataUrlToFile(dataUrl: string, filename: string): File {
 }
 
 const ALLOWED_PROOF_TYPES = new Set(["image/png", "image/jpeg", "image/webp"])
+/** Time to look at an automatic phone screenshot before it goes to the buyer. */
+const AUTO_SUBMIT_SECONDS = 5
 const MAX_INPUT_PROOF_BYTES = 10 * 1024 * 1024
 const COMPRESS_ABOVE_BYTES = 3.5 * 1024 * 1024
 const MAX_UPLOAD_PROOF_BYTES = 4.2 * 1024 * 1024
@@ -123,6 +126,7 @@ export function ConfirmOrderCompletionDialog({
   gameboostApiConfigured = false,
   submitting = false,
   submitError = "",
+  autoPhoneShot = false,
   onCancel,
   onConfirm,
 }: {
@@ -137,6 +141,8 @@ export function ConfirmOrderCompletionDialog({
   gameboostApiConfigured?: boolean
   submitting?: boolean
   submitError?: string
+  /** Takes a phone screenshot on opening and completes the order after a short look at it. */
+  autoPhoneShot?: boolean
   onCancel: () => void
   onConfirm: (submission: OrderCompletionSubmission) => void
 }) {
@@ -170,6 +176,7 @@ export function ConfirmOrderCompletionDialog({
   const [completionMessage, setCompletionMessage] = useState(defaultMsg)
   const [dragActive, setDragActive] = useState(false)
   const [receiptDragActive, setReceiptDragActive] = useState(false)
+  const [countdown, setCountdown] = useState<number | null>(null)
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -192,6 +199,7 @@ export function ConfirmOrderCompletionDialog({
     setReceiptError("")
     setDragActive(false)
     setReceiptDragActive(false)
+    setCountdown(null)
     setSyncPlayerok(hasMarketplaceSync)
     setCompletionMessage(defaultMsg)
     if (fileInputRef.current) fileInputRef.current.value = ""
@@ -225,6 +233,7 @@ export function ConfirmOrderCompletionDialog({
   const handleSelectedFile = useCallback(async (file: File | null | undefined) => {
     if (!file) return
     setFileError("")
+    setCountdown(null)
     try {
       const prepared = await prepareProofFile(file)
       setProofFile(prepared)
@@ -233,9 +242,24 @@ export function ConfirmOrderCompletionDialog({
     }
   }, [])
 
+  const autoShotUsed = useRef(false)
+  useEffect(() => {
+    if (!open) autoShotUsed.current = false
+  }, [open])
+  const handlePhoneShot = useCallback(
+    async (file: File) => {
+      await handleSelectedFile(file)
+      // Only the first, automatic screenshot completes the order. Retakes wait for the button.
+      if (autoPhoneShot && !autoShotUsed.current) setCountdown(AUTO_SUBMIT_SECONDS)
+      autoShotUsed.current = true
+    },
+    [autoPhoneShot, handleSelectedFile],
+  )
+
   const handleSelectedReceipt = useCallback(async (file: File | null | undefined) => {
     if (!file) return
     setReceiptError("")
+    setCountdown(null)
     try {
       const prepared = await prepareProofFile(file)
       setReceiptFile(prepared)
@@ -288,6 +312,7 @@ export function ConfirmOrderCompletionDialog({
   async function handleFetchGoogleReceipt(uid?: string) {
     if (fetchingReceipt || submitting) return
     setFetchingReceipt(true)
+    setCountdown(null)
     setReceiptError("")
     try {
       const res = await fetch("/api/receipts/google", {
@@ -370,6 +395,35 @@ export function ConfirmOrderCompletionDialog({
     applyPastedFile(pastedFile)
   }
 
+  const receiptMissing =
+    isU7buy && syncPlayerok && !receiptFile && !existingReceiptUrl && !(autoReceiptEnabled && activeReceiptEmail)
+
+  function submit() {
+    setCountdown(null)
+    onConfirm({
+      proofFile,
+      receiptFile: isU7buy ? receiptFile : null,
+      googleReceiptUid: isU7buy ? googleReceiptUid : null,
+      googleReceiptKey: isU7buy ? googleReceiptKey : null,
+      syncPlayerok: hasMarketplaceSync ? syncPlayerok : false,
+      completionMessage: completionMessage.trim() || defaultMsg,
+    })
+  }
+
+  const submitRef = useRef(submit)
+  useEffect(() => {
+    submitRef.current = submit
+  })
+  const counting = open && countdown !== null && !receiptMissing && Boolean(proofFile) && !submitting
+  useEffect(() => {
+    if (!counting) return
+    const timer = setTimeout(() => {
+      if (countdown! > 1) setCountdown(countdown! - 1)
+      else submitRef.current()
+    }, 1000)
+    return () => clearTimeout(timer)
+  }, [counting, countdown])
+
   if (!open) return null
 
   const willHaveProof = Boolean(proofFile || existingProofUrl)
@@ -390,6 +444,8 @@ export function ConfirmOrderCompletionDialog({
       aria-labelledby="complete-order-title"
       aria-describedby="complete-order-description"
       onPaste={handleDialogPaste}
+      // Changing anything by hand means the person is taking over.
+      onInput={() => setCountdown(null)}
       onCancel={(event) => {
         event.preventDefault()
         if (!submitting) onCancel()
@@ -398,6 +454,22 @@ export function ConfirmOrderCompletionDialog({
         isU7buy ? "max-w-2xl" : "max-w-lg"
       } overflow-y-auto border-2 border-border bg-card p-0 text-foreground shadow-2xl backdrop:bg-background/80 backdrop:backdrop-blur-sm`}
     >
+      {counting && previewUrl && (
+        <div role="status" className="sticky top-0 z-10 border-b-2 border-primary bg-card p-5 sm:p-6">
+          <img src={previewUrl} alt="Phone screenshot about to be sent" className="max-h-[40vh] w-full bg-background object-contain" />
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm font-bold">Completing in {countdown}s with this screenshot</p>
+            <button
+              type="button"
+              onClick={() => setCountdown(null)}
+              className="min-h-11 border-2 border-border px-4 text-xs font-bold uppercase tracking-wider hover:border-primary hover:text-primary"
+            >
+              Stop, let me check
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="border-b-2 border-border p-5 sm:p-6">
         <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-primary">Confirm order update</p>
         <h2 id="complete-order-title" className="mt-2 font-display text-2xl font-black uppercase tracking-tight">
@@ -466,6 +538,7 @@ export function ConfirmOrderCompletionDialog({
                       onClick={(e) => {
                         e.stopPropagation()
                         setProofFile(null)
+                        setCountdown(null)
                         setFileError("")
                       }}
                       className="inline-flex items-center gap-1 border border-border bg-background px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground hover:border-destructive hover:text-destructive disabled:opacity-50"
@@ -523,6 +596,12 @@ export function ConfirmOrderCompletionDialog({
                   </p>
                 </div>
               </div>
+            )}
+            <PhoneShotButton auto={autoPhoneShot} disabled={submitting} onShot={handlePhoneShot} />
+            {countdown !== null && receiptMissing && proofFile && (
+              <p role="status" className="mt-2 text-xs font-bold text-fee">
+                Screenshot added. U7BUY also needs the payment receipt, so add it and press complete.
+              </p>
             )}
             {fileError && (
               <p role="alert" className="mt-2 text-xs font-bold text-destructive">
@@ -792,16 +871,7 @@ export function ConfirmOrderCompletionDialog({
         <button
           type="button"
           disabled={submitting}
-          onClick={() =>
-            onConfirm({
-              proofFile,
-              receiptFile: isU7buy ? receiptFile : null,
-              googleReceiptUid: isU7buy ? googleReceiptUid : null,
-              googleReceiptKey: isU7buy ? googleReceiptKey : null,
-              syncPlayerok: hasMarketplaceSync ? syncPlayerok : false,
-              completionMessage: completionMessage.trim() || defaultMsg,
-            })
-          }
+          onClick={submit}
           className="inline-flex items-center justify-center gap-2 border-2 border-primary bg-primary px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
         >
           {submitting && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
