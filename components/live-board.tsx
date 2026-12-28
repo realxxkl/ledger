@@ -4,6 +4,7 @@ import Link from "next/link"
 import { useCallback, useEffect, useRef, useState } from "react"
 import useSWR from "swr"
 import { LiveScreen } from "@/components/live-screen"
+import { PhoneSetup } from "@/components/phone-setup"
 
 type PollInfo = { ok: boolean; error?: string | null; note?: string | null; at: number }
 export type LiveJob = {
@@ -230,6 +231,8 @@ export function LiveBoard() {
       </section>
 
       <LinkMessages key={`${data.linkMessageEn}${data.linkMessageRu}`} data={data} busy={busy !== null} act={act} />
+
+      <PhoneSetup />
 
       <details className="border-2 border-border bg-card p-4" open={!data.paired}>
         <summary className="cursor-pointer font-bold">PC connection</summary>

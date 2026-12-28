@@ -375,6 +375,7 @@ export function PendingOrders({
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null)
   const [updatingOrderStatus, setUpdatingOrderStatus] = useState<"Completed" | "Refunded" | null>(null)
   const [completionConfirmOrder, setCompletionConfirmOrder] = useState<Entry | null>(null)
+  const [completionFromPhone, setCompletionFromPhone] = useState(false)
   const [error, setError] = useState("")
   const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null)
   const [copyingOrderId, setCopyingOrderId] = useState<string | null>(null)
@@ -2047,6 +2048,7 @@ export function PendingOrders({
                       disabled={updatingOrderId === order.id}
                       onClick={() => {
                         setError("")
+                        setCompletionFromPhone(false)
                         setCompletionConfirmOrder(order)
                       }}
                       className="border-2 border-primary bg-primary px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
@@ -2054,6 +2056,18 @@ export function PendingOrders({
                         {updatingOrderId === order.id && updatingOrderStatus === "Completed" && <LoaderCircle className="mr-1 inline size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
                         {updatingOrderId === order.id && updatingOrderStatus === "Completed" ? "Completing…" : "Mark as completed"}
 
+                    </button>
+                    <button
+                      type="button"
+                      disabled={updatingOrderId === order.id}
+                      onClick={() => {
+                        setError("")
+                        setCompletionFromPhone(true)
+                        setCompletionConfirmOrder(order)
+                      }}
+                      className="border-2 border-primary px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-primary transition-colors hover:bg-primary/10 disabled:cursor-wait disabled:opacity-60"
+                    >
+                      Phone screenshot &amp; complete
                     </button>
                     <button
                       type="button"
@@ -2125,6 +2139,7 @@ export function PendingOrders({
       )}
       <ConfirmOrderCompletionDialog
         open={Boolean(completionConfirmOrder)}
+        autoPhoneShot={completionFromPhone}
         orderLabel={completionConfirmOrder?.service ?? "this order"}
         isPlayerokOrder={completionConfirmOrder ? isPlayerokEntry(completionConfirmOrder) : false}
         marketplace={completionConfirmOrder ? entryMarketplace(completionConfirmOrder) : null}
