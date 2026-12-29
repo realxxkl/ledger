@@ -82,7 +82,7 @@ export function PhoneShotButton({ auto = false, disabled = false, onShot }: { au
   }, [auto, snap])
 
   return (
-    <div className="mt-2">
+    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
       <button
         type="button"
         disabled={disabled || busy}
@@ -93,12 +93,12 @@ export function PhoneShotButton({ auto = false, disabled = false, onShot }: { au
         {busy ? "Taking screenshot…" : "Take from phone"}
       </button>
       {!error && !busy && phone && (
-        <span className={`ml-2 text-[10px] font-bold ${phone.online ? "text-positive" : "text-muted-foreground"}`}>
+        <span className={`min-w-0 text-[10px] font-bold ${phone.online ? "text-positive" : "text-muted-foreground"}`}>
           {phone.online ? "Phone ready" : phone.paired ? "Phone off. Turn on Ledger Snap." : "No phone connected. Set it up on the Live page."}
         </span>
       )}
       {error && (
-        <p role="alert" className="mt-1 text-xs font-bold text-destructive">
+        <p role="alert" className="basis-full text-xs font-bold text-destructive">
           {error}
         </p>
       )}

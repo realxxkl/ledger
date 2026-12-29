@@ -128,18 +128,20 @@ export function WithdrawalsPanel({ data, onChange }: { data: LedgerData; onChang
       ) : (
         <ul className="divide-y divide-border">
           {data.withdrawals.map((w) => (
-            <li key={w.id} className="flex items-center justify-between px-5 py-3 text-sm">
-              <div className="flex flex-col">
-                <span className="font-bold">{w.platform}</span>
+            <li key={w.id} className="flex items-center justify-between gap-3 px-5 py-3 text-sm">
+              <div className="flex min-w-0 flex-col">
+                <span className="break-words font-bold">{w.platform}</span>
                 <span className="text-xs text-muted-foreground">{w.date}</span>
               </div>
-              <div className="flex items-center gap-4">
-                <span className="font-display text-lg font-black">{currency(w.amount)}</span>
-                {w.fee > 0 && (
-                  <span className="text-xs uppercase tracking-wider text-negative">
-                    fee {currency(w.fee)}
-                  </span>
-                )}
+              <div className="flex shrink-0 items-center gap-3 sm:gap-4">
+                <div className="flex flex-col items-end sm:flex-row sm:items-center sm:gap-4">
+                  <span className="font-display text-lg font-black">{currency(w.amount)}</span>
+                  {w.fee > 0 && (
+                    <span className="text-xs uppercase tracking-wider text-negative">
+                      fee {currency(w.fee)}
+                    </span>
+                  )}
+                </div>
                 <button
                   onClick={() => remove(w.id)}
                   disabled={busy === w.id}

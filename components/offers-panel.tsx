@@ -725,7 +725,7 @@ export function OffersPanel() {
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search title, ID, category, or game"
+            placeholder="Search title or ID"
             className={`${inputClass} pl-9`}
           />
         </label>
@@ -841,7 +841,7 @@ export function OffersPanel() {
                   )}
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="truncate font-bold text-foreground">{offer.title}</h3>
+                      <h3 className="min-w-0 break-words font-bold text-foreground">{offer.title}</h3>
                       <span className={`border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${offerStatusTone(offer.status)}`}>
                         {offer.status}
                       </span>

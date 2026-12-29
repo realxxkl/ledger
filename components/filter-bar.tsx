@@ -139,7 +139,7 @@ export function FilterBar({
           </details>
         </div>
 
-        <div className="flex gap-1.5">
+        <div className="flex flex-wrap gap-1.5">
           <button onClick={applyToday} className={btnCls}>
             Today
           </button>

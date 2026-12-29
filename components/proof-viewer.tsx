@@ -528,7 +528,7 @@ export function ProofViewer({
                 )
               )}
 
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 grow basis-60">
                 <p className="text-[10px] font-black uppercase tracking-[0.14em] text-positive">
                   In-Game Proof
                 </p>
@@ -626,7 +626,7 @@ export function ProofViewer({
                 )
               )}
 
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 grow basis-60">
                 <p className="text-[10px] font-black uppercase tracking-[0.14em] text-positive">
                   Payment Receipt
                 </p>
@@ -768,7 +768,7 @@ export function ProofViewer({
             )
           )}
 
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 grow basis-60">
             <div className="flex flex-wrap items-center gap-2">
               <p className="text-[10px] font-black uppercase tracking-[0.16em] text-positive">
                 {proofImageUrl ? "Fulfillment Proof" : `${marketplaceLabel} Delivery`}

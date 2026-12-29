@@ -90,7 +90,7 @@ export function BotQueueBanner({
                 </span>
               )}
             </div>
-            <p className="mt-3 text-sm font-bold text-foreground">
+            <p className="mt-3 [overflow-wrap:anywhere] text-sm font-bold text-foreground">
               {botQueue?.reason || "Queue locked after bot error. Verify the phone state before resuming."}
             </p>
             <p className="mt-1 text-xs text-muted-foreground">

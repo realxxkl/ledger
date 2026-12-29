@@ -315,8 +315,8 @@ export function OrderDetail({ orderId }: { orderId: string }) {
           )}
         </div>
       </div>
-      <header className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-border p-5">
-        <div>
+      <header className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-border p-4 sm:p-5">
+        <div className="min-w-0 max-w-full [overflow-wrap:anywhere]">
           <p className="mt-0 text-xs font-bold uppercase tracking-[0.2em] text-muted-foreground">
             Order{" "}
             {externalDealUrl ? (
@@ -331,7 +331,7 @@ export function OrderDetail({ orderId }: { orderId: string }) {
               </a>
             ) : (order.u7buyOrderId || `#${order.id}`)}
           </p>
-          <h2 className="mt-2 font-display text-3xl font-black uppercase tracking-tight">{order.service}</h2>
+          <h2 className="mt-2 font-display text-2xl font-black uppercase tracking-tight sm:text-3xl">{order.service}</h2>
           <p className="mt-2 text-xs uppercase tracking-wider text-muted-foreground">
             {order.platform} · Entry #{order.id}
             {order.epicUsername ? ` · Epic: ${order.epicUsername}` : ""}
@@ -405,14 +405,14 @@ export function OrderDetail({ orderId }: { orderId: string }) {
           )}
         </div>
       </div>
-      <div className="grid gap-4 p-5 sm:grid-cols-2">
+      <div className="grid grid-cols-2 gap-2 p-4 sm:gap-4 sm:p-5">
         <Metric label="Order amount" value={currency(order.orderAmount ?? 0)} />
         <Metric label="Order cost" value={currency(order.orderCost ?? 0)} tone="negative" />
         <Metric label="Platform fee" value={currency(order.orderFee ?? 0)} tone="fee" />
         <Metric label={orderStatusGroup === "In Progress" ? "Profit to be made" : "Profit"} value={currency(displayedProfit)} tone="positive" />
         {order.vbucksBefore !== undefined && <Metric label="VBucks before fulfillment" value={`${order.vbucksBefore} VBucks`} />}
       </div>
-      <div className="border-t-2 border-border p-5">
+      <div className="border-t-2 border-border p-2 sm:p-5">
         <PendingOrders
           entries={[order]}
           presets={data.servicePresets}
@@ -436,5 +436,5 @@ function Metric({ label, value, tone = "default" }: { label: string; value: stri
     fee: "border-fee/50 text-fee",
     positive: "border-positive/40 text-positive",
   }
-  return <div className={`border-2 p-4 ${toneStyles[tone]}`}><p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">{label}</p><p className="mt-2 font-display text-xl font-black">{value}</p></div>
+  return <div className={`min-w-0 border-2 p-3 sm:p-4 ${toneStyles[tone]}`}><p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">{label}</p><p className="mt-2 font-display text-[clamp(0.95rem,4.4vw,1.25rem)] font-black">{value}</p></div>
 }

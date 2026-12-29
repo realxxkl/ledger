@@ -48,7 +48,7 @@ export function SummaryCards({ data }: { data: LedgerData }) {
         return (
           <div
             key={c.label}
-            className="flex flex-col gap-3 border-2 border-border bg-card p-5"
+            className="flex flex-col gap-3 border-2 border-border bg-card p-4 sm:p-5"
           >
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
@@ -56,7 +56,7 @@ export function SummaryCards({ data }: { data: LedgerData }) {
               </span>
               <Icon className="size-4 text-muted-foreground" aria-hidden="true" />
             </div>
-            <span className={`font-display text-3xl font-black tracking-tight ${c.tone}`}>
+            <span className={`font-display text-[clamp(1rem,4.6vw,1.875rem)] font-black leading-tight tracking-tight ${c.tone}`}>
               {c.value}
             </span>
           </div>

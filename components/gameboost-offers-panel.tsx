@@ -389,7 +389,7 @@ export function GameboostOffersPanel() {
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search GameBoost offers…"
+            placeholder="Search offers"
             className={`${inputClass} pl-9`}
           />
         </label>
@@ -493,7 +493,7 @@ export function GameboostOffersPanel() {
                   />
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="truncate font-bold text-foreground">{offer.title}</span>
+                      <span className="min-w-0 break-words font-bold text-foreground">{offer.title}</span>
                       <span
                         className={`border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
                           offer.onSale
@@ -510,7 +510,7 @@ export function GameboostOffersPanel() {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2 lg:shrink-0 lg:flex-nowrap">
                   <label className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                     USD
                     <input
@@ -524,7 +524,7 @@ export function GameboostOffersPanel() {
                           [offer.externalOfferId]: { ...draft, priceUsd: e.target.value },
                         }))
                       }
-                      className="w-24 border-2 border-input bg-background px-2 py-1 text-xs font-bold text-foreground outline-none focus:border-primary"
+                      className="w-28 border-2 border-input bg-background px-2 py-1 text-xs font-bold text-foreground outline-none focus:border-primary"
                     />
                   </label>
                   {previewEur !== null && (

@@ -344,7 +344,7 @@ export function BotHandoffPanel({
       : "Send to Bot"
 
   return (
-    <div className="border-t border-border bg-background/40 p-3">
+    <div className="@container border-t border-border bg-background/40 p-3">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-[10px] font-black uppercase tracking-[0.16em] text-primary">
           <Bot className="size-3.5" aria-hidden="true" />
@@ -388,7 +388,7 @@ export function BotHandoffPanel({
                   : "Bot Error"}
             </p>
             {order.errorReason && (
-              <p className="mt-1 text-xs font-bold text-foreground">{order.errorReason}</p>
+              <p className="mt-1 text-xs font-bold text-foreground [overflow-wrap:anywhere]">{order.errorReason}</p>
             )}
             {isEscalation && (
               <p className="mt-1 text-xs text-muted-foreground">
@@ -412,7 +412,7 @@ export function BotHandoffPanel({
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-[minmax(110px,1fr)_84px_92px_minmax(110px,1fr)_minmax(200px,2fr)]">
+      <div className="grid grid-cols-1 gap-2.5 @md:grid-cols-2 @2xl:grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.3fr)] @5xl:grid-cols-[minmax(0,1.3fr)_100px_110px_minmax(0,1fr)_minmax(0,2.4fr)]">
         <label className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
           Epic Username
           <input
@@ -424,7 +424,7 @@ export function BotHandoffPanel({
               setEpicUsername(event.target.value)
             }}
             placeholder="Epic display name"
-            className="h-9 border-2 border-border bg-card px-2.5 text-xs font-bold text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary disabled:opacity-60"
+            className="h-9 w-full min-w-0 border-2 border-border bg-card px-2.5 text-xs font-bold text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary disabled:opacity-60"
           />
         </label>
 
@@ -441,7 +441,7 @@ export function BotHandoffPanel({
               setCardLast4(event.target.value.replace(/\D/g, "").slice(0, 4))
             }}
             placeholder="1234"
-            className="h-9 border-2 border-border bg-card px-2.5 text-xs font-bold text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary disabled:opacity-60"
+            className="h-9 w-full min-w-0 border-2 border-border bg-card px-2.5 text-xs font-bold text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary disabled:opacity-60"
           />
         </label>
 
@@ -458,7 +458,7 @@ export function BotHandoffPanel({
               setVbucksAmount(event.target.value)
             }}
             placeholder="2800"
-            className="h-9 border-2 border-border bg-card px-2.5 text-xs font-bold text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary disabled:opacity-60"
+            className="h-9 w-full min-w-0 border-2 border-border bg-card px-2.5 text-xs font-bold text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary disabled:opacity-60"
           />
         </label>
 
@@ -473,11 +473,11 @@ export function BotHandoffPanel({
               setPackCombination(event.target.value)
             }}
             placeholder={vbucksAmount ? `Auto: [${vbucksAmount}]` : "e.g. 1000, 1000"}
-            className="h-9 border-2 border-border bg-card px-2.5 text-xs font-bold text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary disabled:opacity-60"
+            className="h-9 w-full min-w-0 border-2 border-border bg-card px-2.5 text-xs font-bold text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary disabled:opacity-60"
           />
         </label>
 
-        <label className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground sm:col-span-2 lg:col-span-1">
+        <label className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground @md:col-span-2 @2xl:col-span-4 @5xl:col-span-1">
           {hasEpicSession ? "Game Login Link (auto on turn)" : "Game Login Link"}
           <div className="flex gap-1.5">
             <input
@@ -490,8 +490,8 @@ export function BotHandoffPanel({
               }}
               placeholder={
                 hasEpicSession
-                  ? "Auto-generated when next in queue"
-                  : "https://www.epicgames.com/id/exchange?..."
+                  ? "Auto on turn"
+                  : "Paste the Epic login link"
               }
               className="h-9 min-w-0 flex-1 border-2 border-border bg-card px-2.5 text-xs font-bold text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary disabled:opacity-60"
             />

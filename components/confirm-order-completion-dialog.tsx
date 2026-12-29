@@ -844,7 +844,7 @@ export function ConfirmOrderCompletionDialog({
                   maxLength={500}
                   onChange={(event) => setCompletionMessage(event.target.value)}
                   placeholder={defaultMsg}
-                  className="mt-1.5 block w-full resize-none border-2 border-border bg-card px-3 py-2 text-sm font-bold text-foreground outline-none focus:border-primary disabled:opacity-60"
+                  className="field-sizing-content mt-1.5 block max-h-60 min-h-16 w-full resize-y border-2 border-border bg-card px-3 py-2 text-sm font-bold text-foreground outline-none focus:border-primary disabled:opacity-60"
                 />
               </label>
             )}

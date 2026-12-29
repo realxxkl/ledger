@@ -247,7 +247,7 @@ function GoogleReceiptDetectorSection({ data, onChange }: { data: LedgerData; on
             required
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            placeholder="Gmail address (e.g. store@gmail.com)"
+            placeholder="Gmail address"
             className={inputCls}
           />
           <input
@@ -255,7 +255,7 @@ function GoogleReceiptDetectorSection({ data, onChange }: { data: LedgerData; on
             required
             value={appPassword}
             onChange={(e) => setAppPassword(e.target.value)}
-            placeholder="16-char Google App Password"
+            placeholder="App password"
             className={inputCls}
           />
         </div>
@@ -668,7 +668,7 @@ function GameboostApiSection({ data, onChange }: { data: LedgerData; onChange: (
             placeholder={
               configured
                 ? "Paste new GameBoost API key to replace existing"
-                : "Paste GameBoost v2 API key from GameBoost Settings -> API"
+                : "Paste your API key"
             }
             className={inputCls}
           />
@@ -790,11 +790,11 @@ function FeesSection({ data, onChange }: { data: LedgerData; onChange: () => voi
           Percent + flat fee applied per platform.
         </p>
       </div>
-      <form onSubmit={save} className="grid grid-cols-3 gap-3 border-b-2 border-border p-5">
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Platform" className={`${inputCls} col-span-3`} />
+      <form onSubmit={save} className="grid grid-cols-2 gap-3 border-b-2 border-border p-5 sm:grid-cols-3">
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Platform" className={`${inputCls} col-span-2 sm:col-span-3`} />
         <input type="number" step="0.01" min="0" value={percent} onChange={(e) => setPercent(e.target.value)} placeholder="Percent %" className={inputCls} />
         <input type="number" step="0.01" min="0" value={flat} onChange={(e) => setFlat(e.target.value)} placeholder="Flat $" className={inputCls} />
-        <button type="submit" disabled={pendingAction !== null} className={primaryBtn}>
+        <button type="submit" disabled={pendingAction !== null} className={`${primaryBtn} col-span-2 sm:col-span-1`}>
           {pendingAction === "Saving platform fees" ? <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Plus className="size-4" aria-hidden="true" />}
           {pendingAction === "Saving platform fees" ? "Saving…" : "Save"}
         </button>
@@ -890,10 +890,10 @@ function PresetsSection({ data, onChange }: { data: LedgerData; onChange: () => 
       <div className="border-b-2 border-border px-5 py-4">
         <h2 className="font-display text-xl font-black uppercase tracking-tight">Service Presets</h2>
       </div>
-      <form onSubmit={add} className="grid grid-cols-3 gap-3 border-b-2 border-border p-5">
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Service name" className={`${inputCls} col-span-2`} />
+      <form onSubmit={add} className="grid grid-cols-1 gap-3 sm:grid-cols-3 border-b-2 border-border p-5">
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Service name" className={`${inputCls} sm:col-span-2`} />
         <input type="number" step="0.01" min="0" value={cost} onChange={(e) => setCost(e.target.value)} placeholder="Cost (USD)" className={inputCls} />
-        <button type="submit" disabled={pendingAction !== null} className={`${primaryBtn} col-span-3 justify-self-start`}>
+        <button type="submit" disabled={pendingAction !== null} className={`${primaryBtn} sm:col-span-3 sm:justify-self-start`}>
           {(pendingAction === "Adding service preset" || pendingAction === "Saving service preset") ? <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Plus className="size-4" aria-hidden="true" />}
           {pendingAction === "Adding service preset" ? "Adding…" : pendingAction === "Saving service preset" ? "Saving…" : "Add Preset"}
         </button>
@@ -907,9 +907,9 @@ function PresetsSection({ data, onChange }: { data: LedgerData; onChange: () => 
           {data.servicePresets.map((p) => (
             <li key={p.id} className="flex items-center justify-between gap-4 px-5 py-3 text-sm">
               {editingId === p.id ? (
-                <div className="grid flex-1 gap-2 sm:grid-cols-[1fr_120px_auto_auto]">
-                  <input value={editingName} onChange={(e) => setEditingName(e.target.value)} className={inputCls} aria-label="Product name" />
-                  <input type="number" min="0" step="0.01" value={editingCost} onChange={(e) => setEditingCost(e.target.value)} className={inputCls} aria-label="Product cost" />
+                <div className="grid min-w-0 flex-1 grid-cols-2 gap-2">
+                  <input value={editingName} onChange={(e) => setEditingName(e.target.value)} className={`${inputCls} col-span-2 min-w-0`} aria-label="Product name" />
+                  <input type="number" min="0" step="0.01" value={editingCost} onChange={(e) => setEditingCost(e.target.value)} className={`${inputCls} col-span-2 min-w-0`} aria-label="Product cost" />
                   <button type="button" disabled={pendingAction !== null} onClick={saveEdit} className={primaryBtn}>
                     {pendingAction === "Saving service preset" && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
                     {pendingAction ? "Saving…" : "Save"}
@@ -919,8 +919,8 @@ function PresetsSection({ data, onChange }: { data: LedgerData; onChange: () => 
                 </div>
               ) : (
                 <>
-                  <span className="font-bold">{p.name}</span>
-                  <div className="flex items-center gap-2">
+                  <span className="min-w-0 break-words font-bold">{p.name}</span>
+                  <div className="flex shrink-0 items-center gap-2">
                     <span className="text-muted-foreground">
                       {currency(p.cost)}
                     </span>

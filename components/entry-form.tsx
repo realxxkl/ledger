@@ -101,11 +101,11 @@ export function EntryForm({
           <input
             value={service}
             onChange={(e) => setService(e.target.value)}
-            placeholder="e.g. Logo design, or type your own"
+            placeholder="Type or pick below"
             className={inputCls}
           />
           {presetNames.length > 0 && (
-            <div className="mt-1 grid grid-cols-2 gap-2">
+            <div className="mt-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
               {presetNames.map((p) => {
                 const active = service === p.name
                 return (
@@ -114,7 +114,7 @@ export function EntryForm({
                     type="button"
                     onClick={() => onSelectService(p.name)}
                     title={p.cost ? `Cost ${currency(p.cost)}` : undefined}
-                    className={`truncate border-2 px-3 py-2 text-left text-sm font-bold uppercase tracking-wider transition-colors ${
+                    className={`break-words border-2 px-3 py-2 text-left text-sm font-bold uppercase tracking-wider transition-colors ${
                       active
                         ? "border-primary bg-primary text-primary-foreground"
                         : "border-input bg-background text-foreground hover:border-primary"

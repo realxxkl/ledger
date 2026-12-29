@@ -294,7 +294,7 @@ function LinkMessages({
 }) {
   const [en, setEn] = useState(data.linkMessageEn)
   const [ru, setRu] = useState(data.linkMessageRu)
-  const area = "mt-1 min-h-32 w-full border-2 border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+  const area = "field-sizing-content mt-1 min-h-32 w-full border-2 border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary"
   return (
     <details className="border-2 border-border bg-card p-4">
       <summary className="cursor-pointer font-bold">

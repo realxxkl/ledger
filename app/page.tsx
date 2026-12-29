@@ -170,7 +170,7 @@ export default function Page() {
               </p>
             </div>
             <div className="flex flex-col items-start gap-3 sm:items-end">
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap gap-2 sm:justify-end">
                 {data?.botQueue?.locked && (
                   <button
                     type="button"
@@ -218,7 +218,7 @@ export default function Page() {
             </div>
           </div>
 
-          <nav className="mt-6 flex gap-2">
+          <nav className="mt-6 flex flex-wrap gap-2">
             {TABS.map((t) => (
               <button
                 key={t.id}

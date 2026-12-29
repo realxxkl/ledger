@@ -1487,7 +1487,7 @@ export function PendingOrders({
             <h2 className="font-display text-xl font-black uppercase tracking-tight">orders</h2>
             <p className="mt-1 text-xs uppercase tracking-wider text-muted-foreground">active order fulfillment</p>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
             <button
               type="button"
               onClick={handleSyncServerOrders}
@@ -1570,13 +1570,13 @@ export function PendingOrders({
           <Plus className="size-4" aria-hidden="true" />
           add new order
         </div>
-        <div className="grid gap-3 sm:grid-cols-[1fr_1fr_180px_auto] sm:items-end">
-          <label className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:items-end lg:grid-cols-[minmax(0,2fr)_minmax(0,1.3fr)_minmax(0,1.3fr)_minmax(0,1fr)_auto]">
+          <label className="flex min-w-0 flex-col gap-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground sm:col-span-2 lg:col-span-1">
             Product name
             <select
               value={productName}
               onChange={(event) => setProductName(event.target.value)}
-              className="h-10 border-2 border-border bg-card px-3 text-sm font-bold tracking-normal text-foreground outline-none focus:border-primary"
+              className="h-10 w-full min-w-0 border-2 border-border bg-card px-3 text-sm font-bold tracking-normal text-foreground outline-none focus:border-primary"
             >
               <option value="">Select a saved product</option>
               {presets.map((preset) => (
@@ -1591,9 +1591,9 @@ export function PendingOrders({
             <select
               value={platform}
               onChange={(event) => setPlatform(event.target.value)}
-              className="h-10 border-2 border-border bg-card px-3 text-sm font-bold tracking-normal text-foreground outline-none focus:border-primary"
+              className="h-10 w-full min-w-0 border-2 border-border bg-card px-3 text-sm font-bold tracking-normal text-foreground outline-none focus:border-primary"
             >
-              <option value="">Select a platform</option>
+              <option value="">Pick platform</option>
               {Object.entries(feeConfig).map(([key, fee]) => (
                 <option key={key} value={key}>{fee.name}</option>
               ))}
@@ -1605,7 +1605,7 @@ export function PendingOrders({
               value={orderId}
               onChange={(event) => setOrderId(event.target.value)}
               placeholder="e.g. U7-1042"
-              className="h-10 border-2 border-border bg-card px-3 text-sm font-bold tracking-normal text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary"
+              className="h-10 w-full min-w-0 border-2 border-border bg-card px-3 text-sm font-bold tracking-normal text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary"
             />
           </label>
           <label className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
@@ -1618,13 +1618,13 @@ export function PendingOrders({
               min="0.01"
               step="0.01"
               placeholder="0.00"
-              className="h-10 border-2 border-border bg-card px-3 text-sm font-bold tracking-normal text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary"
+              className="h-10 w-full min-w-0 border-2 border-border bg-card px-3 text-sm font-bold tracking-normal text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary"
             />
           </label>
           <button
             type="submit"
             disabled={isSaving}
-            className="flex h-10 items-center justify-center gap-2 border-[2px] border-primary bg-primary px-4 text-xs font-bold uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex h-10 items-center justify-center gap-2 whitespace-nowrap border-[2px] sm:col-span-2 lg:col-span-1 border-primary bg-primary px-4 text-xs font-bold uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {isSaving && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
             {isSaving ? "Saving…" : "Add order"}
@@ -1657,9 +1657,11 @@ export function PendingOrders({
             ))}
           </select>
         </label>
-        <Search className="size-4 text-muted-foreground" aria-hidden="true" />
-        <label className="sr-only" htmlFor="order-search">Search orders</label>
-        <input id="order-search" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search order ID, product, platform, or status" className="h-10 min-w-0 flex-1 border-2 border-border bg-background px-3 text-sm outline-none focus:border-primary" />
+        <div className="flex min-w-0 grow basis-full items-center gap-3 lg:basis-0">
+        <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <label className="sr-only" htmlFor="order-search">Search orders by ID, product, platform or status</label>
+        <input id="order-search" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search ID or product" className="h-10 min-w-0 flex-1 border-2 border-border bg-background px-3 text-sm outline-none focus:border-primary" />
+        </div>
       </div>}
 
       {!focusedOrderId && presenceCheckableOrders.length > 0 && (
@@ -1715,7 +1717,7 @@ export function PendingOrders({
               maxLength={2000}
               rows={3}
               placeholder="Write one message to send to each selected buyer"
-              className="mt-2 min-h-20 w-full border-2 border-border bg-background px-3 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-primary"
+              className="field-sizing-content mt-2 max-h-80 min-h-20 w-full border-2 border-border bg-background px-3 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-primary"
               disabled={sendingMessages}
             />
             <div className="mt-2 flex flex-wrap items-center gap-3">
@@ -1804,7 +1806,7 @@ export function PendingOrders({
       ) : (
         <div className="divide-y-2 divide-border">
           {orders.map((order) => (
-            <article key={order.id} className={focusedOrderId ? "grid grid-cols-1 gap-5 px-5 py-5 md:grid-cols-[minmax(0,1fr)_240px] md:items-start" : "grid grid-cols-1 gap-4 px-5 py-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"}>
+            <article key={order.id} className={focusedOrderId ? "grid grid-cols-1 gap-5 px-4 py-5 sm:px-5 md:grid-cols-[minmax(0,1fr)_240px] md:items-start" : "grid grid-cols-1 gap-4 px-4 py-4 sm:px-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"}>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   {!focusedOrderId && (isPlayerokEntry(order) || isU7buyEntry(order) || isGameboostEntry(order)) && order.buyerUsername?.trim() && (
@@ -1815,7 +1817,7 @@ export function PendingOrders({
                       aria-label={`Select buyer ${order.buyerUsername} on order ${order.u7buyOrderId}`}
                     />
                   )}
-                  <Link href={`/orders/${order.id}`} className="truncate font-bold text-foreground underline decoration-border underline-offset-4 hover:text-primary">{order.service}</Link>
+                  <Link href={`/orders/${order.id}`} className="min-w-0 break-words font-bold text-foreground underline decoration-border underline-offset-4 hover:text-primary">{order.service}</Link>
                   <span className="border border-border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                     {order.platform}
                   </span>
@@ -1891,7 +1893,7 @@ export function PendingOrders({
                     </div>
                   </div>
                 )}
-                {focusedOrderId && <div className="mt-4 grid w-full max-w-2xl gap-3 border-l-2 border-primary/50 pl-4">
+                {focusedOrderId && <div className="mt-4 grid w-full max-w-2xl grid-cols-1 gap-3 border-l-2 border-primary/50 pl-3 sm:pl-4">
                   {isTerminalOrderStatus(order.orderStatus) ? (
                     <p className="text-xs font-bold text-primary">
                       {getOrderStatusGroup(order.orderStatus) === "Refunded"
@@ -1975,7 +1977,7 @@ export function PendingOrders({
                       <div className="flex w-full max-w-xl gap-2">
                         <input
                           readOnly
-                          value={exchangeLinks[numericId] || "Generate an exchange code link"}
+                          value={exchangeLinks[numericId] || "Exchange code link"}
                           className="min-w-0 flex-1 border-2 border-border bg-background px-3 py-1.5 text-[10px] text-muted-foreground outline-none"
                           aria-label={`Epic exchange link for order ${order.u7buyOrderId || order.id}`}
                         />
@@ -1992,7 +1994,7 @@ export function PendingOrders({
                       <div className="flex w-full max-w-xl gap-2">
                         <input
                           readOnly
-                          value={fortniteLoginLinks[numericId] || "Generate a Fortnite login link"}
+                          value={fortniteLoginLinks[numericId] || "Fortnite login link"}
                           className="min-w-0 flex-1 border-2 border-border bg-background px-3 py-1.5 text-[10px] text-muted-foreground outline-none"
                           aria-label={`Fortnite login link for order ${order.u7buyOrderId || order.id}`}
                         />
@@ -2127,7 +2129,7 @@ export function PendingOrders({
                     />
                   )}
                   {isTerminalOrderStatus(order.orderStatus) && !order.proofImageUrl && order.errorReason && (
-                    <p className="border border-border bg-background/50 px-3 py-2 text-xs text-muted-foreground">
+                    <p className="border border-border bg-background/50 px-3 py-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                       Bot note: {order.errorReason}
                     </p>
                   )}
