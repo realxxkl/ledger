@@ -1804,7 +1804,7 @@ export function PendingOrders({
       ) : (
         <div className="divide-y-2 divide-border">
           {orders.map((order) => (
-            <article key={order.id} className={focusedOrderId ? "grid gap-5 px-5 py-5 md:grid-cols-[minmax(0,1fr)_minmax(280px,auto)] md:items-center" : "grid gap-4 px-5 py-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"}>
+            <article key={order.id} className={focusedOrderId ? "grid grid-cols-1 gap-5 px-5 py-5 md:grid-cols-[minmax(0,1fr)_240px] md:items-start" : "grid grid-cols-1 gap-4 px-5 py-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"}>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   {!focusedOrderId && (isPlayerokEntry(order) || isU7buyEntry(order) || isGameboostEntry(order)) && order.buyerUsername?.trim() && (
@@ -2042,7 +2042,7 @@ export function PendingOrders({
                   {getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && isConnectedEpicSession(session))))}
                 </span>
                 {focusedOrderId && getOrderStatusGroup(order.orderStatus) === "In Progress" && (
-                  <div className="flex flex-wrap gap-2 sm:justify-end">
+                  <div className="flex w-full flex-col gap-2">
                     <button
                       type="button"
                       disabled={updatingOrderId === order.id}

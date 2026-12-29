@@ -412,7 +412,7 @@ export function BotHandoffPanel({
         </div>
       )}
 
-      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-[minmax(150px,1fr)_100px_110px_minmax(140px,1fr)_minmax(220px,2fr)]">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-[minmax(110px,1fr)_84px_92px_minmax(110px,1fr)_minmax(200px,2fr)]">
         <label className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
           Epic Username
           <input
