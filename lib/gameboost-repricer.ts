@@ -2,8 +2,9 @@ import crypto from "node:crypto"
 import { pool } from "@/lib/db"
 import {
   fetchGameboostV2CompetingOffers,
-  fetchGameboostV2ListedOffers,
+  fetchGameboostV2OwnOffers,
   getGameboostApiKey,
+  readGameboostOfferPrice,
   updateGameboostV2OfferPrice,
   type GameboostV2CurrencyOffer,
   type GameboostV2Failure,
@@ -157,14 +158,18 @@ async function runRound(settings: Settings, mode: "auto" | "manual"): Promise<st
   const apiKey = await getGameboostApiKey()
   if (!apiKey) throw new StopRound("Add your GameBoost API key in Settings first.", 0)
 
-  const list = await fetchGameboostV2ListedOffers(apiKey.key)
+  const list = await fetchGameboostV2OwnOffers(apiKey.key)
   if (!list.ok) {
     raiseIfFatal(list)
     throw new Error(`Could not read your offers: ${list.error}`)
   }
-  const own = list.offers.filter((o) => o.id !== undefined && o.id !== null && (num(o.price_eur) ?? 0) > 0)
+  const listed = list.offers.filter((o) => ["listed", "live", "active"].includes(String(o.status ?? "").toLowerCase()))
+  const own = listed.filter((o) => readGameboostOfferPrice(o, "eur") !== null)
   const ownIds = new Set(own.map((o) => String(o.id)))
   await saveOwnOffers(own)
+  // An empty result must explain itself, or it looks like nothing happened.
+  if (own.length === 0) return explainNoOffers(list.offers, listed)
+  const unreadable = listed.length - own.length
 
   const { rows } = await pool.query(
     `SELECT offer_id, enabled, min_eur, max_eur, below_minimum, rival, same_delivery, parked,
@@ -190,7 +195,34 @@ async function runRound(settings: Settings, mode: "auto" | "manual"): Promise<st
   )
   if (stop) throw stop
   await pool.query("DELETE FROM gb_reprice_log WHERE at < now() - interval '30 days'")
-  return failed ? `${failed} offer(s) could not be checked. See the offer for details.` : null
+  return (
+    [
+      failed ? `${failed} offer(s) could not be checked. See the offer for details.` : "",
+      unreadable ? `${unreadable} offer(s) left out because their price could not be read.` : "",
+    ]
+      .filter(Boolean)
+      .join(" ") || null
+  )
+}
+
+function explainNoOffers(all: GameboostV2CurrencyOffer[], listed: GameboostV2CurrencyOffer[]): string {
+  if (all.length === 0) {
+    return "Your GameBoost API key works, but GameBoost says this account has no top-up offers. Check that the key in Settings belongs to the account with your offers."
+  }
+  if (listed.length === 0) {
+    const counts = new Map<string, number>()
+    for (const o of all) counts.set(String(o.status ?? "no status"), (counts.get(String(o.status ?? "no status")) ?? 0) + 1)
+    return `GameBoost returned ${all.length} offer(s), but none are listed (${[...counts].map(([s, n]) => `${n} ${s}`).join(", ")}). List them first.`
+  }
+  // Field names only: enough to see what changed on GameBoost's side.
+  const sample = listed[0] as Record<string, unknown>
+  const shape = Object.keys(sample)
+    .filter((key) => /price/i.test(key))
+    .map((key) => {
+      const value = sample[key]
+      return `${key}: ${value && typeof value === "object" ? `{${Object.keys(value).join(", ")}}` : value === null ? "empty" : typeof value}`
+    })
+  return `GameBoost returned ${listed.length} listed offer(s), but their prices could not be read (${shape.join("; ") || "no price field"}).`
 }
 
 async function saveOwnOffers(own: GameboostV2CurrencyOffer[]) {
@@ -205,8 +237,8 @@ async function saveOwnOffers(own: GameboostV2CurrencyOffer[]) {
         own.map((o) => ({
           id: String(o.id),
           title: o.title?.trim() || `Offer #${o.id}`,
-          eur: num(o.price_eur),
-          usd: num(o.price_usd),
+          eur: readGameboostOfferPrice(o, "eur"),
+          usd: readGameboostOfferPrice(o, "usd"),
           stock: num(o.stock) === null ? null : Math.min(2_000_000_000, Math.floor(num(o.stock)!)),
         })),
       ),
@@ -248,12 +280,12 @@ async function checkOffer(
     ignoredSellers: splitSellers(settings.ignored_sellers),
     sameDeliveryOnly: row.same_delivery,
   }
-  const own = { id, price: num(mine.price_eur)!, unit: mine.currency_unit?.slug ?? null, deliveryMethod: mine.delivery_method ?? null }
+  const own = { id, price: readGameboostOfferPrice(mine, "eur")!, unit: mine.currency_unit?.slug ?? null, deliveryMethod: mine.delivery_method ?? null }
   const rivals = comparableRivals(
     own,
     res.offers.map((o) => ({
       id: String(o.id),
-      price: num(o.price_eur) ?? 0,
+      price: readGameboostOfferPrice(o, "eur") ?? 0,
       seller: o.seller?.username ?? null,
       stock: num(o.stock),
       minQuantity: num(o.min_quantity) ?? 1,
@@ -309,9 +341,10 @@ async function checkOffer(
     if (updated.status === 401) raiseIfFatal(updated)
     return false
   }
-  const eur = num(updated.offer?.price_eur) ?? decision.price
-  const rate = num(mine.price_usd) && own.price ? num(mine.price_usd)! / own.price : null
-  const usd = num(updated.offer?.price_usd) ?? (rate ? eur * rate : null)
+  const eur = (updated.offer && readGameboostOfferPrice(updated.offer, "eur")) ?? decision.price
+  const usdBefore = readGameboostOfferPrice(mine, "usd")
+  const rate = usdBefore && own.price ? usdBefore / own.price : null
+  const usd = (updated.offer && readGameboostOfferPrice(updated.offer, "usd")) ?? (rate ? eur * rate : null)
   await pool.query("UPDATE gb_reprice_log SET to_eur = $2 WHERE id = $1", [logId, eur])
   await pool.query("UPDATE gb_reprice_offers SET price_eur = $2, price_usd = COALESCE($3, price_usd), drop_allowed_until = NULL WHERE offer_id = $1", [id, eur, usd])
   await pool.query(

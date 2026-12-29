@@ -128,7 +128,7 @@ export function GameboostOffersPanel() {
                 title: typeof row.title === "string" && row.title.trim() ? row.title.trim() : `GameBoost Offer #${id}`,
                 description: typeof row.description === "string" ? row.description.trim() || null : null,
                 price: Number.isFinite(usdVal) ? Number(usdVal.toFixed(2)) : 0,
-                rawPrice: Number.isFinite(eurVal) ? Number(eurVal.toFixed(6)) : 0,
+                rawPrice: Number.isFinite(eurVal) ? Number(eurVal.toFixed(2)) : 0,
                 inventory: stock,
                 deliveryType: typeof dtObj?.format === "string" ? dtObj.format : null,
                 categoryId: "Top Up",
@@ -143,11 +143,15 @@ export function GameboostOffersPanel() {
           .filter(Boolean)
 
         if (operations.length > 0) {
-          await fetch("/api/offers/batch", {
+          const saved = await fetch("/api/offers/batch", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ operations }),
           })
+          if (!saved.ok) {
+            const problem = (await saved.json().catch(() => ({}))) as { error?: string }
+            throw new Error(`GameBoost sent ${operations.length} offers, but they could not be saved: ${problem.error || `HTTP ${saved.status}`}`)
+          }
         }
         const refreshed = await fetch("/api/gameboost/offers")
         const refreshedData = (await refreshed.json().catch(() => ({}))) as {

@@ -881,29 +881,47 @@ export type GameboostV2CurrencyOffer = {
   stock?: number | string | null
   min_quantity?: number | string | null
   delivery_method?: string | null
-  price_eur?: number | string | null
-  price_usd?: number | string | null
+  delivery_time?: { format?: string | null } | null
+  description?: string | null
+  /** Documented as text, but read with readGameboostOfferPrice because other shapes have been seen. */
+  price_eur?: unknown
+  price_usd?: unknown
+  price?: unknown
+}
+
+function readMoney(value: unknown): number | null {
+  if (typeof value === "number" || typeof value === "string") {
+    const n = Number(String(value).replace(/[^\d.,-]/g, "").replace(/,(?=\d{3}(\D|$))/g, "").replace(",", "."))
+    return Number.isFinite(n) && n > 0 ? n : null
+  }
+  if (!value || typeof value !== "object") return null
+  const money = value as Record<string, unknown>
+  return readMoney(money.value) ?? readMoney(money.format) ?? readMoney(money.formatted) ?? readMoney(money.amount)
+}
+
+export function readGameboostOfferPrice(offer: GameboostV2CurrencyOffer, currency: "eur" | "usd"): number | null {
+  return readMoney(offer[`price_${currency}`]) ?? (currency === "eur" ? readMoney(offer.price) : null)
 }
 
 export type GameboostV2Failure = { ok: false; status: number; error: string; data?: unknown; retryAfterSec?: number }
 
-/** Every listed offer. Fails as a whole if one page fails, so a partial list is never taken for the full one. */
-export async function fetchGameboostV2ListedOffers(
+/** Every offer on the account, in any status. Fails as a whole if one page fails, so a partial list is never taken for the full one. */
+export async function fetchGameboostV2OwnOffers(
   apiKey: string,
 ): Promise<{ ok: true; offers: GameboostV2CurrencyOffer[] } | GameboostV2Failure> {
-  const offers: GameboostV2CurrencyOffer[] = []
+  const offers = new Map<string, GameboostV2CurrencyOffer>()
   for (let page = 1; page <= 20; page += 1) {
-    const params = new URLSearchParams({ "filter[status]": "listed", sort: "id", per_page: "50", page: String(page) })
+    const params = new URLSearchParams({ sort: "id", per_page: "50", page: String(page) })
     const res = await gameboostV2Request<{ data?: GameboostV2CurrencyOffer[]; meta?: GameboostV2PaginationMeta }>(
       apiKey,
       `/v2/currency-offers?${params}`,
     )
     if (!res.ok) return res
     if (!Array.isArray(res.data?.data)) return { ok: false, status: 502, error: "GameBoost sent an unexpected offer list." }
-    offers.push(...res.data.data)
+    for (const offer of res.data.data) offers.set(String(offer.id), offer)
     if (res.data.data.length === 0 || page >= Number(res.data.meta?.last_page ?? 1)) break
   }
-  return { ok: true, offers }
+  return { ok: true, offers: [...offers.values()] }
 }
 
 export async function fetchGameboostV2CompetingOffers(

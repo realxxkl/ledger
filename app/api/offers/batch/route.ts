@@ -116,7 +116,7 @@ export async function GET(request: NextRequest) {
       updatedAt: offers.updatedAt,
     }).from(offers)
     const results =
-      platformParam === "playerok" || platformParam === "u7buy"
+      platformParam === "playerok" || platformParam === "u7buy" || platformParam === "gameboost"
         ? await baseSelect.where(eq(offers.platform, platformParam)).orderBy(desc(offers.updatedAt), desc(offers.id))
         : await baseSelect.orderBy(desc(offers.updatedAt), desc(offers.id))
 
@@ -149,7 +149,7 @@ export async function DELETE(request: NextRequest) {
 
     await ensureOffersSchema()
     const platformParam = request.nextUrl.searchParams.get("platform")?.trim().toLowerCase()
-    if (platformParam === "playerok" || platformParam === "u7buy") {
+    if (platformParam === "playerok" || platformParam === "u7buy" || platformParam === "gameboost") {
       await db.delete(offers).where(eq(offers.platform, platformParam))
     } else {
       await db.delete(offers)
@@ -308,16 +308,14 @@ function validateBatch(body: unknown): ValidationResult {
       return { error: `operations[${index}].offer.syncStatus must be one of ${SYNC_STATUSES.join(", ")}.` }
     }
 
-    const platform =
-      typeof offer.platform === "string" && offer.platform.trim().toLowerCase() === "u7buy"
-        ? "u7buy"
-        : "playerok"
+    const platformName = typeof offer.platform === "string" ? offer.platform.trim().toLowerCase() : ""
+    const platform = platformName === "u7buy" || platformName === "gameboost" ? platformName : "playerok"
     const currency =
       typeof offer.currency === "string" && offer.currency.trim()
         ? offer.currency.trim().toUpperCase().slice(0, 10)
-        : platform === "u7buy"
-          ? "USD"
-          : "RUB"
+        : platform === "playerok"
+          ? "RUB"
+          : "USD"
     const lowestPrice =
       offer.lowestPrice === null
         ? null

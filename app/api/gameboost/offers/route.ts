@@ -4,6 +4,7 @@ import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { ensureOffersSchema } from "@/lib/db/ensure-offers-schema"
 import { offers } from "@/lib/db/schema"
+import { fetchGameboostV2OwnOffers, getGameboostApiKey, readGameboostOfferPrice } from "@/lib/gameboost-api"
 import { readGameboostMoneyValue } from "@/lib/gameboost-order-utils"
 import {
   gameboostApiMutate,
@@ -60,37 +61,66 @@ export async function GET(request: NextRequest) {
     let syncedCount = 0
 
     if (shouldSync) {
-      if (!gbSession) {
-        return NextResponse.json(
-          { error: "No GameBoost session saved on Ledger. Open partner.gameboost.com and click [Sync GameBoost] first." },
-          { status: 400 },
-        )
-      }
-
-      const res = await gameboostInertiaGet<{
-        currencyOffers?: { data?: GameboostOfferRow[] }
-        exchange_rates?: { eur_to_usd?: number | string }
-      }>(gbSession, "/top-ups/offers?page=1&per_page=100", {
-        partialComponent: "dashboard/currencies/offers/index/page",
-        partialData: "currencyOffers,exchange_rates",
-        referer: "https://partner.gameboost.com/top-ups/offers",
-      })
-
-      if (!res.ok) {
-        return NextResponse.json(
-          { error: res.error || "Failed to fetch GameBoost offers." },
-          { status: res.authError ? 401 : 502 },
-        )
-      }
-
-      const incomingRate = Number(res.props?.exchange_rates?.eur_to_usd)
-      if (Number.isFinite(incomingRate) && incomingRate > 0) {
-        eurToUsdRate = incomingRate
-      }
-
-      const rows = Array.isArray(res.props?.currencyOffers?.data)
-        ? res.props!.currencyOffers!.data
+      // The official API needs no browser sign-in, so it goes first. The Partner session is the fallback.
+      const apiKey = await getGameboostApiKey()
+      const viaApi = apiKey ? await fetchGameboostV2OwnOffers(apiKey.key) : null
+      let rows: GameboostOfferRow[] = viaApi?.ok
+        ? viaApi.offers.flatMap((o) => {
+            const eur = readGameboostOfferPrice(o, "eur")
+            const usd = readGameboostOfferPrice(o, "usd")
+            if (eur && usd && !(eurToUsdRate && eurToUsdRate > 0)) eurToUsdRate = usd / eur
+            return eur === null
+              ? []
+              : [{
+                  id: o.id,
+                  title: o.title ?? undefined,
+                  description: o.description,
+                  status: o.status ?? undefined,
+                  price: eur,
+                  display_price: usd ?? undefined,
+                  stock: o.stock ?? undefined,
+                  delivery_time: o.delivery_time?.format ? { format: o.delivery_time.format } : null,
+                  delivery_method: o.delivery_method,
+                  game: o.game?.name ? { name: o.game.name } : null,
+                }]
+          })
         : []
+      if (rows.length === 0) {
+        if (!gbSession) {
+          return NextResponse.json(
+            {
+              error:
+                viaApi && !viaApi.ok
+                  ? `GameBoost API: ${viaApi.error}`
+                  : "No GameBoost session saved on Ledger. Open partner.gameboost.com and click [Sync GameBoost] first.",
+            },
+            { status: 400 },
+          )
+        }
+
+        const res = await gameboostInertiaGet<{
+          currencyOffers?: { data?: GameboostOfferRow[] }
+          exchange_rates?: { eur_to_usd?: number | string }
+        }>(gbSession, "/top-ups/offers?page=1&per_page=100", {
+          partialComponent: "dashboard/currencies/offers/index/page",
+          partialData: "currencyOffers,exchange_rates",
+          referer: "https://partner.gameboost.com/top-ups/offers",
+        })
+
+        if (!res.ok) {
+          return NextResponse.json(
+            { error: res.error || "Failed to fetch GameBoost offers." },
+            { status: res.authError ? 401 : 502 },
+          )
+        }
+
+        const incomingRate = Number(res.props?.exchange_rates?.eur_to_usd)
+        if (Number.isFinite(incomingRate) && incomingRate > 0) {
+          eurToUsdRate = incomingRate
+        }
+
+        rows = Array.isArray(res.props?.currencyOffers?.data) ? res.props!.currencyOffers!.data : []
+      }
       const now = new Date()
 
       for (const row of rows) {
