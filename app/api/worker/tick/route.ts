@@ -1,5 +1,6 @@
-import { NextRequest, NextResponse } from "next/server"
+import { after, NextRequest, NextResponse } from "next/server"
 import { pool } from "@/lib/db"
+import { runRepricer } from "@/lib/gameboost-repricer"
 import { buildLoginContext } from "@/lib/worker/marketplaces"
 import { authorizeWorker, getWorkerState, hasOpenManualJobs, selectJobs, setJob, type JobStatus } from "@/lib/worker/store"
 
@@ -28,6 +29,8 @@ export async function POST(request: NextRequest) {
     failed?: Array<{ jobId?: number; error?: string }>
   } | null
   await pool.query("UPDATE worker_state SET last_seen_at = now() WHERE id = 1")
+  // The PC checks in all day, so it doubles as the clock for GameBoost auto-pricing. Runs after the reply.
+  after(() => runRepricer("auto").catch((error) => console.error("[Repricer]", error)))
 
   // A restarted manager has no browsers left, so its unfinished logins start over.
   if (body?.fresh) {
