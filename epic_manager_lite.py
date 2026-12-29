@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import tkinter as tk
 from tkinter import font as tkfont, messagebox, ttk
 import urllib.error
@@ -85,6 +86,8 @@ MANUAL_REAP_GRACE_SEC = 60.0
 MAX_AUTO_PW_ATTEMPTS_PER_WAVE = 3
 MAX_AUTO_EMAIL_ATTEMPTS_PER_WAVE = 3
 LINK_PAGE_RELOAD_SEC = 45.0
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "epic_manager.log")
+_LOG_LOCK = threading.Lock()
 # A slow link lets queued buyers use the browser slot after this long, then takes it back.
 LINK_SLOT_TURN_SEC = 60.0
 # How long Epic gets to answer a submitted 2FA code before it is tried again.
@@ -534,23 +537,40 @@ def is_clean_password_token(token, strict_standalone=False, ignored_tokens=None)
     return True
 
 
+_CODE_LABEL_RE = re.compile(
+    r"\b(?:код|вот|это|мой|ваш|the|my|your|is|it'?s|here|code|epic|2fa|otp|pin)\b", re.IGNORECASE
+)
+_CODE_SEPARATORS = r"[\s.,_\-\u2010-\u2015]"
+
+
+def _plain_text(text):
+    """Full-width digits become normal ones and invisible characters are dropped."""
+    return re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", unicodedata.normalize("NFKC", text))
+
+
 def extract_2fa_code(text):
     if not isinstance(text, str) or not text.strip():
         return None
+    text = _plain_text(text)
+    # A message that holds nothing but the code, however it is spaced: "12 34 56", "123.456".
+    bare = _CODE_LABEL_RE.sub(" ", text).strip(" \t\r\n:;.,!#№*\"'()[]")
+    if (
+        re.fullmatch(rf"\d(?:{_CODE_SEPARATORS}*\d){{5}}", bare)
+        and not DATE_TOKEN_RE.fullmatch(bare)
+    ):
+        return re.sub(r"\D", "", bare)
     cleaned = URL_REGEX.sub(" ", text)
     cleaned = UUID_REGEX.sub(" ", cleaned)
     cleaned = PRICE_REGEX.sub(" ", cleaned)
-    spaced = re.sub(r"\b(\d{3})[\s\-](\d{3})\b", r"\1\2", cleaned)
+    # Two groups of three, but not a slice of a longer number such as a phone number.
+    spaced = re.sub(
+        r"(?<!\d)(?<!\d[\s\-])(\d{3})\s?[\s\-\u2010-\u2015]\s?(\d{3})(?![\s\-]?\d)", r"\1\2", cleaned
+    )
+    labelled = re.findall(r"(?:код|code)\D{0,12}?(?<!\d)(\d{6})(?!\d)", spaced, re.IGNORECASE)
+    if labelled:
+        return labelled[-1]
     matches = CODE_6_REGEX.findall(spaced)
-    if len(matches) == 1:
-        return matches[0]
-    if matches:
-        stripped = cleaned.strip()
-        exact = re.fullmatch(r"(?:код|code)?\s*[:\-]?\s*(\d{6})", stripped, re.IGNORECASE)
-        if exact:
-            return exact.group(1)
-        return matches[-1]
-    return None
+    return matches[-1] if matches else None
 
 
 _RESEND_2FA_RU_RE = re.compile(
@@ -5110,6 +5130,15 @@ class EpicManagerApp:
             print(f"[{ts}] {message}", flush=True)
         except Exception:
             pass
+        # Kept so a missed step can be looked up later. Codes and passwords are never written here.
+        try:
+            with _LOG_LOCK:
+                if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 2_000_000:
+                    os.replace(LOG_PATH, LOG_PATH + ".1")
+                with open(LOG_PATH, "a", encoding="utf-8") as out:
+                    out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+        except Exception:
+            pass
 
     def queue_buyer_from_bridge(self, payload):
         raw_buyer = str(payload.get("buyerUsername") or payload.get("buyer") or "").strip()
@@ -5283,6 +5312,20 @@ class EpicManagerApp:
         done_evt.wait(timeout=10.0)
         return result_box.get("data") or {"ok": False, "error": "Timed out launching buyer browser."}
 
+    @staticmethod
+    def _join_split_code(session, text):
+        """Some buyers send the code as two messages of three digits."""
+        half = _plain_text(text).strip()
+        if not re.fullmatch(r"\d{3}", half):
+            session["half_2fa_code"] = None
+            return None
+        first = session.get("half_2fa_code")
+        if first and time.time() - first[1] < 90.0:
+            session["half_2fa_code"] = None
+            return first[0] + half
+        session["half_2fa_code"] = (half, time.time())
+        return None
+
     def ingest_chat_message_from_bridge(self, payload):
         chat_id = str(payload.get("chatId") or "").strip()
         buyer = str(payload.get("buyer") or payload.get("senderUsername") or "").strip()
@@ -5309,26 +5352,34 @@ class EpicManagerApp:
         if not target:
             return {"ok": True, "ignored": True}
 
+        # Only a message that can be acted on counts as read; otherwise it is looked at again later.
+        state = target.get("state")
+        if state not in WATCHABLE_STATES or state == "MANUAL_LOGIN":
+            return {"ok": True, "ignored": True}
         with target["input_lock"]:
             if msg_id and msg_id in target["seen_message_ids"]:
                 return {"ok": True, "duplicate": True}
             if msg_id:
                 target["seen_message_ids"].add(msg_id)
 
-        state = target.get("state")
-        if state not in WATCHABLE_STATES:
-            return {"ok": True, "ignored": True}
-        if state == "MANUAL_LOGIN":
-            return {"ok": True, "ignored": True}
-
+        # Marketplace clocks are right; this PC's clock may not be, so compare on their time.
+        # Some messages come without a time (0). Those are new, because older ones were already read.
         wait_since = int(target.get("wait_started_at_ms") or 0)
-        if isinstance(created_at_ms, (int, float)) and wait_since > 0:
-            if int(created_at_ms) < wait_since - 5000:
+        if isinstance(created_at_ms, (int, float)) and created_at_ms > 0 and wait_since > 0:
+            early_by = wait_since + int(getattr(self, "clock_offset_ms", 0)) - int(created_at_ms)
+            if early_by > 5000:
+                if extract_2fa_code(text):
+                    self._log_diag(
+                        f"[CHAT] buyer={target.get('buyer_username')} state={state} old code skipped, "
+                        f"sent {early_by / 1000:.0f}s before the current one was requested"
+                    )
                 return {"ok": True, "stale": True}
 
         handled_kind = None
         if state in ("WAITING_2FA_EMAIL", "WAITING_2FA_APP", "RESENDING_2FA", "SUBMITTING_2FA"):
-            code = extract_2fa_code(text)
+            code = extract_2fa_code(text) or self._join_split_code(target, text)
+            if code:
+                self._log_diag(f"[CHAT] buyer={target.get('buyer_username')} state={state} code received")
             if code and state == "RESENDING_2FA" and not (
                 target.get("code_asked_at_ms") or target.get("new_code_sent")
             ):
@@ -5786,7 +5837,13 @@ class EpicManagerApp:
         while self._session_alive(buyer_key):
             sleeping = bool(session.get("sleeping"))
             paused = bool(session.get("auto_paused"))
-            pending_wake = bool(session.get("pending_wake_for_slot"))
+            # A code can arrive in the moment the browser is being put to sleep, after the wake-up
+            # call was already spent. Looking at the code itself means it can never be slept through.
+            pending_wake = bool(
+                session.get("pending_wake_for_slot")
+                or session.get("pending_2fa_code")
+                or session.get("pending_2fa_resend")
+            )
             if paused or (sleeping and not pending_wake):
                 self._release_browser_slot(buyer_key)
                 session["wake_event"].wait(timeout=1.0)
@@ -5798,10 +5855,10 @@ class EpicManagerApp:
             return False
         if not self._acquire_browser_slot(buyer_key):
             return False
-        if session.get("pending_wake_for_slot"):
-            session["pending_wake_for_slot"] = False
-            if session.get("sleeping"):
-                self.set_session_sleeping(buyer_key, False)
+        session["pending_wake_for_slot"] = False
+        if session.get("sleeping") and not self.set_session_sleeping(buyer_key, False):
+            # Chrome is gone, so it cannot wake. Go on, and the loop reports the closed browser.
+            session["sleeping"] = False
         return self._session_alive(buyer_key)
 
     def _detect_state_safe(self, session):
@@ -5953,11 +6010,16 @@ class EpicManagerApp:
         self.set_session_status(buyer_key, "NEEDS_CAPTCHA")
         self.run_on_ui(lambda b=buyer_key: self.focus_buyer_window(b))
         while self._session_alive(buyer_key):
-            if not self._wait_if_paused_or_sleeping(session):
-                return {"kind": "STOPPED"}
+            if session.get("sleeping") or session.get("auto_paused"):
+                if not self._wait_if_paused_or_sleeping(session):
+                    return {"kind": "STOPPED"}
+            # A person has to solve this, which can take long. Other buyers use the slot meanwhile.
+            self._release_browser_slot(buyer_key)
             st = self._detect_state_safe(session)
             if st.get("kind") != "CAPTCHA":
-                return st
+                if not self._wait_if_paused_or_sleeping(session):
+                    return {"kind": "STOPPED"}
+                return self._detect_state_safe(session)
             time.sleep(1.2)
         return {"kind": "STOPPED"}
 
@@ -6593,6 +6655,10 @@ class EpicManagerApp:
         now = time.time()
         session["code_asked_at_ms"] = int(now * 1000)
         session["wait_started_at_ms"] = int(now * 1000)
+        with session["input_lock"]:
+            # The new email cancels every earlier code.
+            session["pending_2fa_code"] = None
+        session["half_2fa_code"] = None
         session["last_2fa_resend_at"] = now
 
     def _note_code_sent(self, session):
@@ -6892,11 +6958,14 @@ class EpicManagerApp:
         session["wake_event"].clear()
         return "retry_needed"
 
-    def _others_waiting_for_slot(self, buyer_key):
+    def _others_waiting_for_slot(self, buyer_key, codes_only=False):
         self._ensure_slot_sync()
         with self._active_slot_cond:
             self._prune_dead_slot_waiters_locked()
-            return any(k != buyer_key for k in self._slot_waiters)
+            waiting = [k for k in self._slot_waiters if k != buyer_key]
+        if not codes_only:
+            return bool(waiting)
+        return any((self.active_sessions.get(k) or {}).get("pending_2fa_code") for k in waiting)
 
     def _yield_slot_while_linking(self, session, ledger_order_id, device_code, deadline):
         """Let queued buyers go first while this link code stays valid. None = slot is back, keep linking."""
@@ -7108,7 +7177,9 @@ class EpicManagerApp:
                 if result is not None:
                     return result
 
-            if now - turn_started_at >= LINK_SLOT_TURN_SEC and self._others_waiting_for_slot(buyer_key):
+            if (
+                now - turn_started_at >= LINK_SLOT_TURN_SEC and self._others_waiting_for_slot(buyer_key)
+            ) or self._others_waiting_for_slot(buyer_key, codes_only=True):
                 result = self._yield_slot_while_linking(session, ledger_order_id, device_code, deadline)
                 if result == "expired":
                     break
@@ -7152,7 +7223,10 @@ class EpicManagerApp:
             self.send_playerok_message_for_session(session, message, dedup_window_sec=0.0)
         elif notify_flag and notify_msg and not session.get(notify_flag):
             session[notify_flag] = True
-            session["wait_started_at_ms"] = int(time.time() * 1000)
+            now_ms = int(time.time() * 1000)
+            sent_ms = int(session.get("password_sent_at_ms") or 0) if notify_flag == "notified_2fa" else 0
+            session["password_sent_at_ms"] = 0
+            session["wait_started_at_ms"] = sent_ms if now_ms - sent_ms < 15 * 60 * 1000 else now_ms
             self.send_playerok_message_for_session(session, notify_msg)
 
         if session.get("auto_slept_state") != wait_state:
@@ -7362,6 +7436,8 @@ class EpicManagerApp:
         )
 
         time.sleep(random.uniform(0.45, 0.85))
+        # Epic may email a code right after this, and quick buyers send it before being asked.
+        session["password_sent_at_ms"] = int(time.time() * 1000)
         self._click_primary_continue_button(cdp, wait_enabled_sec=1.5)
 
         deadline = time.time() + 12.0
@@ -7846,6 +7922,7 @@ class EpicManagerApp:
                             )
                             continue
 
+                        old_error = bool(st.get("hasInvalidCodeError") or st.get("errorText"))
                         session["auto_slept_state"] = None
                         session["submitting_2fa_code"] = code
                         self.set_session_status(buyer_key, "SUBMITTING_2FA")
@@ -7886,6 +7963,8 @@ class EpicManagerApp:
 
                         deadline = time.time() + CODE_ANSWER_WAIT_SEC
                         next_click_at = time.time() + 10.0
+                        # The page may still show the error from the code before this one.
+                        trust_error_at = time.time() + (6.0 if old_error else 0.0)
                         saw_terminal = False
                         last_after_st = check_st
                         while time.time() < deadline and self._session_alive(buyer_key):
@@ -7934,7 +8013,9 @@ class EpicManagerApp:
                                     or re.search(r"invalid|expired|incorrect|неверн|истек|устарев|ошибк", err_low)
                                 )
                             )
-                            if is_invalid:
+                            if not is_invalid:
+                                trust_error_at = 0.0
+                            if is_invalid and time.time() >= trust_error_at:
                                 session["transient_2fa_retries"] = 0
                                 session["auto_slept_state"] = None
                                 with session["input_lock"]:
@@ -8115,6 +8196,11 @@ class EpicManagerApp:
                     self._log_diag(
                         f"[ERR] buyer={session.get('buyer_username') or buyer_key} loop error #{consecutive_loop_errors}: {exc}"
                     )
+                    code = session.get("submitting_2fa_code")
+                    if session.get("state") == "SUBMITTING_2FA" and code and consecutive_loop_errors <= 4:
+                        with session["input_lock"]:
+                            if not session.get("pending_2fa_code"):
+                                session["pending_2fa_code"] = code
                     try:
                         cdp.close()
                     except Exception:

@@ -87,7 +87,8 @@ const PLAYEROK_CHAT_QUERIES = [
 async function readPlayerokChat(job: JobWithOrder): Promise<BuyerMessage[]> {
   const session = await getLatestPlayerokSession()
   if (!session) throw new Error("PlayerOK is not signed in on the Ledger.")
-  if (!job.chat_id) return []
+  if (!job.chat_id) throw new Error("No buyer chat is linked to this order. Sync the order on the Ledger.")
+  if (!job.buyer_username?.trim()) throw new Error("The buyer's name is missing on this order. Sync the order on the Ledger.")
   let lastError = "PlayerOK did not return the chat."
   for (const { query, variables } of PLAYEROK_CHAT_QUERIES) {
     const response = await playerokFetch(session, PLAYEROK_GRAPHQL_URL, {
@@ -162,7 +163,7 @@ async function readU7buyChat(job: JobWithOrder): Promise<BuyerMessage[]> {
   const session = await getLatestU7buySession()
   if (!session) throw new Error("U7BUY is not signed in on the Ledger.")
   if (!isTalkjsTokenUsable(session)) throw new Error("U7BUY chat sign-in expired. Open Marketplace sign-in on the PC.")
-  if (!job.chat_id) return []
+  if (!job.chat_id) throw new Error("No buyer chat is linked to this order. Sync the order on the Ledger.")
   return fromTalkjs(
     await fetchU7buyTalkjsMessages(session.talkjsToken!, job.chat_id, { sellerChatUid: session.sellerChatUid }),
     [session.sellerChatUid, session.sellerId],

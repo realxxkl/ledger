@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from email.utils import parsedate_to_datetime
 
 import websocket
 
@@ -26,6 +27,8 @@ MARKETPLACE_PROFILE = os.path.join(
 )
 TOKEN_RE = re.compile(r"^lw_[\w-]{20,}$")
 WAITING_STATES = {"WAITING_CREDENTIALS", "WRONG_EMAIL", "WRONG_PASSWORD", "WAITING_2FA_EMAIL", "WAITING_2FA_APP"}
+CODE_STATES = {"WAITING_2FA_EMAIL", "WAITING_2FA_APP", "RESENDING_2FA", "SUBMITTING_2FA"}
+CHATS_PER_CHECK = 10
 POLL_EVERY_SEC = 20.0
 CHAT_EVERY_SEC = 6.0
 TICK_IDLE_SEC, TICK_BUSY_SEC, TICK_WATCHED_SEC = 10.0, 3.0, 0.7
@@ -102,7 +105,9 @@ class LedgerLink:
             method="POST",
         )
         try:
+            started = time.time()
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                self._learn_clock(resp.headers.get("Date"), started)
                 raw = resp.read().decode("utf-8", "ignore")
                 return resp.status, json.loads(raw) if raw else {}
         except urllib.error.HTTPError as err:
@@ -114,6 +119,17 @@ class LedgerLink:
             return err.code, parsed if isinstance(parsed, dict) else {}
         except Exception as exc:
             return 0, {"error": str(exc)}
+
+    def _learn_clock(self, date, started):
+        """How far this PC's clock is off, so a buyer's fresh code is never taken for an old one."""
+        try:
+            took = time.time() - started
+            if date and took < 5.0:
+                server = parsedate_to_datetime(date).timestamp() + 0.5
+                offset = int((server - (started + took / 2)) * 1000)
+                self.app.clock_offset_ms = offset if abs(offset) > 2000 else 0
+        except Exception:
+            pass
 
     def post(self, path, payload=None, timeout=65):
         return self._request(path, json.dumps(payload or {}).encode("utf-8"), "application/json", timeout)
@@ -371,28 +387,61 @@ class LedgerLink:
     def _chat_loop(self):
         while True:
             time.sleep(CHAT_EVERY_SEC)
-            waiting = {j: s for j, s in self._sessions().items() if s.get("state") in WAITING_STATES}
-            if not (self.paired and self.online and waiting):
-                continue
-            _, data = self.post("/api/worker/chats", {"jobIds": list(waiting)[:10]})
-            for chat in data.get("chats") or []:
-                session = waiting.get(chat.get("jobId"))
-                if not session:
-                    continue
-                if chat.get("error") and session.get("_ledger_chat_error") != chat["error"]:
-                    self.app._log_diag(f"[LEDGER] {chat['error']}")
-                session["_ledger_chat_error"] = chat.get("error")
-                for message in sorted(chat.get("messages") or [], key=lambda x: x.get("createdAtMs") or 0):
-                    self.app.ingest_chat_message_from_bridge(
-                        {
-                            "chatId": session.get("chat_id"),
-                            "buyer": session.get("buyer_username"),
-                            "messageId": message.get("id"),
-                            "text": message.get("text"),
-                            "createdAtMs": message.get("createdAtMs"),
-                            "isFromBuyer": True,
-                        }
-                    )
+            try:
+                self._check_chats()
+            except Exception as exc:
+                self.app._log_diag(f"[LEDGER] chat check failed: {exc}")
+
+    def _check_chats(self):
+        waiting = {
+            j: s for j, s in self._sessions().items() if s.get("state") in WAITING_STATES or s.get("state") in CODE_STATES
+        }
+        if not (self.paired and self.online and waiting):
+            return
+        # Codes first, then whoever was checked longest ago, so nobody is left out when many wait.
+        order = sorted(
+            waiting,
+            key=lambda j: (waiting[j].get("state") not in CODE_STATES, waiting[j].get("_ledger_chat_at") or 0),
+        )[:CHATS_PER_CHECK]
+        for job_id in order:
+            waiting[job_id]["_ledger_chat_at"] = time.time()
+        status, data = self.post("/api/worker/chats", {"jobIds": order})
+        chats = {c.get("jobId"): c for c in data.get("chats") or []}
+        for job_id in order:
+            session = waiting[job_id]
+            chat = chats.get(job_id)
+            error = (chat or {}).get("error")
+            if chat is None:
+                error = f"{data.get('error') or 'no answer'} ({status})" if status != 200 else "order not found on the Ledger"
+            self._show_chat_problem(session, error)
+            for message in sorted((chat or {}).get("messages") or [], key=lambda x: x.get("createdAtMs") or 0):
+                self.app.ingest_chat_message_from_bridge(
+                    {
+                        "chatId": session.get("chat_id"),
+                        "buyer": session.get("buyer_username"),
+                        "messageId": message.get("id"),
+                        "text": message.get("text"),
+                        "createdAtMs": message.get("createdAtMs"),
+                        "isFromBuyer": True,
+                    }
+                )
+
+    def _show_chat_problem(self, session, error):
+        """A chat that cannot be read looks like a silent buyer, so say it on the order itself."""
+        if not error:
+            session["_ledger_chat_fails"] = 0
+            if session.pop("_ledger_chat_error", None):
+                self.app.set_session_status(session["buyer_key"], session.get("state"), None)
+            return
+        fails = session["_ledger_chat_fails"] = int(session.get("_ledger_chat_fails") or 0) + 1
+        if fails == 1:
+            self.app._log_diag(f"[LEDGER] chat not read buyer={session.get('buyer_username')}: {error}")
+        # One failed check is normal; several in a row need attention.
+        if fails >= 3 and session.get("_ledger_chat_error") != error and session.get("state") in WAITING_STATES:
+            session["_ledger_chat_error"] = error
+            self.app.set_session_status(
+                session["buyer_key"], session.get("state"), f"Cannot read buyer chat: {str(error)[:90]}"
+            )
 
     # ---------- Live view ----------
 
