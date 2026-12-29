@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react"
 import { ExternalLink, LoaderCircle, Power, PowerOff, RefreshCw, Save, Search } from "lucide-react"
+import { GameboostRepricer } from "@/components/gameboost-repricer"
 import {
   isMarketplaceSessionErrorMessage,
   requestGameboostOffersAction,
@@ -194,6 +195,28 @@ export function GameboostOffersPanel() {
     void loadOffers(false)
   }, [loadOffers])
 
+  /** Shows prices that auto-pricing changed, without touching anything being typed in another field. */
+  const refreshCached = useCallback(async () => {
+    const response = await fetch("/api/gameboost/offers").catch(() => null)
+    const payload = response?.ok ? ((await response.json().catch(() => null)) as { offers?: GameboostOffer[] } | null) : null
+    if (!payload?.offers) return
+    const next = payload.offers
+    setOffers((current) => {
+      const before = new Map(current.map((o) => [o.externalOfferId, Number(o.price).toFixed(2)]))
+      setDrafts((drafts) => {
+        const updated = { ...drafts }
+        for (const o of next) {
+          const draft = updated[o.externalOfferId]
+          if (draft && draft.priceUsd === before.get(o.externalOfferId)) {
+            updated[o.externalOfferId] = { ...draft, priceUsd: Number(o.price).toFixed(2) }
+          }
+        }
+        return updated
+      })
+      return next
+    })
+  }, [])
+
   const filteredOffers = offers.filter((offer) => {
     if (statusFilter === "on" && !offer.onSale) return false
     if (statusFilter === "off" && offer.onSale) return false
@@ -381,6 +404,8 @@ export function GameboostOffersPanel() {
 
       {error && <p role="alert" className="border-b-2 border-border px-5 py-3 text-sm font-bold text-negative">{error}</p>}
       {notice && <p role="status" className="border-b-2 border-border px-5 py-3 text-sm font-bold text-primary">{notice}</p>}
+
+      <GameboostRepricer onPricesChanged={refreshCached} />
 
       <div className="flex flex-col gap-3 border-b-2 border-border p-5 sm:flex-row">
         <label className="relative min-w-0 flex-1">

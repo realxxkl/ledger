@@ -353,7 +353,10 @@ async function gameboostV2Request<T>(
     body?: unknown
     fetchImpl?: typeof fetch
   },
-): Promise<{ ok: true; status: number; data: T } | { ok: false; status: number; error: string; data?: unknown }> {
+): Promise<
+  | { ok: true; status: number; data: T }
+  | { ok: false; status: number; error: string; data?: unknown; retryAfterSec?: number }
+> {
   const cleanKey = normalizeGameboostApiKey(apiKey)
   if (!cleanKey) {
     return { ok: false, status: 401, error: "GameBoost v2 API key is missing." }
@@ -400,6 +403,7 @@ async function gameboostV2Request<T>(
       status: response.status,
       error: extractV2ErrorMessage(parsed, rawText, response.status),
       data: parsed,
+      ...(response.status === 429 ? { retryAfterSec: Number(response.headers.get("retry-after")) || 60 } : {}),
     }
   }
 
@@ -864,4 +868,66 @@ export function normalizeGameboostV2OrderForLedger(
     date: created.toISOString().slice(0, 10),
     raw: order,
   }
+}
+
+/** Shape shared by our own offers and competing ones. Prices are per unit, always stored in EUR. */
+export type GameboostV2CurrencyOffer = {
+  id: number | string
+  title?: string | null
+  status?: string | null
+  game?: { id?: number | string | null; name?: string | null } | null
+  currency_unit?: { slug?: string | null; name?: string | null } | null
+  seller?: { id?: number | string | null; username?: string | null } | null
+  stock?: number | string | null
+  min_quantity?: number | string | null
+  delivery_method?: string | null
+  price_eur?: number | string | null
+  price_usd?: number | string | null
+}
+
+export type GameboostV2Failure = { ok: false; status: number; error: string; data?: unknown; retryAfterSec?: number }
+
+/** Every listed offer. Fails as a whole if one page fails, so a partial list is never taken for the full one. */
+export async function fetchGameboostV2ListedOffers(
+  apiKey: string,
+): Promise<{ ok: true; offers: GameboostV2CurrencyOffer[] } | GameboostV2Failure> {
+  const offers: GameboostV2CurrencyOffer[] = []
+  for (let page = 1; page <= 20; page += 1) {
+    const params = new URLSearchParams({ "filter[status]": "listed", sort: "id", per_page: "50", page: String(page) })
+    const res = await gameboostV2Request<{ data?: GameboostV2CurrencyOffer[]; meta?: GameboostV2PaginationMeta }>(
+      apiKey,
+      `/v2/currency-offers?${params}`,
+    )
+    if (!res.ok) return res
+    if (!Array.isArray(res.data?.data)) return { ok: false, status: 502, error: "GameBoost sent an unexpected offer list." }
+    offers.push(...res.data.data)
+    if (res.data.data.length === 0 || page >= Number(res.data.meta?.last_page ?? 1)) break
+  }
+  return { ok: true, offers }
+}
+
+export async function fetchGameboostV2CompetingOffers(
+  apiKey: string,
+  offerId: string,
+): Promise<{ ok: true; offers: GameboostV2CurrencyOffer[] } | GameboostV2Failure> {
+  const res = await gameboostV2Request<{ data?: GameboostV2CurrencyOffer[] }>(
+    apiKey,
+    `/v2/currency-offers/${encodeURIComponent(offerId)}/other-offers`,
+  )
+  if (!res.ok) return res
+  if (!Array.isArray(res.data?.data)) return { ok: false, status: 502, error: "GameBoost sent an unexpected list of rivals." }
+  return { ok: true, offers: res.data.data }
+}
+
+export async function updateGameboostV2OfferPrice(
+  apiKey: string,
+  offerId: string,
+  priceEur: number,
+): Promise<{ ok: true; offer: GameboostV2CurrencyOffer | null } | GameboostV2Failure> {
+  const res = await gameboostV2Request<{ data?: GameboostV2CurrencyOffer }>(
+    apiKey,
+    `/v2/currency-offers/${encodeURIComponent(offerId)}`,
+    { method: "PATCH", body: { price: Number(priceEur.toFixed(6)), currency: "EUR" } },
+  )
+  return res.ok ? { ok: true, offer: res.data?.data ?? null } : res
 }
