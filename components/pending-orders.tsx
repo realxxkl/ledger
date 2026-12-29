@@ -2048,7 +2048,7 @@ export function PendingOrders({
                   <p className="mt-1 font-display text-xl font-black text-primary">{currency(orderProfit(order))}</p>
                 </div>
                 {focusedOrderId && getOrderStatusGroup(order.orderStatus) === "In Progress" && (
-                  <div className="flex w-full flex-col gap-2">
+                  <div className="mt-5 flex w-full flex-col gap-2">
                     <button
                       type="button"
                       disabled={updatingOrderId === order.id}
