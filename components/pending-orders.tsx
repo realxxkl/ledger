@@ -2035,7 +2035,7 @@ export function PendingOrders({
                   })()}
                 </div>}
               </div>
-              <div className="flex min-w-0 flex-col items-start gap-3 sm:items-end">
+              <div className={`flex min-w-0 flex-col items-start gap-3 sm:items-end ${focusedOrderId ? "md:self-stretch" : ""}`}>
                 <span className={`inline-flex items-center gap-1.5 border px-2 py-1 text-xs font-bold uppercase tracking-wider ${statusTone(getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && isConnectedEpicSession(session)))))}`}>
                   {order.orderStatus === "BOT_PROCESSING" && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
                   {getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && isConnectedEpicSession(session)))) === "Authenticated" && <Check className="size-3" aria-hidden="true" />}
@@ -2048,7 +2048,7 @@ export function PendingOrders({
                   <p className="mt-1 font-display text-xl font-black text-primary">{currency(orderProfit(order))}</p>
                 </div>
                 {focusedOrderId && getOrderStatusGroup(order.orderStatus) === "In Progress" && (
-                  <div className="mt-5 flex w-full flex-col gap-2">
+                  <div className="mt-5 flex w-full flex-col gap-2 md:mt-auto md:pt-5">
                     <button
                       type="button"
                       disabled={updatingOrderId === order.id}
