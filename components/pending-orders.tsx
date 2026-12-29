@@ -2041,6 +2041,12 @@ export function PendingOrders({
                   {getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && isConnectedEpicSession(session)))) === "Authenticated" && <Check className="size-3" aria-hidden="true" />}
                   {getOrderStatusLabel(order.orderStatus, Boolean(epicAccounts[Number(order.id)] || epicSessions?.some((session) => session.orderId === order.id && isConnectedEpicSession(session))))}
                 </span>
+                <div className="border-t border-border pt-3 sm:text-right">
+                  <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground">
+                    {getOrderStatusGroup(order.orderStatus) === "In Progress" ? "Profit to be made" : "Profit"}
+                  </p>
+                  <p className="mt-1 font-display text-xl font-black text-primary">{currency(orderProfit(order))}</p>
+                </div>
                 {focusedOrderId && getOrderStatusGroup(order.orderStatus) === "In Progress" && (
                   <div className="flex w-full flex-col gap-2">
                     <button
@@ -2081,12 +2087,6 @@ export function PendingOrders({
                   </div>
                 )}
                 {focusedOrderId && error && <p role="alert" className="text-left text-xs font-bold text-destructive sm:text-right">{error}</p>}
-                <div className="border-t border-border pt-3 sm:text-right">
-                  <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground">
-                    {getOrderStatusGroup(order.orderStatus) === "In Progress" ? "Profit to be made" : "Profit"}
-                  </p>
-                  <p className="mt-1 font-display text-xl font-black text-primary">{currency(orderProfit(order))}</p>
-                </div>
               </div>
               {(!isTerminalOrderStatus(order.orderStatus) ||
                 order.proofImageUrl ||
