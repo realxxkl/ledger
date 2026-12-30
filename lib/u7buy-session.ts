@@ -249,7 +249,8 @@ export async function u7buyApiFetch<T = Record<string, unknown>>(
   }
 
   const apiCode = typeof parsed?.code === "number" ? parsed.code : undefined
-  if (!response.ok || (apiCode !== undefined && apiCode !== 200)) {
+  // Lists come back with code 0 or none at all, which U7BUY's own site also takes as success.
+  if (!response.ok || (apiCode && apiCode !== 200)) {
     const msg =
       (typeof parsed?.msg === "string" && parsed.msg) ||
       (typeof parsed?.message === "string" && parsed.message) ||
@@ -267,7 +268,8 @@ export async function u7buyApiFetch<T = Record<string, unknown>>(
     }
   }
 
-  const inner = parsed && "data" in parsed ? (parsed.data as T) : (parsed as unknown as T)
+  // Lists keep their rows next to data, not inside it.
+  const inner = parsed && "data" in parsed && !Array.isArray(parsed.rows) ? (parsed.data as T) : (parsed as unknown as T)
   return {
     ok: true,
     status: response.status,

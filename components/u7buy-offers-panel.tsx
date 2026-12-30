@@ -87,7 +87,7 @@ export function U7buyOffersPanel() {
         }
         const operations = extRows
           .map((row) => {
-            const id = row.id !== undefined && row.id !== null ? String(row.id).trim() : ""
+            const id = String(row.offerId ?? row.id ?? "").trim()
             if (!id) return null
             const isOnSale = Number(row.onSale) === 1
             const title = [row.entityName, row.areaName, row.faceValue, row.deliveryName]

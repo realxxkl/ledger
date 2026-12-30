@@ -10,6 +10,7 @@ export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
 
 type U7buyOfferRow = {
+  offerId?: string | number
   id?: string | number
   spuId?: string | number
   skuId?: string | number
@@ -41,7 +42,7 @@ function buildOfferTitle(row: U7buyOfferRow): string {
   const parts = [row.entityName, row.areaName, row.faceValue, row.deliveryName]
     .map((p) => (typeof p === "string" ? p.trim() : ""))
     .filter(Boolean)
-  return parts.length > 0 ? parts.join(" · ") : `U7BUY Offer ${row.id ?? ""}`.trim()
+  return parts.length > 0 ? parts.join(" · ") : `U7BUY Offer ${row.offerId ?? row.id ?? ""}`.trim()
 }
 
 export async function GET(request: NextRequest) {
@@ -64,26 +65,31 @@ export async function GET(request: NextRequest) {
         )
       }
 
-      const res = await u7buyApiFetch<{ total?: number; rows?: U7buyOfferRow[] }>(
-        u7Session,
-        "/product/topUp/B2C/supplier/getPageList?pageNum=1&pageSize=100",
-        {
-          method: "GET",
-          referer: "https://www.u7buy.com/member/supply-management",
-        },
-      )
-
-      if (!res.ok) {
-        return NextResponse.json(
-          { error: res.error || "Failed to fetch U7BUY offers." },
-          { status: res.authError ? 401 : 502 },
+      const rows: U7buyOfferRow[] = []
+      for (let page = 1; page <= 10; page++) {
+        const res = await u7buyApiFetch<{ total?: number; rows?: U7buyOfferRow[] }>(
+          u7Session,
+          `/product/topUp/B2C/supplier/getPageList?pageNum=${page}&pageSize=100`,
+          {
+            method: "GET",
+            referer: "https://www.u7buy.com/member/supply-management",
+          },
         )
-      }
 
-      const rows = Array.isArray(res.data?.rows) ? res.data!.rows : []
+        if (!res.ok) {
+          return NextResponse.json(
+            { error: res.error || "Failed to fetch U7BUY offers." },
+            { status: res.authError ? 401 : 502 },
+          )
+        }
+
+        const pageRows = Array.isArray(res.data?.rows) ? res.data.rows : []
+        rows.push(...pageRows)
+        if (pageRows.length < 100 || rows.length >= Number(res.data?.total ?? 0)) break
+      }
       const now = new Date()
       for (const row of rows) {
-        const offerId = row.id !== undefined && row.id !== null ? String(row.id).trim() : ""
+        const offerId = String(row.offerId ?? row.id ?? "").trim()
         if (!offerId) continue
         const externalOfferId = `u7buy:${offerId}`
         const isOnSale = Number(row.onSale) === 1

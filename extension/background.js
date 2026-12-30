@@ -2662,7 +2662,8 @@ async function bgU7buyFetch(path, init = {}) {
     return { ok: false, status: resp.status, data: null, error: `Non-JSON response (HTTP ${resp.status})`, authError: false };
   }
   const apiCode = json && json.code !== undefined ? Number(json.code) : undefined;
-  if (!resp.ok || (Number.isFinite(apiCode) && apiCode !== 200)) {
+  // Lists come back with code 0 or none at all, which U7BUY's own site also takes as success.
+  if (!resp.ok || (apiCode && Number.isFinite(apiCode) && apiCode !== 200)) {
     const errMsg = json?.msg || json?.message || `U7BUY API error (HTTP ${resp.status})`;
     const isAuth =
       resp.status === 401 ||
@@ -2677,7 +2678,7 @@ async function bgU7buyFetch(path, init = {}) {
   return {
     ok: true,
     status: resp.status,
-    data: json && 'data' in json ? json.data : json,
+    data: Array.isArray(json?.rows) ? json : json && 'data' in json ? json.data : json,
     raw: json,
     error: null,
     authError: false
@@ -3453,7 +3454,7 @@ async function pushU7buyOffersBatchToLedger(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return;
   const operations = rows
     .map((row) => {
-      const id = row?.id !== undefined && row?.id !== null ? String(row.id).trim() : '';
+      const id = String(row?.offerId ?? row?.id ?? '').trim();
       if (!id) return null;
       const isOnSale = Number(row.onSale) === 1;
       const title = [row.entityName, row.areaName, row.faceValue, row.deliveryName]

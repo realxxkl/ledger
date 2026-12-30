@@ -721,7 +721,7 @@
   }
 
   function inspectApiResponse(urlStr, json) {
-    if (!json || typeof json !== 'object' || (json.code !== undefined && json.code !== 200)) return;
+    if (!json || typeof json !== 'object' || (json.code && Number(json.code) !== 200)) return;
     try {
       const path = new URL(urlStr, window.location.origin).pathname;
 
@@ -1023,7 +1023,8 @@
     } catch {
       return { ok: false, status: resp.status, data: null, error: `Non-JSON response (HTTP ${resp.status})` };
     }
-    if (!resp.ok || (json && json.code !== undefined && json.code !== 200)) {
+    // Lists come back with code 0 or none at all, which U7BUY's own site also takes as success.
+    if (!resp.ok || (json?.code && Number(json.code) !== 200)) {
       const message = json?.msg || json?.message || `U7BUY API error (HTTP ${resp.status})`;
       const rejected = [401, 403].includes(resp.status) || [401, 403].includes(Number(json?.code)) || /log ?in|token|unauth|expired|无效|过期|登录/i.test(String(message));
       return {
@@ -1037,7 +1038,8 @@
     return {
       ok: true,
       status: resp.status,
-      data: json && 'data' in json ? json.data : json,
+      // Lists keep their rows next to data, not inside it.
+      data: Array.isArray(json?.rows) ? json : json && 'data' in json ? json.data : json,
       raw: json,
       error: null
     };
