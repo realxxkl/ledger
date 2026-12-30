@@ -2512,17 +2512,27 @@ async function collectU7buyCookieData() {
   }
   const entries = Array.from(byName.entries()).sort(([a], [b]) => a.localeCompare(b));
   const cookieString = entries.map(([k, v]) => `${k}=${v}`).join('; ');
-  const rawAccess = byName.get('accessToken') || '';
+  // The sign-in U7BUY really uses is inside this JSON cookie. The older accessToken cookie can stay behind
+  // for weeks with a token U7BUY no longer accepts, so it only counts when the new one is missing.
+  let config = null;
+  try {
+    const parsed = JSON.parse(decodeURIComponent(byName.get('u7CookieConfig') || '') || 'null');
+    config = parsed?.state && typeof parsed.state === 'object' ? parsed.state : parsed;
+    if (!config || typeof config !== 'object') config = null;
+  } catch {}
+  const rawAccess = config ? String(config.accessToken || '') : byName.get('accessToken') || '';
   let accessToken = rawAccess;
-  try { accessToken = decodeURIComponent(rawAccess); } catch {}
+  if (!config) try { accessToken = decodeURIComponent(rawAccess); } catch {}
   accessToken = accessToken.replace(/^Bearer\s+/i, '').trim() || null;
-  let refreshToken = byName.get('refreshToken') || '';
-  try { refreshToken = decodeURIComponent(refreshToken); } catch {}
+  let refreshToken = config ? String(config.refreshToken || '') : byName.get('refreshToken') || '';
+  if (!config) try { refreshToken = decodeURIComponent(refreshToken); } catch {}
   refreshToken = refreshToken.trim() || null;
   return {
     cookieString,
     accessToken,
     refreshToken,
+    fromConfig: Boolean(config),
+    signedOut: Boolean(config && !config.accessToken),
     count: byName.size
   };
 }
@@ -2584,6 +2594,9 @@ async function bgU7buyFetch(path, init = {}) {
     loadU7buyMeta(),
     collectU7buyCookieData()
   ]);
+  if (cookieData.signedOut) {
+    return { ok: false, status: 401, data: null, error: 'Sign in on u7buy.com first.', authError: true };
+  }
   const accessToken =
     cookieData.accessToken ||
     (typeof meta.accessToken === 'string' ? meta.accessToken.replace(/^Bearer\s+/i, '').trim() : '') ||
@@ -2656,8 +2669,10 @@ async function bgU7buyFetch(path, init = {}) {
       resp.status === 403 ||
       apiCode === 401 ||
       apiCode === 403 ||
-      /login|token|unauth|expired/i.test(String(errMsg));
-    return { ok: false, status: resp.status, data: null, error: errMsg, authError: isAuth };
+      /log ?in|token|unauth|expired|无效|过期|登录/i.test(String(errMsg));
+    // U7BUY puts the token itself in this message, so it is never shown.
+    const error = isAuth ? 'U7BUY no longer accepts this sign-in. Refresh the U7BUY page, sign in again if it asks, then press Sync U7BUY.' : errMsg;
+    return { ok: false, status: resp.status, data: null, error, authError: isAuth };
   }
   return {
     ok: true,
@@ -2891,9 +2906,14 @@ async function runU7buySessionSync(snapshotOverride, options = {}) {
   }
 
   const cookieData = await collectU7buyCookieData();
+  if (cookieData.signedOut) {
+    if (options.auto) return { skipped: true };
+    return { ok: false, error: 'Sign in on u7buy.com first.' };
+  }
+  const live = cookieData.fromConfig ? cookieData : null;
   const merged = await saveU7buyMeta({
-    accessToken: snapshotOverride?.accessToken || tabSnap?.accessToken || cookieData.accessToken || curMeta.accessToken,
-    refreshToken: snapshotOverride?.refreshToken || tabSnap?.refreshToken || cookieData.refreshToken || curMeta.refreshToken,
+    accessToken: live?.accessToken || snapshotOverride?.accessToken || tabSnap?.accessToken || cookieData.accessToken || curMeta.accessToken,
+    refreshToken: live?.refreshToken || snapshotOverride?.refreshToken || tabSnap?.refreshToken || cookieData.refreshToken || curMeta.refreshToken,
     clientId: snapshotOverride?.clientId || tabSnap?.clientId || curMeta.clientId || U7BUY_DEFAULT_CLIENT_ID,
     sellerId: snapshotOverride?.sellerId || tabSnap?.sellerId || curMeta.sellerId,
     sellerChatUid: snapshotOverride?.sellerChatUid || tabSnap?.sellerChatUid || curMeta.sellerChatUid,

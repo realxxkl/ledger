@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
 import { buildFortniteLoginLink } from "@/lib/bot-status"
-import { createEpicExchangeCode } from "@/lib/epic-exchange"
+import { takeEpicExchangeCode } from "@/lib/epic-exchange"
 import { authorizePhone, finishLink, phoneCheckIn } from "@/lib/phone"
 
 export const runtime = "nodejs"
@@ -14,7 +14,7 @@ export async function POST(request: NextRequest) {
   const { link: wanted, ...work } = await phoneCheckIn(on, version)
   if (!wanted) return NextResponse.json(work)
   try {
-    const link = buildFortniteLoginLink(await createEpicExchangeCode(wanted.orderId))
+    const link = buildFortniteLoginLink(await takeEpicExchangeCode(wanted.orderId))
     return NextResponse.json(
       { ...work, link, linkId: wanted.id, linkFor: (wanted.buyer ?? "").replace(/["\\\p{Cc}]/gu, "").slice(0, 60) },
       { headers: { "Cache-Control": "no-store" } },

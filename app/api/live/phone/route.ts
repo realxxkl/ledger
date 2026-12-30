@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { prepareEpicExchangeCode } from "@/lib/epic-exchange"
 import { createPairCode, ensurePhoneSchema, keepPhoneReady, LINK_APP_VERSION, linkStatus, phoneStatus, requestLink, requestShot, shotStatus, takeShotImage, unpairPhone } from "@/lib/phone"
 import { isOwner } from "@/lib/worker/session"
 
@@ -45,6 +46,13 @@ export async function POST(request: NextRequest) {
       if (!paired) return NextResponse.json({ error: "No phone connected. Set it up on the Live page." }, { status: 409 })
       if (!online) return NextResponse.json({ error: "Your phone is not ready. Open Ledger Snap on it and turn it on." }, { status: 409 })
       return NextResponse.json({ id: await requestShot() })
+    }
+    case "prepare": {
+      const orderId = Number(body.orderId)
+      if (!Number.isInteger(orderId) || orderId <= 0) return NextResponse.json({ error: "Invalid order" }, { status: 400 })
+      // Only a head start: if it fails, the press itself asks Epic again and shows what is wrong.
+      const ready = await prepareEpicExchangeCode(orderId).then(() => true, () => false)
+      return NextResponse.json({ ready })
     }
     case "login": {
       const orderId = Number(body.orderId)

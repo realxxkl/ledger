@@ -11,7 +11,7 @@ const POLL_FAST_MS = 1200
 /** Apps from this version on can keep one request open, so a button press reaches them at once. */
 const HOLD_APP_VERSION = 3
 const HOLD_MS = 8000
-const HOLD_CHECK_MS = 250
+const HOLD_CHECK_MS = 100
 const HOLD_NEXT_MS = 50
 const PAIR_MINUTES = 10
 const PAIR_MAX_TRIES = 10
@@ -189,13 +189,18 @@ export const LINK_APP_VERSION = 2
 
 export async function requestLink(orderId: number): Promise<string> {
   const id = crypto.randomUUID()
-  await pool.query("DELETE FROM phone_links WHERE status = 'waiting' OR created_at < now() - interval '10 minutes'")
-  await pool.query("INSERT INTO phone_links (id, order_id) VALUES ($1, $2)", [id, orderId])
-  await keepPhoneReady()
+  await Promise.all([
+    pool.query(
+      `WITH old AS (DELETE FROM phone_links WHERE status = 'waiting' OR created_at < now() - interval '10 minutes')
+       INSERT INTO phone_links (id, order_id) VALUES ($1, $2)`,
+      [id, orderId],
+    ),
+    keepPhoneReady(),
+  ])
   return id
 }
 
-/** Hands a waiting request to the phone once. The link itself is made only now and never stored. */
+/** Hands a waiting request to the phone once. The link itself is never kept here. */
 export async function claimLink(): Promise<{ id: string; orderId: number; buyer: string | null } | null> {
   const { rows } = await pool.query(
     `UPDATE phone_links l SET status = 'opening' FROM entries e

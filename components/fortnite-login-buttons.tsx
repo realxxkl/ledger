@@ -1,7 +1,7 @@
 "use client"
 
 import { ExternalLink, LoaderCircle, Smartphone } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const cls =
@@ -45,14 +45,43 @@ function keepPhoneListening() {
   }
 }
 
+const resting = () => document.visibilityState !== "visible" || Date.now() - lastActive >= REST_AFTER_MS
+function prepare(orderId: number | string) {
+  void fetch("/api/live/phone", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "prepare", orderId: Number(orderId) }),
+  }).catch(() => undefined)
+}
+
 /** Opens a buyer's Fortnite login without copying anything: on this device, or on the connected phone. */
-export function FortniteLoginButtons({ orderId }: { orderId: number | string }) {
+export function FortniteLoginButtons({ orderId, ahead = false }: { orderId: number | string; ahead?: boolean }) {
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<{ text: string; bad?: boolean } | null>(null)
 
+  const prepareAt = useRef(0)
   useEffect(keepPhoneListening, [])
 
+  // On the order's own page the login is made before the press. In lists it starts when the pointer gets near.
+  useEffect(() => {
+    if (!ahead) return
+    prepare(orderId)
+    prepareAt.current = Date.now() + 45_000
+    const timer = setInterval(() => {
+      if (resting() || Date.now() < prepareAt.current) return
+      prepareAt.current = Date.now() + 45_000
+      prepare(orderId)
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [ahead, orderId])
+
+  // The waiting login is used up. The next one waits a little, so it cannot get in the way of this one.
+  const used = () => {
+    prepareAt.current = Date.now() + 15_000
+  }
+
   async function send() {
+    used()
     setBusy(true)
     setNote(null)
     try {
@@ -84,8 +113,8 @@ export function FortniteLoginButtons({ orderId }: { orderId: number | string }) 
   }
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      <a href={`/api/epic/open?orderId=${encodeURIComponent(String(orderId))}`} target="_blank" rel="noopener" className={cls}>
+    <div className="flex flex-wrap items-center gap-2" onPointerEnter={ahead ? undefined : () => prepare(orderId)}>
+      <a href={`/api/epic/open?orderId=${encodeURIComponent(String(orderId))}`} target="_blank" rel="noopener" onClick={used} className={cls}>
         <ExternalLink className="size-3" aria-hidden="true" />
         Open Fortnite login here
       </a>

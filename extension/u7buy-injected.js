@@ -573,9 +573,30 @@
     return clean || null;
   }
 
+  // U7BUY keeps the sign-in it really uses inside one JSON cookie. The older accessToken cookie can stay
+  // behind for weeks with a token U7BUY no longer accepts, so it only counts when the new one is missing.
+  function readU7Config() {
+    try {
+      const parsed = JSON.parse(readCookie('u7CookieConfig') || 'null');
+      const config = parsed?.state && typeof parsed.state === 'object' ? parsed.state : parsed;
+      return config && typeof config === 'object' ? config : null;
+    } catch {
+      return null;
+    }
+  }
+
   function syncCookiesIntoState() {
-    const at = cleanAccessToken(readCookie('accessToken'));
-    const rt = readCookie('refreshToken');
+    const config = readU7Config();
+    if (config && !config.accessToken) {
+      // Signed out: do not go on with the sign-in from before.
+      state.accessToken = null;
+      state.refreshToken = null;
+      return false;
+    }
+    const at = config
+      ? cleanAccessToken(config.accessToken)
+      : state.accessToken || cleanAccessToken(readCookie('accessToken'));
+    const rt = config ? config.refreshToken : readCookie('refreshToken');
     let changed = false;
     if (at && at !== state.accessToken) {
       state.accessToken = at;
@@ -983,9 +1004,10 @@
       clientid: state.clientId || U7BUY_DEFAULT_CLIENT_ID,
       ...(init.headers || {})
     };
-    if (state.accessToken) {
-      headers.Authorization = `Bearer ${state.accessToken}`;
+    if (!state.accessToken) {
+      return { ok: false, status: 401, data: null, error: 'Sign in on u7buy.com first.' };
     }
+    headers.Authorization = `Bearer ${state.accessToken}`;
     if (init.body && !headers['Content-Type'] && !(init.body instanceof FormData)) {
       headers['Content-Type'] = 'application/json';
     }
@@ -1002,11 +1024,14 @@
       return { ok: false, status: resp.status, data: null, error: `Non-JSON response (HTTP ${resp.status})` };
     }
     if (!resp.ok || (json && json.code !== undefined && json.code !== 200)) {
+      const message = json?.msg || json?.message || `U7BUY API error (HTTP ${resp.status})`;
+      const rejected = [401, 403].includes(resp.status) || [401, 403].includes(Number(json?.code)) || /log ?in|token|unauth|expired|无效|过期|登录/i.test(String(message));
       return {
         ok: false,
         status: resp.status,
         data: null,
-        error: json?.msg || json?.message || `U7BUY API error (HTTP ${resp.status})`
+        // U7BUY puts the token itself in this message, so it is never shown.
+        error: rejected ? 'U7BUY no longer accepts this sign-in. Refresh the U7BUY page, sign in again if it asks, then press Sync U7BUY.' : message
       };
     }
     return {

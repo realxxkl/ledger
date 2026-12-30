@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
 import { buildFortniteLoginLink } from "@/lib/bot-status"
-import { createEpicExchangeCode } from "@/lib/epic-exchange"
+import { takeEpicExchangeCode } from "@/lib/epic-exchange"
 import { isOwner } from "@/lib/worker/session"
 
 export const runtime = "nodejs"
@@ -23,7 +23,7 @@ export async function GET(request: NextRequest) {
   const orderId = Number(request.nextUrl.searchParams.get("orderId"))
   if (!Number.isInteger(orderId) || orderId <= 0) return page("This order was not found.", 400)
   try {
-    const link = buildFortniteLoginLink(await createEpicExchangeCode(orderId))
+    const link = buildFortniteLoginLink(await takeEpicExchangeCode(orderId))
     return NextResponse.redirect(link, { status: 303, headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } })
   } catch (error) {
     return page(error instanceof Error ? error.message : "Epic did not give a login link. Try again.", 502)

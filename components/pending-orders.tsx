@@ -2019,7 +2019,7 @@ export function PendingOrders({
                           {fortniteBusyOrderId === order.id ? "Generating login link…" : "Generate & copy Fortnite login link"}
                         </button>
                       </div>
-                      <FortniteLoginButtons orderId={order.id} />
+                      <FortniteLoginButtons orderId={order.id} ahead={Boolean(focusedOrderId)} />
                     </>
                   )}
                   {getOrderStatusGroup(order.orderStatus) === "In Progress" && linkIsActive && (

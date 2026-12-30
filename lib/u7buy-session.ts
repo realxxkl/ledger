@@ -254,14 +254,15 @@ export async function u7buyApiFetch<T = Record<string, unknown>>(
       (typeof parsed?.msg === "string" && parsed.msg) ||
       (typeof parsed?.message === "string" && parsed.message) ||
       `U7BUY API error (HTTP ${response.status}${apiCode ? ` / code ${apiCode}` : ""})`
-    const isAuthCode = apiCode === 401 || apiCode === 403 || /login|token|unauth|expired/i.test(msg)
+    const isAuthCode = apiCode === 401 || apiCode === 403 || /log ?in|token|unauth|expired|无效|过期|登录/i.test(msg)
     return {
       ok: false,
       status: response.status,
       code: apiCode,
       data: null,
       raw: parsed,
-      error: msg,
+      // U7BUY puts the sign-in token itself in this message, so it is never passed on.
+      error: isAuthCode ? "U7BUY no longer accepts this sign-in. Refresh the U7BUY page, sign in again if it asks, then press Sync U7BUY." : msg,
       authError: isAuthCode,
     }
   }
