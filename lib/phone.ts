@@ -121,8 +121,10 @@ export async function authorizePhone(request: NextRequest): Promise<boolean> {
 
 export async function requestShot(): Promise<string> {
   const id = crypto.randomUUID()
-  await pool.query("DELETE FROM phone_shots WHERE status = 'waiting' OR created_at < now() - interval '5 minutes'")
-  await pool.query("INSERT INTO phone_shots (id) VALUES ($1)", [id])
+  await pool.query(
+    "WITH old AS (DELETE FROM phone_shots WHERE status = 'waiting' OR created_at < now() - interval '5 minutes') INSERT INTO phone_shots (id) VALUES ($1)",
+    [id],
+  )
   return id
 }
 
@@ -174,6 +176,20 @@ export async function finishShot(id: string, result: { image: Buffer } | { error
 export async function shotStatus(id: string) {
   const { rows } = await pool.query("SELECT status, error FROM phone_shots WHERE id = $1", [id])
   return (rows[0] ?? null) as { status: "waiting" | "taking" | "done" | "failed"; error: string | null } | null
+}
+
+/** Waits until the phone has sent the picture, so the page needs no second question. */
+export async function waitForShot(id: string, ms: number): Promise<Buffer | Awaited<ReturnType<typeof shotStatus>>> {
+  const until = Date.now() + ms
+  for (;;) {
+    const shot = await shotStatus(id)
+    if (shot?.status === "done") {
+      const image = await takeShotImage(id)
+      if (image) return image
+    }
+    if (!shot || shot.status === "failed" || Date.now() >= until) return shot
+    await new Promise((resolve) => setTimeout(resolve, HOLD_CHECK_MS))
+  }
 }
 
 /** The picture is only passed through here; the order keeps its own copy once it is completed. */

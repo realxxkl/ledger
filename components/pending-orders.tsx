@@ -4,6 +4,7 @@ import { FortniteLoginButtons } from "@/components/fortnite-login-buttons"
 import { AuthQueueButton } from "@/components/auth-queue-button"
 import { gameboostOrderUrl, parseGameboostOrderRef } from "@/lib/gameboost-order-ref"
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react"
+import { keepPhoneListening } from "@/lib/phone-listening"
 import Link from "next/link"
 import { Check, LoaderCircle, MessageCircle, PackageCheck, Plus, RefreshCw, Search } from "lucide-react"
 import type { Entry, LedgerSettings } from "@/lib/types"
@@ -363,6 +364,7 @@ export function PendingOrders({
   defaultOrderSort?: OrderSortOption
   settings?: LedgerSettings
 }) {
+  useEffect(keepPhoneListening, [])
   const [productName, setProductName] = useState("")
   const [platform, setPlatform] = useState("")
   const [orderId, setOrderId] = useState("")

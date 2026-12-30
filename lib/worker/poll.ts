@@ -1,4 +1,5 @@
 import { countOrderBoosts } from "@/lib/playerok-order-boost"
+import { stopReplacedOffers } from "@/lib/playerok-offers"
 import { pool } from "@/lib/db"
 import { parseVbucksAmount } from "@/lib/bot-status"
 import { getEpicSession, hasUsableEpicSession } from "@/lib/epic-sessions"
@@ -114,6 +115,7 @@ async function pollPlayerok(): Promise<PollResult> {
     })
     if (res.status >= 400) incomplete += 1
   }
+  await stopReplacedOffers().catch((error) => console.warn("[Playerok] replaced offers:", error instanceof Error ? error.message : error))
   await countOrderBoosts().catch((error) => console.warn("[Playerok] boosts:", error instanceof Error ? error.message : error))
   return { note: incomplete ? `${incomplete} new order(s) could not be read yet` : null }
 }

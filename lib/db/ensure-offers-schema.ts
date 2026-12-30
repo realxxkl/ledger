@@ -59,6 +59,9 @@ export async function ensureOffersSchema() {
         error text,
         created_at timestamptz NOT NULL DEFAULT now()
       );
+      ALTER TABLE playerok_reposts ADD COLUMN IF NOT EXISTS stop_old boolean NOT NULL DEFAULT false;
+      ALTER TABLE playerok_reposts ADD COLUMN IF NOT EXISTS stop_tries integer NOT NULL DEFAULT 0;
+      ALTER TABLE playerok_reposts ADD COLUMN IF NOT EXISTS stop_next timestamptz;
       CREATE UNIQUE INDEX IF NOT EXISTS offers_external_offer_id_unique
         ON offers (external_offer_id);
     `).then(() => undefined).catch((error: unknown) => {

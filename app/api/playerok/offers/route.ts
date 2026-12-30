@@ -48,7 +48,11 @@ export async function GET(request: NextRequest) {
     const { rows } = await pool.query(
       `SELECT external_offer_id AS id, slug, title, image_url AS image, price::float8 AS price, raw_price::float8 AS "rawPrice", status, remote_status AS "remoteStatus",
               keep_in_sale AS "keepInSale", on_sale AS "onSale", amount, category_name AS category, fee::float8 AS fee, boost, boost_until AS "boostUntil",
-              sold_count AS sold, views, listed_at AS "listedAt", last_synced_at AS "syncedAt"
+              sold_count AS sold, views,
+              CASE WHEN on_sale THEN (
+                SELECT n.price::float8 FROM playerok_reposts r JOIN offers n ON n.external_offer_id = r.new_id
+                 WHERE r.source_id = offers.external_offer_id AND r.state = 'done' AND n.on_sale AND n.price <> offers.price
+                 ORDER BY r.created_at DESC LIMIT 1) END AS "replacedBy", listed_at AS "listedAt", last_synced_at AS "syncedAt"
          FROM offers WHERE platform = 'playerok' ORDER BY price, id`,
     )
     // Offers saved by the older extension scan have no amount yet.

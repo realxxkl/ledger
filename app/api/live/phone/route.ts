@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from "next/server"
 import { prepareEpicExchangeCode } from "@/lib/epic-exchange"
-import { createPairCode, ensurePhoneSchema, keepPhoneReady, LINK_APP_VERSION, linkStatus, phoneStatus, requestLink, requestShot, shotStatus, takeShotImage, unpairPhone } from "@/lib/phone"
+import { createPairCode, ensurePhoneSchema, keepPhoneReady, LINK_APP_VERSION, linkStatus, phoneStatus, requestLink, requestShot, unpairPhone, waitForShot } from "@/lib/phone"
 import { isOwner } from "@/lib/worker/session"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
+export const maxDuration = 30
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f-]{27}$/
 
@@ -15,12 +16,9 @@ export async function GET(request: NextRequest) {
   const shot = params.get("shot")
   if (shot) {
     if (!UUID.test(shot)) return NextResponse.json({ error: "Invalid request" }, { status: 400 })
-    if (params.get("image") === "1") {
-      const image = await takeShotImage(shot)
-      if (!image) return NextResponse.json({ error: "Screenshot not found" }, { status: 404 })
-      return new NextResponse(new Uint8Array(image), { headers: { "Content-Type": "image/jpeg", "Cache-Control": "no-store" } })
-    }
-    return NextResponse.json((await shotStatus(shot)) ?? { status: "failed", error: "The request was replaced by a newer one." })
+    const result = await waitForShot(shot, params.get("wait") === "1" ? 8000 : 0)
+    if (Buffer.isBuffer(result)) return new NextResponse(new Uint8Array(result), { headers: { "Content-Type": "image/jpeg", "Cache-Control": "no-store" } })
+    return NextResponse.json(result ?? { status: "failed", error: "The request was replaced by a newer one." })
   }
   const link = params.get("link")
   if (link) {

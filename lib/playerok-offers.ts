@@ -228,6 +228,7 @@ export async function syncOwnOffers(): Promise<{ count: number; sold: number }> 
       [started],
     )
   }
+  await stopReplacedOffers().catch((error) => console.warn("[Playerok] replaced offers:", error instanceof Error ? error.message : error))
   return { count: active.nodes.length, sold: sold.nodes.length }
 }
 
@@ -418,6 +419,54 @@ export async function scanMarket(amounts: number[]): Promise<{ markets: Market[]
 export async function savedMarkets(): Promise<Market[]> {
   const { rows } = await pool.query("SELECT split_part(key, ':', 2)::int AS amount, at, data AS offers FROM playerok_cache WHERE key LIKE 'market:%' AND at > now() - interval '3 days'")
   return rows.map((row) => ({ ...row, at: new Date(row.at).toISOString() }))
+}
+
+// ---------- Unlisting replaced offers ----------
+
+async function stopSelling(session: PlayerokSessionRecord, id: string): Promise<boolean> {
+  const stopped = await playerokFetch(session, `https://playerok.com/rest-api/public/item/${encodeURIComponent(id)}/discontinue`, {
+    method: "POST",
+    headers: { Accept: "*/*", Origin: "https://playerok.com", Referer: "https://playerok.com/" },
+    signal: AbortSignal.timeout(20_000),
+  }).catch(() => null)
+  if (stopped?.ok) await pool.query("UPDATE offers SET on_sale = false, status = 'PAUSED', remote_status = 'DISCONTINUED' WHERE external_offer_id = $1", [id])
+  return Boolean(stopped?.ok)
+}
+
+/** Takes the copied offer off sale, but only when its replacement can really be bought. Gives a message if it is still up. */
+async function stopOldOffer(session: PlayerokSessionRecord, key: string, oldId: string, newStatus: string): Promise<string | null> {
+  if (newStatus === "APPROVED") {
+    if (!(await stopSelling(session, oldId))) return "The old offer could not be taken off sale yet. The Ledger tries again on the next sync."
+    await patch(key, "stop_old = false", [])
+    return null
+  }
+  if (!newStatus.startsWith("PENDING")) await patch(key, "stop_old = false", [])
+  return "The old offer stays up until Playerok approves the new one, then it is taken off sale by itself."
+}
+
+/** Finishes replacements whose new offer was still being checked by Playerok. */
+export async function stopReplacedOffers(): Promise<void> {
+  await ensureOffersSchema()
+  const { rows } = await pool.query(
+    `SELECT r.key, r.source_id, r.new_id FROM playerok_reposts r
+      WHERE r.state = 'done' AND r.stop_old AND (r.stop_next IS NULL OR r.stop_next < now()) AND r.created_at > now() - interval '7 days' AND (r.busy_until IS NULL OR r.busy_until < now())
+      ORDER BY r.created_at LIMIT 5`,
+  )
+  if (!rows.length) return
+  const session = await openPlayerokSession()
+  for (const row of rows) {
+    // Every minute at first, then less often, so a long check by Playerok is still followed to its end.
+    await patch(row.key, "stop_tries = stop_tries + 1, stop_next = now() + make_interval(mins => LEAST(stop_tries + 1, 30))", [])
+    try {
+      const old = await readItem(session, row.source_id)
+      // Sold, stopped or removed meanwhile: nothing left to take down.
+      if (old?.status !== "APPROVED") await patch(row.key, "stop_old = false", [])
+      else await stopOldOffer(session, row.key, row.source_id, (await readOwnItem(session, row.new_id)).status)
+    } catch (error) {
+      if (!(error instanceof PlayerokOfferError) || error.options.auth || error.options.rateLimited) throw error
+      console.warn("[Playerok] replaced offer:", error.message)
+    }
+  }
 }
 
 // ---------- Posting ----------
@@ -613,19 +662,12 @@ export async function repostOffer(request: RepostRequest): Promise<RepostResult>
       if (item.status === "DRAFT") throw new PlayerokOfferError("Playerok did not publish it. It is saved there as a draft.")
     }
 
-    await patch(key, "state = 'done', error = NULL", [])
+    await patch(key, "state = 'done', error = NULL, stop_old = $2", [wanted.stopOld])
     await saveListed({ ...item, attachment: item.attachments?.[0] ?? null })
     let warning: string | undefined
     if (["DECLINED", "BLOCKED"].includes(item.status)) warning = `Playerok declined it${item.statusDescription ? `: ${item.statusDescription}` : "."}`
     else if (wanted.boost && item.status === "PENDING_STATUS_PAYMENT") warning = "Playerok is still waiting for the boost payment. Check it on Playerok."
-    else if (wanted.stopOld) {
-      const stopped = await playerokFetch(session, `https://playerok.com/rest-api/public/item/${encodeURIComponent(wanted.itemId)}/discontinue`, {
-        method: "POST",
-        headers: { Accept: "*/*", Origin: "https://playerok.com", Referer: "https://playerok.com/" },
-      }).catch(() => null)
-      if (stopped?.ok) await pool.query("UPDATE offers SET on_sale = false, status = 'PAUSED', remote_status = 'DISCONTINUED' WHERE external_offer_id = $1", [wanted.itemId])
-      else warning = "The old listing could not be taken off sale. Do that by hand."
-    }
+    else if (wanted.stopOld) warning = (await stopOldOffer(session, key, wanted.itemId, item.status)) ?? undefined
     return { state: "done", status: item.status, warning, ...link() }
   } catch (error) {
     const known = error instanceof PlayerokOfferError

@@ -29,6 +29,8 @@ export type PlayerokOffer = {
   syncedAt: string | null
   /** Dollars from the matching service preset. */
   cost: number | null
+  /** Price of the live offer that was posted to replace this one. */
+  replacedBy: number | null
 }
 
 export type Competitor = { price: number; title: string; url: string; seller: string; rating: number | null; reviews: number | null; turkey: boolean }
@@ -496,6 +498,14 @@ export function PlayerokOffersPanel() {
                             )}
                             {offer.boost && offer.boost !== "DEFAULT" && offer.onSale && offer.amount !== null && betterBoostPrice(steps, offer.price) && (
                               <span className="font-bold text-amber-300">{rub(betterBoostPrice(steps, offer.price)!.price)} would leave you more</span>
+                            )}
+                            {offer.replacedBy !== null && (
+                              <span className="font-bold text-amber-300">
+                                You reposted this at {rub(offer.replacedBy)}.{" "}
+                                <button type="button" disabled={busy} onClick={() => void setSale([offer], false)} className="min-h-6 text-left underline underline-offset-2">
+                                  Take this one off sale
+                                </button>
+                              </span>
                             )}
                             {offer.keepInSale && <span>Stays after a sale</span>}
                             {offer.sold !== null && <span className="tabular-nums">{offer.sold} sold</span>}

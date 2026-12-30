@@ -26,7 +26,7 @@ export function PlayerokRepostDialog({ offers, steps, markets, money, onClose }:
   const [name, setName] = useState("")
   const [description, setDescription] = useState("")
   const [keep, setKeep] = useState(() => offers.every((offer) => offer.keepInSale))
-  const [stopOld, setStopOld] = useState(false)
+  const [stopOld, setStopOld] = useState(true)
   const [boost, setBoost] = useState<{ type: string; name: string } | null>(null)
   const [quotes, setQuotes] = useState<Record<string, Quote[]>>({})
   const [balance, setBalance] = useState<number | null>(null)
@@ -173,7 +173,7 @@ export function PlayerokRepostDialog({ offers, steps, markets, money, onClose }:
       itemId: row.offer.id,
       price: priceOf(row),
       keepInSale: keep,
-      stopOld,
+      stopOld: stopOld && row.offer.onSale,
       boost: agreed ? { type: agreed.type, name: agreed.name, price: agreed.price } : null,
       // Text is only sent when it was changed, so everything else stays an exact copy.
       ...(single && details && name.trim() !== details.name.trim() ? { name: name.trim() } : {}),
@@ -451,7 +451,7 @@ export function PlayerokRepostDialog({ offers, steps, markets, money, onClose }:
             <input type="checkbox" checked={stopOld} onChange={(event) => setStopOld(event.target.checked)} className="mt-0.5 size-4 shrink-0 accent-primary" />
             <span>
               <b>Take the old offer{single ? "" : "s"} off sale</b>
-              <span className="block text-xs text-muted-foreground">Only once the new one is posted.</span>
+              <span className="block text-xs text-muted-foreground">As soon as the new one is live. Nothing is deleted, so you can put it back.</span>
             </span>
           </label>
         </fieldset>

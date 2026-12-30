@@ -62,12 +62,18 @@ public final class SnapService extends Service {
     private static final int TYPE_MEDIA_PROJECTION = 0x20;
     private static final long IDLE_OFF_MS = 2 * 60 * 60 * 1000L;
     private static final int MAX_JPEG = 3800000;
+    private static final int SEND_QUALITY = 82;
+    private static final int KEEP_QUALITY = 92;
+    /** A picture that stayed the newest this long is settled. */
+    private static final long SETTLED_MS = 60;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private HandlerThread thread;
     private Handler worker;
     private MediaProjection projection;
     private VirtualDisplay mirror;
+    private int mirrorWidth;
+    private int mirrorHeight;
     private BroadcastReceiver screenWatch;
     private Ledger ledger;
     private volatile boolean stopping;
@@ -116,6 +122,8 @@ public final class SnapService extends Service {
             }
         }, main);
         DisplayMetrics m = screen();
+        mirrorWidth = m.widthPixels;
+        mirrorHeight = m.heightPixels;
         mirror = projection.createVirtualDisplay("ledger-snap", m.widthPixels, m.heightPixels, m.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, main);
 
@@ -236,9 +244,7 @@ public final class SnapService extends Service {
     private void answer(String id) {
         try {
             Bitmap picture = capture();
-            byte[] jpeg = toJpeg(picture);
-            picture.recycle();
-            boolean saved = save(jpeg);
+            byte[] jpeg = toJpeg(picture, SEND_QUALITY);
             for (int attempt = 0; ; attempt++) {
                 try {
                     ledger.sendShot(id, jpeg);
@@ -250,6 +256,9 @@ public final class SnapService extends Service {
                     SystemClock.sleep(700);
                 }
             }
+            // The Ledger has it already; the phone's own, sharper copy is made afterwards.
+            boolean saved = save(toJpeg(picture, KEEP_QUALITY));
+            picture.recycle();
             String time = new SimpleDateFormat("HH:mm", Locale.getDefault()).format(new Date());
             setStatus(saved ? "Sent at " + time + " and saved in Pictures/Ledger." : "Sent at " + time + ", but it could not be saved on the phone.");
         } catch (Exception e) {
@@ -272,15 +281,23 @@ public final class SnapService extends Service {
         ImageReader reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
         Bitmap best = null;
         try {
-            mirror.resize(width, height, m.densityDpi);
+            // Only a phone that was turned since the last time needs a moment for the picture to turn too.
+            boolean turned = width != mirrorWidth || height != mirrorHeight;
+            if (turned) {
+                mirror.resize(width, height, m.densityDpi);
+                mirrorWidth = width;
+                mirrorHeight = height;
+            }
             mirror.setSurface(reader.getSurface());
             long start = SystemClock.elapsedRealtime();
+            long newest = 0;
             while (SystemClock.elapsedRealtime() - start < 3000) {
-                SystemClock.sleep(60);
+                SystemClock.sleep(15);
                 Image image = reader.acquireLatestImage();
                 if (image == null) {
                     // A still screen sends no second frame, so the first one is the picture.
-                    if (best != null && SystemClock.elapsedRealtime() - start > 600) break;
+                    long now = SystemClock.elapsedRealtime();
+                    if (best != null && now - newest >= SETTLED_MS && now - start >= (turned ? 300 : 0) && (now - start > 600 || !isBlack(best))) break;
                     continue;
                 }
                 Bitmap frame;
@@ -291,8 +308,9 @@ public final class SnapService extends Service {
                 }
                 if (best != null) best.recycle();
                 best = frame;
-                // The first frames after switching on can be empty or half turned.
-                if (SystemClock.elapsedRealtime() - start > 300 && !isBlack(best)) break;
+                newest = SystemClock.elapsedRealtime();
+                // On a moving screen every frame is new, so do not wait for a quiet moment.
+                if (newest - start > (turned ? 300 : 150) && !isBlack(best)) break;
             }
         } finally {
             if (!stopping && mirror != null) mirror.setSurface(null);
@@ -330,9 +348,9 @@ public final class SnapService extends Service {
         return true;
     }
 
-    private static byte[] toJpeg(Bitmap picture) {
+    private static byte[] toJpeg(Bitmap picture, int best) {
         ByteArrayOutputStream out = new ByteArrayOutputStream(1 << 20);
-        for (int quality = 92; ; quality -= 12) {
+        for (int quality = best; ; quality -= 12) {
             out.reset();
             picture.compress(Bitmap.CompressFormat.JPEG, quality, out);
             if (out.size() <= MAX_JPEG || quality < 50) return out.toByteArray();

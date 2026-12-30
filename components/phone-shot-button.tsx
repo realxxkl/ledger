@@ -50,17 +50,21 @@ export function PhoneShotButton({ auto = false, disabled = false, onShot }: { au
         }),
       )
       const deadline = Date.now() + WAIT_MS
-      for (;;) {
-        await pause(600)
+      let picture: Blob | null = null
+      while (!picture) {
+        // The answer is the picture itself, held back until the phone has sent it.
+        const res = await fetch(`/api/live/phone?shot=${id}&wait=1`)
         if (!alive.current) return
-        const shot = await read(await fetch(`/api/live/phone?shot=${id}`))
+        if (res.ok && res.headers.get("content-type")?.startsWith("image/")) {
+          picture = await res.blob()
+          break
+        }
+        const shot = await read(res)
         if (shot.status === "failed") throw new Error(shot.error || "The phone could not take a screenshot.")
-        if (shot.status === "done") break
         if (Date.now() > deadline) throw new Error("The phone did not answer. Check that Ledger Snap is on and the phone is unlocked.")
+        await pause(100)
       }
-      const res = await fetch(`/api/live/phone?shot=${id}&image=1`)
-      if (!res.ok) throw new Error("Could not load the screenshot. Try again.")
-      const file = new File([await res.blob()], `phone-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.jpg`, { type: "image/jpeg" })
+      const file = new File([picture], `phone-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.jpg`, { type: "image/jpeg" })
       if (alive.current) onShot(file)
     } catch (err) {
       if (alive.current) setError(err instanceof Error ? err.message : "Could not take a screenshot.")

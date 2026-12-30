@@ -30,8 +30,8 @@ final class Ledger {
         String linkFor;
     }
 
-    /** Tells the Ledger what this app can do. 2: login links, 3: waits on an open request. */
-    static final int VERSION = 3;
+    /** Tells the Ledger what this app can do. 2: login links, 3: waits on an open request, 4: quicker screenshots. */
+    static final int VERSION = 4;
 
     /** Overridden only by tests. */
     static String scheme = "https";
