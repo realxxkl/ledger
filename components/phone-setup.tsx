@@ -52,7 +52,7 @@ export function PhoneSetup() {
       </summary>
       <ol className="mt-3 flex list-decimal flex-col gap-3 pl-5 text-sm">
         <li>
-          Open this page on your Android phone and install the app.
+          Open this page on your Android phone and install the app. To update it, download it again and install it over the old one.
           <div className="mt-2">
             <a href="/ledger-snap.apk" download className={btn}>
               Download Ledger Snap

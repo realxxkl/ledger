@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { createPairCode, ensurePhoneSchema, keepPhoneReady, phoneStatus, requestShot, shotStatus, takeShotImage, unpairPhone } from "@/lib/phone"
+import { createPairCode, ensurePhoneSchema, keepPhoneReady, LINK_APP_VERSION, linkStatus, phoneStatus, requestLink, requestShot, shotStatus, takeShotImage, unpairPhone } from "@/lib/phone"
 import { isOwner } from "@/lib/worker/session"
 
 export const runtime = "nodejs"
@@ -21,6 +21,11 @@ export async function GET(request: NextRequest) {
     }
     return NextResponse.json((await shotStatus(shot)) ?? { status: "failed", error: "The request was replaced by a newer one." })
   }
+  const link = params.get("link")
+  if (link) {
+    if (!UUID.test(link)) return NextResponse.json({ error: "Invalid request" }, { status: 400 })
+    return NextResponse.json((await linkStatus(link)) ?? { status: "failed", error: "The request was replaced by a newer one." })
+  }
   if (params.get("ready") === "1") await keepPhoneReady()
   return NextResponse.json(await phoneStatus())
 }
@@ -28,7 +33,7 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   if (!(await isOwner(request))) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
   await ensurePhoneSchema()
-  const body = (await request.json().catch(() => null)) as { action?: string } | null
+  const body = (await request.json().catch(() => null)) as { action?: string; orderId?: unknown } | null
   switch (body?.action) {
     case "pair":
       return NextResponse.json({ code: await createPairCode() })
@@ -40,6 +45,17 @@ export async function POST(request: NextRequest) {
       if (!paired) return NextResponse.json({ error: "No phone connected. Set it up on the Live page." }, { status: 409 })
       if (!online) return NextResponse.json({ error: "Your phone is not ready. Open Ledger Snap on it and turn it on." }, { status: 409 })
       return NextResponse.json({ id: await requestShot() })
+    }
+    case "login": {
+      const orderId = Number(body.orderId)
+      if (!Number.isInteger(orderId) || orderId <= 0) return NextResponse.json({ error: "Invalid order" }, { status: 400 })
+      const { paired, online, version } = await phoneStatus()
+      if (!paired) return NextResponse.json({ error: "No phone connected. Set it up on the Live page." }, { status: 409 })
+      if (!online) return NextResponse.json({ error: "Your phone is not ready. Open Ledger Snap on it and turn it on." }, { status: 409 })
+      if (version < LINK_APP_VERSION) {
+        return NextResponse.json({ error: "Update Ledger Snap on your phone first: download it again from the Live page." }, { status: 409 })
+      }
+      return NextResponse.json({ id: await requestLink(orderId) })
     }
   }
   return NextResponse.json({ error: "Unknown action" }, { status: 400 })

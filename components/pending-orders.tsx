@@ -1,5 +1,6 @@
 "use client"
 
+import { FortniteLoginButtons } from "@/components/fortnite-login-buttons"
 import { AuthQueueButton } from "@/components/auth-queue-button"
 import { gameboostOrderUrl, parseGameboostOrderRef } from "@/lib/gameboost-order-ref"
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react"
@@ -2018,6 +2019,7 @@ export function PendingOrders({
                           {fortniteBusyOrderId === order.id ? "Generating login link…" : "Generate & copy Fortnite login link"}
                         </button>
                       </div>
+                      <FortniteLoginButtons orderId={order.id} />
                     </>
                   )}
                   {getOrderStatusGroup(order.orderStatus) === "In Progress" && linkIsActive && (

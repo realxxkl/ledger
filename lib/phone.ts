@@ -28,6 +28,14 @@ export async function ensurePhoneSchema() {
           pair_expires_at timestamptz,
           pair_tries integer NOT NULL DEFAULT 0
         );
+        ALTER TABLE phone_state ADD COLUMN IF NOT EXISTS app_version integer NOT NULL DEFAULT 1;
+        CREATE TABLE IF NOT EXISTS phone_links (
+          id uuid PRIMARY KEY,
+          order_id integer NOT NULL,
+          status text NOT NULL DEFAULT 'waiting',
+          error text,
+          created_at timestamptz NOT NULL DEFAULT now()
+        );
         INSERT INTO phone_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
         CREATE TABLE IF NOT EXISTS phone_shots (
           id uuid PRIMARY KEY,
@@ -50,12 +58,12 @@ const hash = (value: string) => crypto.createHash("sha256").update(value).digest
 
 export async function phoneStatus() {
   const { rows } = await pool.query(
-    `SELECT token_hash IS NOT NULL AS paired, name,
+    `SELECT token_hash IS NOT NULL AS paired, name, app_version AS version,
             COALESCE(last_seen_at > now() - make_interval(secs => $1), false) AS online
        FROM phone_state WHERE id = 1`,
     [ONLINE_SECONDS],
   )
-  return rows[0] as { paired: boolean; name: string | null; online: boolean }
+  return rows[0] as { paired: boolean; name: string | null; online: boolean; version: number }
 }
 
 /** While a completion window is open the phone checks more often, so a screenshot starts quickly. */
@@ -114,13 +122,14 @@ export async function requestShot(): Promise<string> {
 }
 
 /** Called by the phone. Hands out a waiting request once and says when to check again. */
-export async function phoneCheckIn(on: boolean): Promise<{ shot: string | null; next: number }> {
+export async function phoneCheckIn(on: boolean, version = 1): Promise<{ shot: string | null; next: number }> {
   if (!on) {
     await pool.query("UPDATE phone_state SET last_seen_at = NULL WHERE id = 1")
     return { shot: null, next: POLL_IDLE_MS }
   }
   const { rows } = await pool.query(
-    `UPDATE phone_state SET last_seen_at = now() WHERE id = 1 RETURNING COALESCE(fast_until > now(), false) AS fast`,
+    `UPDATE phone_state SET last_seen_at = now(), app_version = $1 WHERE id = 1 RETURNING COALESCE(fast_until > now(), false) AS fast`,
+    [version],
   )
   const shot = await pool.query(
     `UPDATE phone_shots SET status = 'taking'
@@ -148,4 +157,41 @@ export async function shotStatus(id: string) {
 export async function takeShotImage(id: string): Promise<Buffer | null> {
   const { rows } = await pool.query("DELETE FROM phone_shots WHERE id = $1 AND status = 'done' RETURNING image", [id])
   return rows[0]?.image ?? null
+}
+
+// ---------- Login links ----------
+
+/** First app version that can show a login link. */
+export const LINK_APP_VERSION = 2
+
+export async function requestLink(orderId: number): Promise<string> {
+  const id = crypto.randomUUID()
+  await pool.query("DELETE FROM phone_links WHERE status = 'waiting' OR created_at < now() - interval '10 minutes'")
+  await pool.query("INSERT INTO phone_links (id, order_id) VALUES ($1, $2)", [id, orderId])
+  await keepPhoneReady()
+  return id
+}
+
+/** Hands a waiting request to the phone once. The link itself is made only now and never stored. */
+export async function claimLink(): Promise<{ id: string; orderId: number; buyer: string | null } | null> {
+  const { rows } = await pool.query(
+    `UPDATE phone_links l SET status = 'opening' FROM entries e
+      WHERE l.status = 'waiting' AND l.created_at > now() - make_interval(secs => $1) AND e.id = l.order_id
+      RETURNING l.id, l.order_id, e.buyer_username`,
+    [SHOT_TTL_SECONDS],
+  )
+  return rows[0] ? { id: rows[0].id, orderId: rows[0].order_id, buyer: rows[0].buyer_username } : null
+}
+
+export async function finishLink(id: string, error: string | null) {
+  await pool.query("UPDATE phone_links SET status = $2, error = $3 WHERE id = $1 AND status = 'opening'", [
+    id,
+    error ? "failed" : "shown",
+    error?.slice(0, 200) ?? null,
+  ])
+}
+
+export async function linkStatus(id: string) {
+  const { rows } = await pool.query("SELECT status, error FROM phone_links WHERE id = $1", [id])
+  return (rows[0] ?? null) as { status: "waiting" | "opening" | "shown" | "failed"; error: string | null } | null
 }

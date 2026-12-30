@@ -56,6 +56,8 @@ public final class SnapService extends Service {
     private static final String TAG = "LedgerSnap";
     private static final int NOTE_RUNNING = 1;
     private static final int NOTE_STOPPED = 2;
+    private static final int NOTE_LOGIN = 3;
+    private static final long LOGIN_VALID_MS = 5 * 60 * 1000L - 15000L;
     private static final int TYPE_MEDIA_PROJECTION = 0x20;
     private static final long IDLE_OFF_MS = 2 * 60 * 60 * 1000L;
     private static final int MAX_JPEG = 3800000;
@@ -150,6 +152,10 @@ public final class SnapService extends Service {
                 if (errorDelay > 0) setStatus("On. Ready for a screenshot.");
                 errorDelay = 0;
                 next = work.nextMs;
+                if (work.linkId != null) {
+                    lastUsed = SystemClock.elapsedRealtime();
+                    showLogin(work);
+                }
                 if (work.shot != null) {
                     lastUsed = SystemClock.elapsedRealtime();
                     answer(work.shot);
@@ -175,6 +181,37 @@ public final class SnapService extends Service {
         errorDelay = Math.min(30000, Math.max(5000, errorDelay * 2));
         setStatus("On, but the Ledger cannot be reached. Trying again.");
         return errorDelay;
+    }
+
+    /**
+     * Android does not let an app open a page over another app by itself, so the login arrives as a
+     * notification. Tapping it opens the browser, which hands over to Fortnite.
+     */
+    private void showLogin(Ledger.CheckIn work) {
+        String problem = null;
+        if (work.link == null) {
+            problem = "The phone got a link it does not trust.";
+        } else if (!Notes.allowed(this)) {
+            problem = "Allow notifications for Ledger Snap in your phone's settings, then try again.";
+        } else {
+            Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(work.link)).addCategory(Intent.CATEGORY_BROWSABLE)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            PendingIntent tap = PendingIntent.getActivity(this, 2, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            boolean named = work.linkFor != null && !work.linkFor.isEmpty();
+            Notification.Builder note = Notes.loginBuilder(this).setSmallIcon(R.drawable.glyph)
+                    .setContentTitle(named ? "Fortnite login: " + work.linkFor : "Fortnite login")
+                    .setContentText("Tap to log in. Works for 5 minutes.")
+                    .setContentIntent(tap).setAutoCancel(true);
+            Notes.expireAfter(note, LOGIN_VALID_MS);
+            // Cancelled first so a second login pops up again instead of changing silently.
+            notes().cancel(NOTE_LOGIN);
+            notes().notify(NOTE_LOGIN, note.build());
+        }
+        try {
+            ledger.linkResult(work.linkId, problem);
+        } catch (Exception e) {
+            Log.w(TAG, "link", e);
+        }
     }
 
     private void answer(String id) {
