@@ -1,0 +1,65 @@
+import { NextRequest, NextResponse } from "next/server"
+import { pool } from "@/lib/db"
+import { ensureOffersSchema } from "@/lib/db/ensure-offers-schema"
+import { boostOptions, getViewer, offerAmount, openPlayerokSession, PlayerokOfferError, readOwnItem, syncOwnOffers } from "@/lib/playerok-offers"
+import { isOwner } from "@/lib/worker/session"
+
+export const runtime = "nodejs"
+export const dynamic = "force-dynamic"
+export const maxDuration = 60
+
+const failed = (error: unknown) => {
+  if (error instanceof PlayerokOfferError) {
+    return NextResponse.json({ error: error.message, auth: Boolean(error.options.auth) }, { status: error.options.rateLimited ? 429 : 502 })
+  }
+  console.error("[Playerok] offers:", error)
+  return NextResponse.json({ error: "Could not read your Playerok offers." }, { status: 500 })
+}
+
+export async function GET(request: NextRequest) {
+  if (!(await isOwner(request))) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+  const params = request.nextUrl.searchParams
+  try {
+    const id = params.get("id")
+    if (id) {
+      if (!/^[0-9a-f-]{36}$/i.test(id)) return NextResponse.json({ error: "Invalid offer" }, { status: 400 })
+      const item = await readOwnItem(await openPlayerokSession(), id)
+      return NextResponse.json({
+        name: item.name,
+        description: item.description ?? "",
+        images: (item.attachments ?? []).map((file) => file.url),
+        fee: item.feeMultiplier,
+        keepInSaleAvailable: item.keepInSaleAvailable ?? true,
+      })
+    }
+    const price = params.get("price")
+    if (price) {
+      const value = Number(price)
+      if (!Number.isInteger(value) || value < 1 || value > 1_000_000) return NextResponse.json({ error: "Invalid price" }, { status: 400 })
+      return NextResponse.json({ options: await boostOptions(await openPlayerokSession(), value) })
+    }
+    if (params.get("balance")) return NextResponse.json({ available: (await getViewer(await openPlayerokSession())).available })
+
+    await ensureOffersSchema()
+    const { rows } = await pool.query(
+      `SELECT external_offer_id AS id, slug, title, image_url AS image, price::float8 AS price, raw_price::float8 AS "rawPrice", status, remote_status AS "remoteStatus",
+              keep_in_sale AS "keepInSale", on_sale AS "onSale", amount, category_name AS category, fee::float8 AS fee, boost, boost_until AS "boostUntil",
+              sold_count AS sold, views, listed_at AS "listedAt", last_synced_at AS "syncedAt"
+         FROM offers WHERE platform = 'playerok' ORDER BY price, id`,
+    )
+    // Offers saved by the older extension scan have no amount yet.
+    return NextResponse.json({ offers: rows.map((row) => ({ ...row, amount: row.amount ?? offerAmount(row.title, null) })) })
+  } catch (error) {
+    return failed(error)
+  }
+}
+
+/** Reads everything again from Playerok. */
+export async function POST(request: NextRequest) {
+  if (!(await isOwner(request))) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+  try {
+    return NextResponse.json(await syncOwnOffers())
+  } catch (error) {
+    return failed(error)
+  }
+}

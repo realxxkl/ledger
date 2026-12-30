@@ -32,6 +32,28 @@ export async function ensureOffersSchema() {
       ALTER TABLE offers ADD COLUMN IF NOT EXISTS sku_id text;
       ALTER TABLE offers ADD COLUMN IF NOT EXISTS spu_id text;
       ALTER TABLE offers ADD COLUMN IF NOT EXISTS delivery_type text;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS slug text;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS amount integer;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS remote_status text;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS category_name text;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS fee numeric(6, 4);
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS boost text;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS boost_until timestamptz;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS sold_count integer;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS views integer;
+      ALTER TABLE offers ADD COLUMN IF NOT EXISTS listed_at timestamptz;
+      CREATE TABLE IF NOT EXISTS playerok_reposts (
+        key uuid PRIMARY KEY,
+        source_id text NOT NULL,
+        request jsonb NOT NULL,
+        state text NOT NULL,
+        busy_until timestamptz,
+        new_id text,
+        new_slug text,
+        image_urls jsonb,
+        error text,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
       CREATE UNIQUE INDEX IF NOT EXISTS offers_external_offer_id_unique
         ON offers (external_offer_id);
     `).then(() => undefined).catch((error: unknown) => {
