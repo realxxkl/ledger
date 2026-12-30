@@ -6,8 +6,13 @@ import { pool } from "@/lib/db"
 export const SHOT_TTL_SECONDS = 20
 /** The phone checks in every few seconds while it is switched on. */
 const ONLINE_SECONDS = 20
-const POLL_IDLE_MS = 6000
+const POLL_IDLE_MS = 4000
 const POLL_FAST_MS = 1200
+/** Apps from this version on can keep one request open, so a button press reaches them at once. */
+const HOLD_APP_VERSION = 3
+const HOLD_MS = 8000
+const HOLD_CHECK_MS = 250
+const HOLD_NEXT_MS = 50
 const PAIR_MINUTES = 10
 const PAIR_MAX_TRIES = 10
 const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -122,21 +127,39 @@ export async function requestShot(): Promise<string> {
 }
 
 /** Called by the phone. Hands out a waiting request once and says when to check again. */
-export async function phoneCheckIn(on: boolean, version = 1): Promise<{ shot: string | null; next: number }> {
+type PhoneWork = { shot: string | null; link: Awaited<ReturnType<typeof claimLink>>; next: number }
+
+export async function phoneCheckIn(on: boolean, version = 1): Promise<PhoneWork> {
   if (!on) {
     await pool.query("UPDATE phone_state SET last_seen_at = NULL WHERE id = 1")
-    return { shot: null, next: POLL_IDLE_MS }
+    return { shot: null, link: null, next: POLL_IDLE_MS }
   }
   const { rows } = await pool.query(
     `UPDATE phone_state SET last_seen_at = now(), app_version = $1 WHERE id = 1 RETURNING COALESCE(fast_until > now(), false) AS fast`,
     [version],
   )
-  const shot = await pool.query(
+  const fast = Boolean(rows[0]?.fast)
+  const hold = fast && version >= HOLD_APP_VERSION
+  const next = hold ? HOLD_NEXT_MS : fast ? POLL_FAST_MS : POLL_IDLE_MS
+  const until = Date.now() + HOLD_MS
+  for (;;) {
+    const { rows: waiting } = await pool.query(
+      `SELECT EXISTS (SELECT 1 FROM phone_shots WHERE status = 'waiting') AS shot, EXISTS (SELECT 1 FROM phone_links WHERE status = 'waiting') AS link`,
+    )
+    const shot = waiting[0].shot ? await claimShot() : null
+    const link = waiting[0].link && version >= LINK_APP_VERSION ? await claimLink() : null
+    if (shot || link || !hold || Date.now() >= until) return { shot, link, next }
+    await new Promise((resolve) => setTimeout(resolve, HOLD_CHECK_MS))
+  }
+}
+
+async function claimShot(): Promise<string | null> {
+  const { rows } = await pool.query(
     `UPDATE phone_shots SET status = 'taking'
       WHERE status = 'waiting' AND created_at > now() - make_interval(secs => $1) RETURNING id`,
     [SHOT_TTL_SECONDS],
   )
-  return { shot: shot.rows[0]?.id ?? null, next: rows[0]?.fast ? POLL_FAST_MS : POLL_IDLE_MS }
+  return rows[0]?.id ?? null
 }
 
 export async function finishShot(id: string, result: { image: Buffer } | { error: string }): Promise<boolean> {
@@ -183,15 +206,15 @@ export async function claimLink(): Promise<{ id: string; orderId: number; buyer:
   return rows[0] ? { id: rows[0].id, orderId: rows[0].order_id, buyer: rows[0].buyer_username } : null
 }
 
-export async function finishLink(id: string, error: string | null) {
+export async function finishLink(id: string, error: string | null, opened = false) {
   await pool.query("UPDATE phone_links SET status = $2, error = $3 WHERE id = $1 AND status = 'opening'", [
     id,
-    error ? "failed" : "shown",
+    error ? "failed" : opened ? "opened" : "shown",
     error?.slice(0, 200) ?? null,
   ])
 }
 
 export async function linkStatus(id: string) {
   const { rows } = await pool.query("SELECT status, error FROM phone_links WHERE id = $1", [id])
-  return (rows[0] ?? null) as { status: "waiting" | "opening" | "shown" | "failed"; error: string | null } | null
+  return (rows[0] ?? null) as { status: "waiting" | "opening" | "shown" | "opened" | "failed"; error: string | null } | null
 }

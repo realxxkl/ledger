@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.View;
 import android.view.WindowInsets;
@@ -34,6 +35,8 @@ public final class MainActivity extends Activity {
     private TextView detail;
     private Button toggle;
     private Button disconnect;
+    private TextView autoNote;
+    private Button autoOpen;
     private LinearLayout pairing;
     private EditText hostBox;
     private EditText codeBox;
@@ -95,6 +98,9 @@ public final class MainActivity extends Activity {
         toggle.setVisibility(paired ? View.VISIBLE : View.GONE);
         toggle.setText(on ? "Turn off" : "Turn on");
         pairing.setVisibility(paired ? View.GONE : View.VISIBLE);
+        boolean auto = Settings.canDrawOverlays(this);
+        autoNote.setVisibility(paired && !auto ? View.VISIBLE : View.GONE);
+        autoOpen.setVisibility(paired && !auto ? View.VISIBLE : View.GONE);
         disconnect.setVisibility(paired && !on ? View.VISIBLE : View.GONE);
         if (paired) disconnect.setText("Disconnect from " + Prefs.host(this));
     }
@@ -274,6 +280,20 @@ public final class MainActivity extends Activity {
                     ui.postDelayed(refresh, 200);
                 } else {
                     turnOn();
+                }
+            }
+        });
+
+        autoNote = text(page, "Logins sent from the Ledger come as notifications. Allow \u201cDisplay over other apps\u201d for Ledger Snap and they open by themselves, even over Fortnite.", 15, MUTED, false);
+        ((LinearLayout.LayoutParams) autoNote.getLayoutParams()).topMargin = dp(28);
+        autoOpen = button(page, "Open logins by themselves", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Uri me = Uri.parse("package:" + getPackageName());
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, me));
+                } catch (Exception e) {
+                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, me));
                 }
             }
         });

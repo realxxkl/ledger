@@ -30,8 +30,8 @@ final class Ledger {
         String linkFor;
     }
 
-    /** Tells the Ledger what this app can do. 2: login links. */
-    static final int VERSION = 2;
+    /** Tells the Ledger what this app can do. 2: login links, 3: waits on an open request. */
+    static final int VERSION = 3;
 
     /** Overridden only by tests. */
     static String scheme = "https";
@@ -69,7 +69,7 @@ final class Ledger {
         String link = field(reply, "link");
         if (link != null && link.startsWith("https://www.epicgames.com/")) result.link = link;
         Matcher next = Pattern.compile("\"next\"\\s*:\\s*(\\d{1,7})").matcher(reply);
-        if (next.find()) result.nextMs = Math.max(1000, Math.min(60000, Long.parseLong(next.group(1))));
+        if (next.find()) result.nextMs = Math.max(50, Math.min(60000, Long.parseLong(next.group(1))));
         return result;
     }
 
@@ -81,10 +81,10 @@ final class Ledger {
         post("/api/phone/shot?id=" + URLEncoder.encode(id, "UTF-8") + "&error=" + URLEncoder.encode(reason, "UTF-8"), "application/json", new byte[0]);
     }
 
-    /** Reports that the login notification is showing, or why it is not (null means it is). */
-    void linkResult(String id, String problem) throws IOException {
+    /** Reports that the login was opened or is showing as a notification, or what went wrong. */
+    void linkResult(String id, boolean opened, String problem) throws IOException {
         post("/api/phone/link?id=" + URLEncoder.encode(id, "UTF-8")
-                + (problem == null ? "" : "&error=" + URLEncoder.encode(problem, "UTF-8")), "application/json", new byte[0]);
+                + (opened ? "&opened=1" : "") + (problem == null ? "" : "&error=" + URLEncoder.encode(problem, "UTF-8")), "application/json", new byte[0]);
     }
 
     private String post(String path, String type, byte[] body) throws IOException {

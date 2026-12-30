@@ -1,7 +1,7 @@
 "use client"
 
 import { ExternalLink, LoaderCircle, Smartphone } from "lucide-react"
-import { useState } from "react"
+import { useEffect, useState } from "react"
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const cls =
@@ -13,10 +13,44 @@ async function read(res: Response) {
   return data
 }
 
+// One shared ping for the whole page, however many orders it shows. It tells the phone to listen
+// closely, and rests after a while without mouse or keyboard so the phone's battery does too.
+const REST_AFTER_MS = 90_000
+let users = 0
+let timer: ReturnType<typeof setInterval> | undefined
+let lastActive = 0
+const ping = () => {
+  if (document.visibilityState === "visible" && Date.now() - lastActive < REST_AFTER_MS) void fetch("/api/live/phone?ready=1").catch(() => undefined)
+}
+const wake = () => {
+  const rested = Date.now() - lastActive >= REST_AFTER_MS
+  lastActive = Date.now()
+  if (rested) ping()
+}
+const EVENTS = ["pointermove", "pointerdown", "keydown", "focus"] as const
+
+function keepPhoneListening() {
+  users += 1
+  if (users === 1) {
+    lastActive = Date.now()
+    ping()
+    timer = setInterval(ping, 5000)
+    for (const name of EVENTS) window.addEventListener(name, wake, { passive: true })
+  }
+  return () => {
+    users -= 1
+    if (users > 0) return
+    clearInterval(timer)
+    for (const name of EVENTS) window.removeEventListener(name, wake)
+  }
+}
+
 /** Opens a buyer's Fortnite login without copying anything: on this device, or on the connected phone. */
 export function FortniteLoginButtons({ orderId }: { orderId: number | string }) {
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<{ text: string; bad?: boolean } | null>(null)
+
+  useEffect(keepPhoneListening, [])
 
   async function send() {
     setBusy(true)
@@ -31,13 +65,17 @@ export function FortniteLoginButtons({ orderId }: { orderId: number | string }) 
       )
       const deadline = Date.now() + 25_000
       for (;;) {
-        await pause(700)
+        await pause(300)
         const link = await read(await fetch(`/api/live/phone?link=${id}`))
         if (link.status === "failed") throw new Error(link.error || "The phone could not show the login.")
+        if (link.status === "opened") {
+          setNote({ text: "Opened on your phone." })
+          return
+        }
         if (link.status === "shown") break
         if (Date.now() > deadline) throw new Error("The phone did not answer. Check that Ledger Snap is on and the phone is unlocked.")
       }
-      setNote({ text: "Sent. Tap the notification on your phone within 5 minutes." })
+      setNote({ text: "Sent as a notification. To open it by itself, tap “Open logins by themselves” in Ledger Snap." })
     } catch (err) {
       setNote({ text: err instanceof Error ? err.message : "Could not send it to the phone.", bad: true })
     } finally {
@@ -53,7 +91,7 @@ export function FortniteLoginButtons({ orderId }: { orderId: number | string }) 
       </a>
       <button type="button" disabled={busy} onClick={() => void send()} className={cls}>
         {busy ? <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Smartphone className="size-3" aria-hidden="true" />}
-        {busy ? "Sending…" : "Send login to phone"}
+        {busy ? "Opening…" : "Open login on phone"}
       </button>
       {note && (
         <p role={note.bad ? "alert" : "status"} className={`basis-full text-xs font-bold ${note.bad ? "text-negative" : "text-positive"}`}>

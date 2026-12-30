@@ -1,3 +1,4 @@
+import { after } from "next/server"
 import { eq } from "drizzle-orm"
 import { db } from "@/lib/db"
 import { entries } from "@/lib/db/schema"
@@ -194,10 +195,18 @@ export async function createEpicExchangeCode(orderId: number): Promise<string> {
 
   const latest = await getEpicSession(orderId)
   if (latest?.accountId && latest.accessToken && !isEpicDeviceAuthClientKey(latest.deviceAuthClient)) {
+    const upgrade = async () => {
+      try {
+        await ensurePersistentDeviceAuth(orderId)
+      } catch {
+        // Non-fatal opportunistic upgrade; exchange code is already valid.
+      }
+    }
     try {
-      await ensurePersistentDeviceAuth(orderId)
+      // The code is ready, so nobody has to wait for this.
+      after(upgrade)
     } catch {
-      // Non-fatal opportunistic upgrade; exchange code is already valid.
+      await upgrade()
     }
   }
 
