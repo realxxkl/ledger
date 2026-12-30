@@ -1,7 +1,8 @@
 import { entries } from "@/lib/db/schema"
 import { isBotOrderStatus, isFulfilledOrCompletedStatus, parseVbucksAmount } from "@/lib/bot-status"
 
-export const RUB_PER_USD = 89.5
+/** Only until a rate is saved in Settings. */
+export const DEFAULT_RUB_PER_USD = 89.5
 export const PLAYEROK_FEE_PERCENT = 4
 
 export const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -316,14 +317,15 @@ export function mergePlayerokOrderUpdate(params: {
       : params.incomingWaitingSince || existing.waitingSince || null
 
   const existingExchangeRate =
-    existing.exchangeRate && numOrZero(existing.exchangeRate) > 0
+    // An order without an amount yet takes the amount, and so the rate, from this update.
+    existing.exchangeRate && numOrZero(existing.exchangeRate) > 0 && !(existingOrderAmount <= 0 && incomingAmountValid)
       ? String(existing.exchangeRate).trim()
       : null
   const resolvedCurrency =
     existing.originalCurrency?.trim() || (params.incomingCurrency === "RUB" ? "RUB" : null)
   const resolvedExchangeRate =
     existingExchangeRate ||
-    (params.incomingCurrency === "RUB" ? params.incomingExchangeRate || String(RUB_PER_USD) : null)
+    (params.incomingCurrency === "RUB" ? params.incomingExchangeRate || String(DEFAULT_RUB_PER_USD) : null)
 
   const wasPlaceholderTitle =
     isPlaceholderPlayerokTitle(existing.service) && !isPlaceholderPlayerokTitle(resolvedService)
@@ -354,13 +356,14 @@ export function mergePlayerokOrderUpdate(params: {
       ...(hasExistingDate ? {} : { date: fallbackDate }),
       earned,
       feePercent: String(PLAYEROK_FEE_PERCENT),
-      feeAmt,
       paid,
-      profit,
+      // Unchanged money stays out of the update, so a boost added at the same moment is not undone.
+      ...(numOrZero(feeAmt) === numOrZero(existing.feeAmt) ? {} : { feeAmt }),
+      ...(numOrZero(profit) === numOrZero(existing.profit) ? {} : { profit }),
       orderStatus: nextStatus,
       orderAmount: resolvedOrderAmount,
       orderCost: resolvedOrderCost,
-      orderFee: resolvedOrderFee,
+      ...(numOrZero(resolvedOrderFee) === existingOrderFee ? {} : { orderFee: resolvedOrderFee }),
       vbucksAmount: resolvedVbucks,
       source: "playerok",
       buyerUsername: resolvedBuyerUsername,

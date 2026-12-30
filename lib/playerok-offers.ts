@@ -1,4 +1,5 @@
 import { pool } from "@/lib/db"
+import { VBUCKS_BOOST_STEPS, type BoostStep } from "@/lib/playerok-boost"
 import { ensureOffersSchema } from "@/lib/db/ensure-offers-schema"
 import { buildPlayerokRequestHeaders, PLAYEROK_GRAPHQL_URL } from "@/lib/playerok-deal-fetch"
 import {
@@ -32,7 +33,7 @@ export async function openPlayerokSession(): Promise<PlayerokSessionRecord> {
 
 type Picture = { bytes: Buffer; mime: string }
 
-async function graphql<T>(
+export async function graphql<T>(
   session: PlayerokSessionRecord,
   op: string,
   query: string,
@@ -144,7 +145,7 @@ type ListNode = {
 export function offerAmount(title: string, attributes: Record<string, unknown> | null): number | null {
   const picked = typeof attributes?.amount === "string" ? attributes.amount.replace(/[\s,]/g, "").match(/^\d{2,6}/)?.[0] : null
   if (picked) return Number(picked)
-  const named = title.match(/(\d{1,3}(?:[ ,.\u00a0]\d{3})+|\d{3,6})\s*-?\s*(?:v[\s-]*bucks?|в[\s-]*бакс)/i)?.[1]
+  const named = title.match(/(\d{1,3}(?:[ ,.\u00a0]\d{3})+|\d{3,6})(?:\s*\+\s*\d+[^\d+]{0,8}?)?\s*-?\s*(?:v[\s-]*bucks?|в[\s-]*бакс)/i)?.[1]
   return named ? Number(named.replace(/\D/g, "")) : null
 }
 
@@ -305,6 +306,118 @@ export async function boostQuote(session: PlayerokSessionRecord, price: number, 
   )
   const like: string | undefined = rows[0]?.id
   return { options: await boostOptions(session, price, like), exact: Boolean(like) }
+}
+
+const readCache = async <T>(key: string, maxAge: string) =>
+  (await pool.query("SELECT data FROM playerok_cache WHERE key = $1 AND at > now() - $2::interval", [key, maxAge])).rows[0]?.data as T | undefined
+const writeCache = (key: string, data: unknown) =>
+  pool.query("INSERT INTO playerok_cache (key, data) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, at = now()", [key, JSON.stringify(data)])
+
+/** Every boost price for a new V-Bucks offer, read from Playerok once a day. */
+export async function boostSteps(): Promise<{ steps: BoostStep[]; live: boolean }> {
+  await ensureOffersSchema()
+  const saved = await readCache<BoostStep[]>("steps", "1 day")
+  if (saved) return { steps: saved, live: true }
+  try {
+    const { rows } = await pool.query(
+      "SELECT external_offer_id AS id FROM offers WHERE platform = 'playerok' AND boost = 'DEFAULT' AND status <> 'DELETED' AND amount IS NOT NULL AND fee = 0.1 ORDER BY last_synced_at DESC LIMIT 1",
+    )
+    if (rows[0]) {
+      const session = await openPlayerokSession()
+      const steps: BoostStep[] = []
+      let price: number | null = 100
+      while (price !== null && steps.length < 15) {
+        const paid: Boost | undefined = (await boostOptions(session, price, rows[0].id)).find((option) => option.price > 0)
+        if (!paid) break
+        if (steps.at(-1)?.price !== paid.price) steps.push({ min: paid.min, price: paid.price })
+        price = paid.max !== null && paid.max > price ? paid.max : null
+      }
+      if (steps.length > 2) {
+        await writeCache("steps", steps)
+        return { steps, live: true }
+      }
+    }
+  } catch (error) {
+    console.warn("[Playerok] boost prices:", error instanceof Error ? error.message : error)
+  }
+  return { steps: VBUCKS_BOOST_STEPS, live: false }
+}
+
+// ---------- Market ----------
+
+export type Competitor = { price: number; title: string; url: string; seller: string; rating: number | null; reviews: number | null; turkey: boolean }
+export type Market = { amount: number; at: string; offers: Competitor[] }
+
+const VBUCKS_CATEGORY = "1ecc48ce-5345-6380-cfaf-eba11ae78a24"
+const MARKET = `query items($filter: ItemFilter, $pagination: Pagination, $sort: Sort) {
+  items(filter: $filter, pagination: $pagination, sort: $sort) {
+    edges { node { id slug name price attributes user { id username rating testimonialCounter } } }
+  }
+}`
+
+/** The cheapest offers of other sellers for exactly this V-Bucks amount. */
+async function scanAmount(session: PlayerokSessionRecord, amount: number, ownId: string): Promise<Competitor[]> {
+  type Node = { id: string; slug: string | null; name: string; price: number; attributes: Record<string, unknown> | null; user: { id: string; username: string; rating: number | null; testimonialCounter: number | null } | null }
+  // Playerok stores this one amount with words, and some sellers' offers without.
+  const values = amount === 9000 ? ["9000 в-баксов", "9000"] : [String(amount)]
+  const pages = await Promise.all(
+    values.map((value) =>
+      graphql<{ items: { edges: Array<{ node: Node }> } }>(session, "items", MARKET, {
+        filter: { gameCategoryId: VBUCKS_CATEGORY, status: ["APPROVED"], attributes: [{ field: "amount", type: "SELECTOR", value }] },
+        pagination: { first: PAGE },
+        sort: { field: "price", direction: "ASC" },
+      }),
+    ),
+  )
+  return pages
+    .flatMap((page) => page.items.edges.map((edge) => edge.node))
+    .filter((node) => node?.user && node.user.id !== ownId && node.price > 0)
+    .filter((node) => {
+      // A few sellers pick the wrong amount to show up here; their title says what it really is.
+      const digits = node.name.replace(/(\d)[ ,.\u00a0](?=\d{3}(?!\d))/g, "$1")
+      const named = offerAmount(node.name, null)
+      return named === null || named === amount || new RegExp(`(?<!\\d)${amount}(?!\\d)`).test(digits)
+    })
+    .sort((a, b) => a.price - b.price)
+    .map((node) => ({
+      price: node.price,
+      title: node.name,
+      url: productUrl(node.slug, node.id),
+      seller: node.user!.username,
+      rating: node.user!.rating,
+      reviews: node.user!.testimonialCounter,
+      turkey: node.attributes?.region === "tr" || /турц|турец|turk|türk|🇹🇷/i.test(node.name),
+    }))
+    .slice(0, 12)
+}
+
+export async function scanMarket(amounts: number[]): Promise<{ markets: Market[]; failed: number }> {
+  await ensureOffersSchema()
+  const session = await openPlayerokSession()
+  const { id } = await getViewer(session)
+  const markets: Market[] = []
+  let failed = 0
+  const queue = [...amounts]
+  const work = async () => {
+    for (let amount = queue.shift(); amount !== undefined; amount = queue.shift()) {
+      try {
+        const offers = await scanAmount(session, amount, id)
+        await writeCache(`market:${amount}`, offers)
+        markets.push({ amount, at: new Date().toISOString(), offers })
+      } catch (error) {
+        failed += 1
+        if (error instanceof PlayerokOfferError && (error.options.auth || error.options.rateLimited)) queue.length = 0
+      }
+    }
+  }
+  await Promise.all([work(), work(), work()])
+  if (!markets.length && failed) throw new PlayerokOfferError("Playerok did not show the market right now. Try again in a minute.")
+  return { markets, failed }
+}
+
+export async function savedMarkets(): Promise<Market[]> {
+  const { rows } = await pool.query("SELECT split_part(key, ':', 2)::int AS amount, at, data AS offers FROM playerok_cache WHERE key LIKE 'market:%' AND at > now() - interval '3 days'")
+  return rows.map((row) => ({ ...row, at: new Date(row.at).toISOString() }))
 }
 
 // ---------- Posting ----------

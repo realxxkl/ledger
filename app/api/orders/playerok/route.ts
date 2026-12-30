@@ -1,3 +1,4 @@
+import { getRubPerUsd } from "@/lib/exchange-rate"
 import { isInternalRequest } from "@/lib/internal-request"
 import { NextRequest, NextResponse } from "next/server"
 import { desc, eq, sql } from "drizzle-orm"
@@ -7,7 +8,6 @@ import { entries, presets } from "@/lib/db/schema"
 import { parseVbucksAmount } from "@/lib/bot-status"
 import {
   PLAYEROK_FEE_PERCENT,
-  RUB_PER_USD,
   findMatchingPreset,
   getPresetCost,
   mergePlayerokOrderUpdate,
@@ -147,7 +147,8 @@ export async function POST(request: NextRequest) {
     }
 
     await ensureOrderTrackingSchema()
-    const ledgerAmount = currency === "RUB" ? (price / RUB_PER_USD).toFixed(2) : String(price)
+    const rubPerUsd = await getRubPerUsd()
+    const ledgerAmount = currency === "RUB" ? (price / rubPerUsd).toFixed(2) : String(price)
     const incomingAmountUsd = Number(ledgerAmount)
     const savedPresets = await db.select({ name: presets.name, cost: presets.cost }).from(presets)
     const normalizedTitle = normalizeItemTitle(itemTitle)
@@ -203,7 +204,7 @@ export async function POST(request: NextRequest) {
           waitingSince: timestamp.toISOString(),
           vbucksAmount: parseVbucksAmount(normalizedTitle) ?? parseVbucksAmount(itemTitle),
           originalCurrency: currency === "RUB" ? "RUB" : null,
-          exchangeRate: currency === "RUB" ? String(RUB_PER_USD) : null,
+          exchangeRate: currency === "RUB" ? String(rubPerUsd) : null,
         })
         .onConflictDoNothing({ target: entries.externalOrderId })
         .returning({ id: entries.id })
@@ -230,7 +231,7 @@ export async function POST(request: NextRequest) {
         incomingDate: timestamp.toISOString().slice(0, 10),
         incomingWaitingSince: timestamp.toISOString(),
         incomingCurrency: currency,
-        incomingExchangeRate: currency === "RUB" ? String(RUB_PER_USD) : null,
+        incomingExchangeRate: currency === "RUB" ? String(rubPerUsd) : null,
         savedPresets,
         isRefunded,
       })

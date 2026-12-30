@@ -18,6 +18,7 @@ export type LedgerSettings = {
   gameboostApiConfigured?: boolean
   gameboostApiKeyHint?: string | null
   gameboostApiSource?: "settings" | "env" | null
+  rubPerUsd?: number
 }
 
 export type Entry = {
@@ -40,6 +41,9 @@ export type Entry = {
   buyerExternalId?: string
   chatId?: string
   waitingSince?: string
+  /** Boost charge of the offer, in rubles and dollars. Already part of orderFee. */
+  boostRub?: number
+  boostFee?: number
   vbucksBefore?: number
   vbucksAfter?: number
   epicUsername?: string

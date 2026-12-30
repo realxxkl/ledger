@@ -1,3 +1,5 @@
+import { getRubPerUsd } from "@/lib/exchange-rate"
+import { countOrderBoosts } from "@/lib/playerok-order-boost"
 import { NextRequest, NextResponse } from "next/server"
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
@@ -35,7 +37,6 @@ import {
 } from "@/lib/playerok-deal-fetch"
 import {
   PLAYEROK_FEE_PERCENT,
-  RUB_PER_USD,
   UUID_SQL_REGEX,
   extractDealPriceRub,
   findMatchingPreset,
@@ -455,6 +456,7 @@ export async function POST(request: NextRequest) {
     }
     const incompleteKeys = new Set(corruptedOrderDealIds.map((id) => id.toLowerCase()))
 
+    const rubPerUsd = await getRubPerUsd()
     for (const deal of nodesById.values()) {
       const orderId = String(deal.id || "").trim()
       if (!orderId) continue
@@ -491,7 +493,7 @@ export async function POST(request: NextRequest) {
       const parsedTimestamp = new Date(createdAt)
       const validTimestamp = Number.isNaN(parsedTimestamp.getTime()) ? new Date() : parsedTimestamp
 
-      const incomingAmountUsd = price > 0 ? Number((price / RUB_PER_USD).toFixed(2)) : 0
+      const incomingAmountUsd = price > 0 ? Number((price / rubPerUsd).toFixed(2)) : 0
       const ledgerAmount = price > 0 ? incomingAmountUsd.toFixed(2) : "0"
       const effectiveTitle = isPlaceholderPlayerokTitle(rawItemTitle) ? "Playerok Order" : rawItemTitle
       const normalizedTitle = normalizeItemTitle(effectiveTitle)
@@ -558,7 +560,7 @@ export async function POST(request: NextRequest) {
             waitingSince: validTimestamp.toISOString(),
             vbucksAmount: parseVbucksAmount(normalizedTitle) ?? parseVbucksAmount(effectiveTitle),
             originalCurrency: "RUB",
-            exchangeRate: String(RUB_PER_USD),
+            exchangeRate: String(rubPerUsd),
           })
           .onConflictDoNothing({ target: entries.externalOrderId })
         accepted += 1
@@ -585,7 +587,7 @@ export async function POST(request: NextRequest) {
           incomingDate: validTimestamp.toISOString().slice(0, 10),
           incomingWaitingSince: validTimestamp.toISOString(),
           incomingCurrency: "RUB",
-          incomingExchangeRate: String(RUB_PER_USD),
+          incomingExchangeRate: String(rubPerUsd),
           savedPresets,
           isRefunded,
         })
@@ -602,6 +604,8 @@ export async function POST(request: NextRequest) {
         updated += 1
       }
     }
+
+    await countOrderBoosts().catch((error) => console.warn("[Playerok Sync] boosts:", error instanceof Error ? error.message : error))
 
     let remainingCorrupted = 0
     for (const id of corruptedIds) {

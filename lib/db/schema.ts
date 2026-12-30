@@ -115,6 +115,9 @@ export const entries = pgTable("entries", {
   greetingMessageSent: boolean("greeting_message_sent").notNull().default(false),
   playerokDealCompleted: boolean("playerok_deal_completed").notNull().default(false),
   playerokDeliveryError: text("playerok_delivery_error"),
+  /** What Playerok charged for boosting the offer this order came from. Already part of orderFee. */
+  boostRub: numeric("boost_rub"),
+  boostFee: numeric("boost_fee"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
   externalOrderIdUnique: uniqueIndex("entries_external_order_id_unique").on(table.externalOrderId),
@@ -219,6 +222,7 @@ export const botSettings = pgTable("bot_settings", {
   autoGreetingEnabled: boolean("auto_greeting_enabled").notNull().default(true),
   gameboostApiKeyEnc: text("gameboost_api_key_enc"),
   gameboostApiKeyHint: text("gameboost_api_key_hint"),
+  rubPerUsd: numeric("rub_per_usd"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 

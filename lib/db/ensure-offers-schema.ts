@@ -42,6 +42,11 @@ export async function ensureOffersSchema() {
       ALTER TABLE offers ADD COLUMN IF NOT EXISTS sold_count integer;
       ALTER TABLE offers ADD COLUMN IF NOT EXISTS views integer;
       ALTER TABLE offers ADD COLUMN IF NOT EXISTS listed_at timestamptz;
+      CREATE TABLE IF NOT EXISTS playerok_cache (
+        key text PRIMARY KEY,
+        data jsonb NOT NULL,
+        at timestamptz NOT NULL DEFAULT now()
+      );
       CREATE TABLE IF NOT EXISTS playerok_reposts (
         key uuid PRIMARY KEY,
         source_id text NOT NULL,

@@ -2,7 +2,8 @@
 
 import { Check, ExternalLink, LoaderCircle, Rocket, TriangleAlert, X } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
-import { askLedger, buttonClass, mainButtonClass, pause, rub, type PlayerokOffer } from "@/components/playerok-offers-panel"
+import { askLedger, buttonClass, lowest, mainButtonClass, pause, rub, type Market, type PlayerokOffer } from "@/components/playerok-offers-panel"
+import { betterBoostPrice, type BoostStep } from "@/lib/playerok-boost"
 import { requestExtensionCookieSync } from "@/lib/playerok-extension-bridge"
 
 type Option = { name: string; type: string; price: number; period: number | null; min: number; max: number | null }
@@ -17,7 +18,7 @@ const priceOf = (row: Row) => (/^\d+$/.test(row.price) && Number(row.price) >= 1
 const finished = (row: Row) => row.result?.state === "done" || row.result?.state === "unknown"
 
 /** Copies one or many Playerok listings as new ones, with the same choices Playerok's own form has. */
-export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffer[]; onClose: (posted: boolean) => void }) {
+export function PlayerokRepostDialog({ offers, steps, markets, onClose }: { offers: PlayerokOffer[]; steps: BoostStep[]; markets: Map<number, Market>; onClose: (posted: boolean) => void }) {
   const box = useRef<HTMLDialogElement>(null)
   const [rows, setRows] = useState<Row[]>(() => offers.map((offer) => ({ offer, key: crypto.randomUUID(), price: String(Math.round(offer.price)) })))
   const [details, setDetails] = useState<{ name: string; description: string; images: string[] } | null>(null)
@@ -28,9 +29,10 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
   const [boost, setBoost] = useState<{ type: string; name: string } | null>(null)
   const [quotes, setQuotes] = useState<Record<string, Quote[]>>({})
   const [balance, setBalance] = useState<number | null>(null)
-  const [rule, setRule] = useState<{ kind: "percent" | "add" | "exact"; value: string }>({ kind: "percent", value: "" })
+  const [rule, setRule] = useState<{ kind: "percent" | "add" | "exact" | "under"; value: string }>({ kind: "percent", value: "" })
   const [running, setRunning] = useState(false)
   const [problem, setProblem] = useState("")
+  const [asking, setAsking] = useState(false)
   const stop = useRef(false)
   const single = offers.length === 1
 
@@ -60,14 +62,14 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
     })
   }
   const optionsFor = (row: Row) => quoteOf(row)?.options
-  const asking = rows.find((row) => priceOf(row) !== null && !quoteOf(row))
-  const missing = asking ? `id=${asking.offer.id}&price=${priceOf(asking)}` : null
+  const pending = rows.find((row) => priceOf(row) !== null && !quoteOf(row))
+  const missing = pending ? `id=${pending.offer.id}&price=${priceOf(pending)}` : null
   useEffect(() => {
     if (missing === null) return
     let gone = false
     const timer = setTimeout(() => {
-      const group = asking ? groupOf(asking) : ""
-      const price = asking ? (priceOf(asking) ?? 0) : 0
+      const group = pending ? groupOf(pending) : ""
+      const price = pending ? (priceOf(pending) ?? 0) : 0
       askLedger<Omit<Quote, "price">>(`/api/playerok/offers?${missing}`).then(
         (data) => !gone && setQuotes((current) => ({ ...current, [group]: [...(current[group] ?? []), { price, ...data }] })),
         (error) => !gone && setProblem(error instanceof Error ? error.message : "Could not read the boost price."),
@@ -104,14 +106,60 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
   const ready = pricesReady && boostReady && textReady && !poor && !running
   const done = rows.filter((row) => row.result?.state === "done").length
 
+  const rivalOf = (row: Row) => (row.offer.amount ? lowest(markets.get(row.offer.amount)) : undefined)
+  /** With a boost, a price just over a step leaves less than one just under it. */
+  const betterFor = (row: Row) => {
+    const price = priceOf(row)
+    return boost && price !== null && !finished(row) && (row.offer.fee ?? FALLBACK_FEE) === FALLBACK_FEE ? betterBoostPrice(steps, price) : null
+  }
+  const wasteful = open.filter((row) => betterFor(row))
+  const useBetter = () => {
+    setAsking(false)
+    setRows((current) => current.map((row) => ({ ...row, price: String(betterFor(row)?.price ?? row.price) })))
+  }
+  const hint = (row: Row) => {
+    const better = betterFor(row)
+    const rival = rivalOf(row)
+    const price = priceOf(row)
+    if (running || finished(row)) return null
+    return (
+      <>
+        {better && (
+          <p className="text-xs font-bold text-amber-300">
+            At {rub(better.price)} the boost is cheaper and you keep {better.saves >= 1 ? `${rub(better.saves)} more` : "at least as much"}.{" "}
+            <button type="button" onClick={() => setPrice(row.offer.id, String(better.price))} className="min-h-6 underline underline-offset-2">
+              Use {rub(better.price)}
+            </button>
+          </p>
+        )}
+        {rival && (
+          <p className="text-xs text-muted-foreground">
+            Lowest competitor{rival.turkey ? " (Turkey only)" : ""}: <b className="text-foreground">{rub(rival.price)}</b>
+            {price !== null && price >= rival.price && rival.price > 1 && (
+              <>
+                {" · "}
+                <button type="button" onClick={() => setPrice(row.offer.id, String(rival.price - 1))} className="min-h-6 font-bold underline underline-offset-2 hover:text-primary">
+                  Use {rub(rival.price - 1)}
+                </button>
+              </>
+            )}
+          </p>
+        )}
+      </>
+    )
+  }
+
   function applyRule() {
     const value = Number(rule.value.replace(",", "."))
     if (!rule.value.trim() || !Number.isFinite(value)) return
+    setAsking(false)
     setRows((current) =>
       current.map((row) => {
         if (finished(row)) return row
         const old = row.offer.price
-        const next = rule.kind === "exact" ? value : rule.kind === "add" ? old + value : old * (1 + value / 100)
+        const rival = rivalOf(row)
+        if (rule.kind === "under" && !rival) return row
+        const next = rule.kind === "under" ? rival!.price - value : rule.kind === "exact" ? value : rule.kind === "add" ? old + value : old * (1 + value / 100)
         return { ...row, price: String(Math.max(1, Math.round(next))) }
       }),
     )
@@ -155,7 +203,9 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
     return { state: "unknown", error: "Playerok is taking very long. Sync in a few minutes, then check whether it was posted." }
   }
 
-  async function post() {
+  async function post(anyway = false) {
+    if (wasteful.length && !anyway) return setAsking(true)
+    setAsking(false)
     stop.current = false
     setRunning(true)
     setProblem("")
@@ -187,7 +237,10 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
     const price = priceOf(entry)
     return price === null ? null : price * (1 - (entry.offer.fee ?? FALLBACK_FEE))
   }
-  const setPrice = (id: string, price: string) => setRows((current) => current.map((entry) => (entry.offer.id === id ? { ...entry, price: price.replace(/[^\d]/g, "").slice(0, 7) } : entry)))
+  const setPrice = (id: string, price: string) => {
+    setAsking(false)
+    setRows((current) => current.map((entry) => (entry.offer.id === id ? { ...entry, price: price.replace(/[^\d]/g, "").slice(0, 7) } : entry)))
+  }
   const outcome = (entry: Row) =>
     entry.working ? (
       <p role="status" className="flex items-center gap-1.5 text-xs font-bold text-primary">
@@ -270,6 +323,7 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
                 )}
               </p>
             </div>
+            {hint(row)}
             {outcome(row)}
           </>
         ) : (
@@ -280,11 +334,12 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
                 <option value="percent">By percent</option>
                 <option value="add">By ₽</option>
                 <option value="exact">Set to</option>
+                {rows.some(rivalOf) && <option value="under">Below lowest competitor by</option>}
               </select>
               <input
                 aria-label="Amount"
                 inputMode="text"
-                placeholder={rule.kind === "percent" ? "-5" : rule.kind === "add" ? "-100" : "4500"}
+                placeholder={rule.kind === "percent" ? "-5" : rule.kind === "add" ? "-100" : rule.kind === "under" ? "1" : "4500"}
                 value={rule.value}
                 onChange={(event) => setRule({ ...rule, value: event.target.value })}
                 onKeyDown={(event) => event.key === "Enter" && applyRule()}
@@ -317,7 +372,10 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
                     />
                     ₽
                   </label>
-                  <div className="col-span-2">{outcome(entry)}</div>
+                  <div className="col-span-2">
+                    {hint(entry)}
+                    {outcome(entry)}
+                  </div>
                 </li>
               ))}
             </ul>
@@ -389,6 +447,23 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
       </div>
 
       <footer className="sticky bottom-0 flex flex-wrap items-center justify-end gap-2 border-t-2 border-border bg-card px-4 py-3 sm:px-5">
+        {asking && (
+          <div role="alert" className="w-full border-2 border-amber-500/60 p-3 text-sm">
+            <p className="font-bold text-amber-300">
+              {wasteful.length === 1
+                ? `At ${rub(priceOf(wasteful[0])!)} you pay ${rub(boostOf(wasteful[0])?.price ?? 0)} for the boost and keep less than at ${rub(betterFor(wasteful[0])!.price)}.`
+                : `${wasteful.length} offers are priced just over a boost step, so you keep less than just under it.`}
+            </p>
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              <button type="button" onClick={useBetter} className={mainButtonClass}>
+                {wasteful.length === 1 ? `Use ${rub(betterFor(wasteful[0])!.price)}` : "Use the better prices"}
+              </button>
+              <button type="button" onClick={() => void post(true)} disabled={!ready} className={buttonClass}>
+                Post anyway
+              </button>
+            </div>
+          </div>
+        )}
         {rows.length > 1 && (running || done > 0) && (
           <p role="status" className="mr-auto text-sm font-bold tabular-nums">
             {done} of {rows.length} posted

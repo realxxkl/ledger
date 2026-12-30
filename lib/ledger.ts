@@ -2,6 +2,7 @@ import { db } from "@/lib/db"
 import { entries, withdrawals, feeConfig, presets, epicOrderSessions, botSettings, googleReceiptAccounts } from "@/lib/db/schema"
 import { ensureOrderTrackingSchema } from "@/lib/db/ensure-order-tracking-schema"
 import { isEpicDeviceAuthClientKey } from "@/lib/epic-clients"
+import { DEFAULT_RUB_PER_USD } from "@/lib/playerok-order-utils"
 import { normalizeOrderSort } from "@/lib/order-sort"
 import { desc, eq } from "drizzle-orm"
 
@@ -39,6 +40,7 @@ export async function getLedger() {
       autoGreetingEnabled: botSettings.autoGreetingEnabled,
       gameboostApiKeyHint: botSettings.gameboostApiKeyHint,
       gameboostApiConfigured: botSettings.gameboostApiKeyEnc,
+      rubPerUsd: botSettings.rubPerUsd,
       updatedAt: botSettings.updatedAt,
     }).from(botSettings).where(eq(botSettings.id, 1)).limit(1),
     db.select({
@@ -95,6 +97,8 @@ export async function getLedger() {
       orderAmount: num(e.orderAmount),
       orderCost: num(e.orderCost),
       orderFee: num(e.orderFee),
+      boostRub: num(e.boostRub) || undefined,
+      boostFee: num(e.boostFee) || undefined,
     })),
     withdrawals: withdrawalRows.map((w) => ({
       id: String(w.id),
@@ -150,6 +154,7 @@ export async function getLedger() {
           isActive: Boolean(a.isActive),
           updatedAt: a.updatedAt?.toISOString(),
         })),
+        rubPerUsd: num(botSettingsRow?.rubPerUsd) || DEFAULT_RUB_PER_USD,
         gameboostApiConfigured: hasDbGbKey || hasEnvGbKey,
         gameboostApiSource: (hasDbGbKey ? "settings" : hasEnvGbKey ? "env" : null) as "settings" | "env" | null,
         gameboostApiKeyHint: hasDbGbKey

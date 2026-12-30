@@ -1,3 +1,4 @@
+import { getRubPerUsd } from "@/lib/exchange-rate"
 import { NextRequest, NextResponse } from "next/server"
 import { desc, eq, sql } from "drizzle-orm"
 import { auth } from "@/lib/auth"
@@ -16,7 +17,6 @@ import {
   scanOrdersQueryForDeals,
 } from "@/lib/playerok-deal-fetch"
 import {
-  RUB_PER_USD,
   UUID_SQL_REGEX,
   extractDealPriceRub,
   isPlaceholderPlayerokTitle,
@@ -201,7 +201,8 @@ export async function POST(
 
     const isRefunded = isPlayerokDealRefunded(resolvedDeal)
     const price = extractDealPriceRub(resolvedDeal)
-    const incomingAmountUsd = price > 0 ? Number((price / RUB_PER_USD).toFixed(2)) : 0
+    const rubPerUsd = await getRubPerUsd()
+    const incomingAmountUsd = price > 0 ? Number((price / rubPerUsd).toFixed(2)) : 0
     const createdAt =
       resolvedDeal.createdAt || resolvedDeal.transaction?.createdAt || new Date().toISOString()
     const parsedTimestamp = new Date(createdAt)
@@ -217,7 +218,7 @@ export async function POST(
       incomingDate: validTimestamp.toISOString().slice(0, 10),
       incomingWaitingSince: validTimestamp.toISOString(),
       incomingCurrency: "RUB",
-      incomingExchangeRate: String(RUB_PER_USD),
+      incomingExchangeRate: String(rubPerUsd),
       savedPresets,
       isRefunded,
     })

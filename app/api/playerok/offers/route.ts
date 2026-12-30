@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { pool } from "@/lib/db"
 import { ensureOffersSchema } from "@/lib/db/ensure-offers-schema"
-import { boostQuote, getViewer, offerAmount, openPlayerokSession, PlayerokOfferError, readOwnItem, syncOwnOffers } from "@/lib/playerok-offers"
+import { boostQuote, boostSteps, getViewer, offerAmount, openPlayerokSession, PlayerokOfferError, readOwnItem, savedMarkets, syncOwnOffers } from "@/lib/playerok-offers"
 import { isOwner } from "@/lib/worker/session"
 
 export const runtime = "nodejs"
@@ -38,6 +38,7 @@ export async function GET(request: NextRequest) {
       if (!Number.isInteger(value) || value < 1 || value > 1_000_000) return NextResponse.json({ error: "Invalid price" }, { status: 400 })
       return NextResponse.json(await boostQuote(await openPlayerokSession(), value, id))
     }
+    if (params.get("steps")) return NextResponse.json(await boostSteps())
     if (params.get("balance")) return NextResponse.json({ available: (await getViewer(await openPlayerokSession())).available })
 
     await ensureOffersSchema()
@@ -48,7 +49,7 @@ export async function GET(request: NextRequest) {
          FROM offers WHERE platform = 'playerok' ORDER BY price, id`,
     )
     // Offers saved by the older extension scan have no amount yet.
-    return NextResponse.json({ offers: rows.map((row) => ({ ...row, amount: row.amount ?? offerAmount(row.title, null) })) })
+    return NextResponse.json({ offers: rows.map((row) => ({ ...row, amount: row.amount ?? offerAmount(row.title, null) })), markets: await savedMarkets() })
   } catch (error) {
     return failed(error)
   }

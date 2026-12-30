@@ -36,6 +36,11 @@ export async function ensureBotSchema() {
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS auto_greeting_enabled boolean NOT NULL DEFAULT true;
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS gameboost_api_key_enc text;
       ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS gameboost_api_key_hint text;
+      ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS rub_per_usd numeric(12, 4);
+      ALTER TABLE entries ADD COLUMN IF NOT EXISTS boost_rub numeric;
+      ALTER TABLE entries ADD COLUMN IF NOT EXISTS boost_fee numeric;
+      ALTER TABLE entries ADD COLUMN IF NOT EXISTS boost_checked_at timestamptz;
+      ALTER TABLE entries ADD COLUMN IF NOT EXISTS boost_tries integer NOT NULL DEFAULT 0;
       INSERT INTO bot_settings (id, bot_queue_locked)
       VALUES (1, false)
       ON CONFLICT (id) DO NOTHING;

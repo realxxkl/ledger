@@ -24,6 +24,7 @@ export function SettingsPanel({ data, onChange }: { data: LedgerData; onChange: 
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
       <div className="flex flex-col gap-6">
         <FeesSection data={data} onChange={onChange} />
+        <ExchangeRateSection data={data} onChange={onChange} />
         <OrderNavigationSection data={data} onChange={onChange} />
         <GoogleReceiptDetectorSection data={data} onChange={onChange} />
       </div>
@@ -458,6 +459,65 @@ function GoogleReceiptDetectorSection({ data, onChange }: { data: LedgerData; on
           </div>
         </dialog>
       )}
+    </div>
+  )
+}
+
+function ExchangeRateSection({ data, onChange }: { data: LedgerData; onChange: () => void | Promise<unknown> }) {
+  const current = data.settings?.rubPerUsd ?? 0
+  const [value, setValue] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [note, setNote] = useState<{ text: string; bad?: boolean } | null>(null)
+  const shown = value ?? String(current)
+  const rate = Number(shown.replace(",", "."))
+  const valid = Number.isFinite(rate) && rate >= 1 && rate <= 1000
+
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!valid) return setNote({ text: "Enter how many rubles one dollar is, between 1 and 1000.", bad: true })
+    setSaving(true)
+    setNote(null)
+    try {
+      await apiSend("/api/settings", "PATCH", { rubPerUsd: rate })
+      await onChange()
+      setValue(null)
+      setNote({ text: "Saved. New orders use this rate." })
+    } catch (err) {
+      setNote({ text: err instanceof Error ? err.message : "Could not save the rate.", bad: true })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="border-2 border-border bg-card">
+      <div className="border-b-2 border-border px-5 py-4">
+        <h2 className="font-display text-xl font-black uppercase tracking-tight">Ruble Exchange Rate</h2>
+        <p className="mt-1 text-xs text-muted-foreground">Turns Playerok rubles into dollars. Orders already in the ledger keep the rate they came in with.</p>
+      </div>
+      <form onSubmit={save} className="p-5">
+        <label className="flex flex-wrap items-center gap-2 text-sm font-bold">
+          1 USD =
+          <input
+            inputMode="decimal"
+            value={shown}
+            aria-label="Rubles per dollar"
+            onChange={(event) => {
+              setValue(event.target.value)
+              setNote(null)
+            }}
+            className={`${inputCls} !w-28 font-bold tabular-nums`}
+          />
+          RUB
+          <button type="submit" disabled={saving || value === null || rate === current} className={primaryBtn}>
+            {saving && <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+            Save
+          </button>
+        </label>
+        <p role="status" className={`mt-3 min-h-4 text-xs font-bold ${note ? (note.bad ? "text-negative" : "text-positive") : "font-normal text-muted-foreground"}`}>
+          {note?.text ?? (valid ? `A 5,000 ₽ payout counts as ${currency(5000 / rate)}` : "")}
+        </p>
+      </form>
     </div>
   )
 }

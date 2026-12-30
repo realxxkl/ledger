@@ -1,8 +1,9 @@
 "use client"
 
 import { ChevronDown, CopyPlus, ExternalLink, LoaderCircle, Power, PowerOff, RefreshCw, Rocket, Search, X } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { PlayerokRepostDialog } from "@/components/playerok-repost-dialog"
+import { betterBoostPrice, VBUCKS_BOOST_STEPS, type BoostStep } from "@/lib/playerok-boost"
 import { requestExtensionCookieSync } from "@/lib/playerok-extension-bridge"
 
 export type PlayerokOffer = {
@@ -26,6 +27,11 @@ export type PlayerokOffer = {
   listedAt: string | null
   syncedAt: string | null
 }
+
+export type Competitor = { price: number; title: string; url: string; seller: string; rating: number | null; reviews: number | null; turkey: boolean }
+export type Market = { amount: number; at: string; offers: Competitor[] }
+/** The price to compare with: Turkey-only offers serve other buyers and are cheaper, so they only count when there is nothing else. */
+export const lowest = (market?: Market) => market?.offers.find((offer) => !offer.turkey) ?? market?.offers[0]
 
 export const rub = (value: number) => `${Math.round(value).toLocaleString("en-US")} ₽`
 export const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -68,12 +74,52 @@ const STATUS: Record<string, [label: string, tone: string]> = {
 }
 
 const SYNC_AFTER_MS = 10 * 60_000
+const MARKET_AFTER_MS = 30 * 60_000
 const ago = (at: number) => {
   const minutes = Math.floor((Date.now() - at) / 60_000)
   return minutes < 1 ? "just now" : minutes < 60 ? `${minutes} min ago` : minutes < 1440 ? `${Math.floor(minutes / 60)} h ago` : `${Math.floor(minutes / 1440)} d ago`
 }
 
+function BoostFees({ steps, onClose }: { steps: BoostStep[]; onClose: () => void }) {
+  const box = useRef<HTMLDialogElement>(null)
+  useEffect(() => box.current?.showModal(), [])
+  return (
+    <dialog ref={box} aria-labelledby="boost-fees-title" onClose={onClose} className="m-auto max-h-[calc(100dvh-1.5rem)] w-[calc(100vw-1.5rem)] max-w-md overflow-y-auto border-2 border-border bg-card p-0 text-foreground backdrop:bg-black/70">
+      <header className="flex items-center justify-between gap-3 border-b-2 border-border px-5 py-3">
+        <h3 id="boost-fees-title" className="font-display text-xl font-black">Boost fees</h3>
+        <button type="button" onClick={() => box.current?.close()} aria-label="Close" className={buttonClass}>
+          <X className="size-4" aria-hidden="true" />
+        </button>
+      </header>
+      <div className="space-y-4 px-5 py-4 text-sm">
+        <table className="w-full tabular-nums">
+          <thead>
+            <tr className="text-left text-xs text-muted-foreground">
+              <th className="pb-2 font-normal">V-Bucks offer price</th>
+              <th className="pb-2 text-right font-normal">Boost</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border border-t border-border">
+            {steps.map((step, index) => (
+              <tr key={step.min}>
+                <td className="py-2">{steps[index + 1] ? `${step.min.toLocaleString("en-US")} – ${rub(steps[index + 1].min - 1)}` : `${rub(step.min)} and up`}</td>
+                <td className="py-2 text-right font-bold">{rub(step.price)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <p className="text-muted-foreground">With “Keep on sale” on, Playerok charges this again after every sale. The Ledger takes it off the profit of each order from a boosted offer.</p>
+      </div>
+    </dialog>
+  )
+}
+
 export function PlayerokOffersPanel() {
+  const [markets, setMarkets] = useState<Map<number, Market>>(() => new Map())
+  const [scanning, setScanning] = useState(false)
+  const [steps, setSteps] = useState<BoostStep[]>(VBUCKS_BOOST_STEPS)
+  const [showFees, setShowFees] = useState(false)
+  const [rivals, setRivals] = useState<string | null>(null)
   const [offers, setOffers] = useState<PlayerokOffer[] | null>(null)
   const [view, setView] = useState<View>("sale")
   const [group, setGroup] = useState<string | null>(null)
@@ -86,9 +132,35 @@ export function PlayerokOffersPanel() {
   const [note, setNote] = useState<{ text: string; bad?: boolean } | null>(null)
 
   const load = useCallback(async () => {
-    const data = await askLedger<{ offers: PlayerokOffer[] }>("/api/playerok/offers")
+    const data = await askLedger<{ offers: PlayerokOffer[]; markets: Market[] }>("/api/playerok/offers")
     setOffers(data.offers)
-    return data.offers
+    setMarkets(new Map(data.markets.map((market) => [market.amount, market])))
+    return data
+  }, [])
+
+  const scan = useCallback(async (list: PlayerokOffer[], quiet = false) => {
+    const amounts = [...new Set(list.filter((offer) => offer.status !== "DELETED").map((offer) => offer.amount))].filter((amount): amount is number => amount !== null).slice(0, 40)
+    if (!amounts.length) return
+    setScanning(true)
+    try {
+      const data = await askLedger<{ markets: Market[]; failed: number }>("/api/playerok/offers/market", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amounts }),
+      })
+      setMarkets((current) => new Map([...current, ...data.markets.map((market) => [market.amount, market] as const)]))
+      if (!quiet) {
+        setNote(
+          data.failed
+            ? { text: `Checked ${data.markets.length} of ${amounts.length} amounts. Playerok did not answer for the rest, so try again in a minute.`, bad: true }
+            : { text: `Lowest competitor prices are up to date for ${amounts.length} amount${amounts.length === 1 ? "" : "s"}.` },
+        )
+      }
+    } catch (error) {
+      if (!quiet) setNote({ text: error instanceof Error ? error.message : "Could not read the market.", bad: true })
+    } finally {
+      setScanning(false)
+    }
   }, [])
 
   const sync = useCallback(
@@ -97,7 +169,10 @@ export function PlayerokOffersPanel() {
       if (!quiet) setNote(null)
       try {
         const { count } = await askLedger<{ count: number }>("/api/playerok/offers", { method: "POST" })
-        await load()
+        const { offers: list, markets: known } = await load()
+        void askLedger<{ steps: BoostStep[] }>("/api/playerok/offers?steps=1").then((data) => setSteps(data.steps), () => undefined)
+        const fresh = new Set(known.filter((market) => Date.now() - Date.parse(market.at) < MARKET_AFTER_MS).map((market) => market.amount))
+        void scan(list.filter((offer) => offer.amount !== null && !fresh.has(offer.amount)), true)
         if (!quiet) setNote({ text: `Up to date: ${count} listing${count === 1 ? "" : "s"} on Playerok.` })
       } catch (error) {
         setNote({ text: error instanceof Error ? error.message : "Could not read Playerok.", bad: true })
@@ -105,21 +180,24 @@ export function PlayerokOffersPanel() {
         setSyncing(false)
       }
     },
-    [load],
+    [load, scan],
   )
 
   useEffect(() => {
     load().then(
-      (list) => {
+      ({ offers: list, markets: known }) => {
         const newest = Math.max(0, ...list.map((offer) => (offer.syncedAt ? Date.parse(offer.syncedAt) : 0)))
-        if (Date.now() - newest > SYNC_AFTER_MS) void sync(true)
+        if (Date.now() - newest > SYNC_AFTER_MS) return void sync(true)
+        void askLedger<{ steps: BoostStep[] }>("/api/playerok/offers?steps=1").then((data) => setSteps(data.steps), () => undefined)
+        const fresh = new Set(known.filter((market) => Date.now() - Date.parse(market.at) < MARKET_AFTER_MS).map((market) => market.amount))
+        void scan(list.filter((offer) => offer.amount !== null && !fresh.has(offer.amount)), true)
       },
       (error) => {
         setOffers([])
         setNote({ text: error instanceof Error ? error.message : "Could not load your offers.", bad: true })
       },
     )
-  }, [load, sync])
+  }, [load, scan, sync])
 
   const all = useMemo(() => offers ?? [], [offers])
   const query = search.trim().toLowerCase()
@@ -206,10 +284,20 @@ export function PlayerokOffersPanel() {
             {syncing ? "Reading your listings from Playerok…" : lastSync ? `Read from Playerok ${ago(lastSync)}` : "Not read from Playerok yet"}
           </p>
         </div>
-        <button type="button" onClick={() => void sync()} disabled={busy} className={buttonClass}>
-          <RefreshCw className={`size-3.5 ${syncing ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden="true" />
-          Sync
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => setShowFees(true)} className={buttonClass}>
+            <Rocket className="size-3.5" aria-hidden="true" />
+            Boost fees
+          </button>
+          <button type="button" onClick={() => void scan(all)} disabled={busy || scanning || !all.length} className={buttonClass}>
+            <Search className={`size-3.5 ${scanning ? "animate-pulse motion-reduce:animate-none" : ""}`} aria-hidden="true" />
+            {scanning ? "Checking market…" : "Check market"}
+          </button>
+          <button type="button" onClick={() => void sync()} disabled={busy} className={buttonClass}>
+            <RefreshCw className={`size-3.5 ${syncing ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden="true" />
+            Sync
+          </button>
+        </div>
       </header>
 
       <div className="flex flex-wrap gap-3 border-y-2 border-border px-4 py-3 sm:px-5">
@@ -277,6 +365,9 @@ export function PlayerokOffersPanel() {
         shown.map((entry) => {
           const open = !closed.has(entry.key)
           const picked = entry.offers.filter((offer) => selected.has(offer.id)).length
+          const market = entry.offers[0].amount ? markets.get(entry.offers[0].amount) : undefined
+          const rival = lowest(market)
+          const mine = Math.min(...entry.offers.map((offer) => offer.price))
           return (
             <section key={entry.key} aria-label={entry.label} className="border-b-2 border-border last:border-b-0">
               <div className="flex items-center gap-3 bg-muted/30 px-4 py-2.5 sm:px-5">
@@ -309,6 +400,45 @@ export function PlayerokOffersPanel() {
                   <ChevronDown className={`ml-auto size-4 self-center transition-transform motion-reduce:transition-none ${open ? "" : "-rotate-90"}`} aria-hidden="true" />
                 </button>
               </div>
+              {market && (
+                <div className="border-t border-border bg-muted/30 px-4 py-2 text-sm sm:px-5">
+                  {rival ? (
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                      <span>
+                        Lowest competitor{rival.turkey ? " (Turkey only)" : ""}: <b className="tabular-nums">{rub(rival.price)}</b>
+                      </span>
+                      {view === "sale" && (
+                        <span className={`text-xs font-bold tabular-nums ${mine <= rival.price ? "text-positive" : "text-amber-300"}`}>
+                          {mine < rival.price ? `you are ${rub(rival.price - mine)} cheaper` : mine === rival.price ? "same as your lowest" : `your lowest is ${rub(mine - rival.price)} more`}
+                        </span>
+                      )}
+                      <button type="button" aria-expanded={rivals === entry.key} onClick={() => setRivals(rivals === entry.key ? null : entry.key)} className="ml-auto min-h-6 text-xs font-bold underline underline-offset-2 hover:text-primary">
+                        {rivals === entry.key ? "Hide" : `Cheapest ${market.offers.length}`}
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-muted-foreground">Nobody else sells this amount right now.</span>
+                  )}
+                  {rivals === entry.key && (
+                    <ol className="mt-2 divide-y divide-border border-t border-border">
+                      {market.offers.map((offer) => (
+                        <li key={offer.url} className="flex items-baseline gap-3 py-1.5 text-xs">
+                          <b className="w-16 shrink-0 text-right tabular-nums">{rub(offer.price)}</b>
+                          <a href={offer.url} target="_blank" rel="noopener noreferrer" className="min-w-0 flex-1 truncate hover:text-primary">
+                            {offer.title}
+                          </a>
+                          <span className="hidden shrink-0 text-muted-foreground sm:inline">
+                            {offer.turkey ? "Turkey · " : ""}
+                            {offer.seller}
+                            {offer.reviews !== null ? ` · ${offer.reviews.toLocaleString("en-US")} reviews` : ""}
+                          </span>
+                        </li>
+                      ))}
+                      <li className="pt-1.5 text-xs text-muted-foreground">Checked {ago(Date.parse(market.at))}, without your own offers.</li>
+                    </ol>
+                  )}
+                </div>
+              )}
               {open && (
                 <ul className="divide-y divide-border">
                   {entry.offers.map((offer) => {
@@ -346,6 +476,9 @@ export function PlayerokOffersPanel() {
                                 <Rocket className="size-3" aria-hidden="true" />
                                 Boosted{offer.boostUntil ? ` until ${new Date(offer.boostUntil).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}` : ""}
                               </span>
+                            )}
+                            {offer.boost && offer.boost !== "DEFAULT" && offer.onSale && offer.amount !== null && betterBoostPrice(steps, offer.price) && (
+                              <span className="font-bold text-amber-300">{rub(betterBoostPrice(steps, offer.price)!.price)} would leave you more</span>
                             )}
                             {offer.keepInSale && <span>Stays after a sale</span>}
                             {offer.sold !== null && <span className="tabular-nums">{offer.sold} sold</span>}
@@ -407,9 +540,12 @@ export function PlayerokOffersPanel() {
         </div>
       )}
 
+      {showFees && <BoostFees steps={steps} onClose={() => setShowFees(false)} />}
       {reposting && (
         <PlayerokRepostDialog
           offers={reposting}
+          steps={steps}
+          markets={markets}
           onClose={(posted) => {
             setReposting(null)
             if (!posted) return

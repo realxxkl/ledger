@@ -5,7 +5,7 @@ import Link from "next/link"
 import { ArrowLeft, ArrowRight, Check, LoaderCircle, RefreshCw, SlidersHorizontal } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { useLedger } from "@/lib/use-ledger"
-import { currency, formatWaitingSince } from "@/lib/types"
+import { currency, formatWaitingSince, type Entry } from "@/lib/types"
 import { getOrderStatusGroup, getOrderStatusLabel, PendingOrders } from "@/components/pending-orders"
 import { LoadingScreen } from "@/components/loading-screen"
 import { BotQueueBanner } from "@/components/bot-queue-banner"
@@ -408,9 +408,10 @@ export function OrderDetail({ orderId }: { orderId: string }) {
       <div className="grid grid-cols-2 gap-2 p-4 sm:gap-4 sm:p-5">
         <Metric label="Order amount" value={currency(order.orderAmount ?? 0)} />
         <Metric label="Order cost" value={currency(order.orderCost ?? 0)} tone="negative" />
-        <Metric label="Platform fee" value={currency(order.orderFee ?? 0)} tone="fee" />
+        <Metric label={order.boostFee ? `Platform fee, with ${currency(order.boostFee)} boost` : "Platform fee"} value={currency(order.orderFee ?? 0)} tone="fee" />
         <Metric label={orderStatusGroup === "In Progress" ? "Profit to be made" : "Profit"} value={currency(displayedProfit)} tone="positive" />
         {order.vbucksBefore !== undefined && <Metric label="VBucks before fulfillment" value={`${order.vbucksBefore} VBucks`} />}
+        {(order.source === "playerok" || order.platform === "PO") && orderStatusGroup !== "Refunded" && <BoostFee order={order} onChange={() => mutate()} />}
       </div>
       <div className="border-t-2 border-border p-2 sm:p-5">
         <PendingOrders
@@ -426,6 +427,41 @@ export function OrderDetail({ orderId }: { orderId: string }) {
       </div>
     </section>
     </div>
+  )
+}
+
+/** Corrects the boost when the Ledger could not tell, or for an older order. */
+function BoostFee({ order, onChange }: { order: Entry; onChange: () => Promise<unknown> }) {
+  const [busy, setBusy] = useState(false)
+  const [problem, setProblem] = useState("")
+  const boosted = Boolean(order.boostRub)
+
+  async function change() {
+    setBusy(true)
+    setProblem("")
+    try {
+      const response = await fetch(`/api/orders/${order.id}/boost`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ boosted: !boosted }),
+      })
+      if (!response.ok) throw new Error((await response.json().catch(() => null))?.error || "Could not change the boost fee.")
+      await onChange()
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : "Could not change the boost fee.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <p className="col-span-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+      {boosted ? `Sold from a boosted offer: ${order.boostRub} ₽ boost taken off the profit.` : "No boost fee on this order."}
+      <button type="button" disabled={busy} onClick={() => void change()} className="min-h-6 font-bold text-foreground underline underline-offset-2 hover:text-primary disabled:opacity-50">
+        {busy ? "Saving…" : boosted ? "It was not boosted" : "It was boosted"}
+      </button>
+      {problem && <span role="alert" className="font-bold text-negative">{problem}</span>}
+    </p>
   )
 }
 

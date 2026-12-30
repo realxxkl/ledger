@@ -4,6 +4,7 @@ import { auth } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { botSettings } from "@/lib/db/schema"
 import { ensureBotSchema } from "@/lib/db/ensure-bot-schema"
+import { getRubPerUsd } from "@/lib/exchange-rate"
 import { isOrderSortOption, normalizeOrderSort, ORDER_SORT_OPTIONS } from "@/lib/order-sort"
 
 export const runtime = "nodejs"
@@ -31,6 +32,7 @@ export async function GET(request: NextRequest) {
       nextOrderSort: normalizeOrderSort(rows[0]?.nextOrderSort),
       autoReceiptEnabled: rows[0]?.autoReceiptEnabled ?? true,
       autoGreetingEnabled: rows[0]?.autoGreetingEnabled ?? true,
+      rubPerUsd: await getRubPerUsd(),
     })
   } catch (err) {
     console.error("[Ledger] GET /api/settings failed:", err)
@@ -61,11 +63,22 @@ export async function PATCH(request: NextRequest) {
     const hasAutoReceiptEnabled = Object.prototype.hasOwnProperty.call(record, "autoReceiptEnabled")
     const hasAutoGreetingEnabled = Object.prototype.hasOwnProperty.call(record, "autoGreetingEnabled")
 
-    if (!hasNextOrderSort && !hasAutoReceiptEnabled && !hasAutoGreetingEnabled) {
+    const hasRubPerUsd = Object.prototype.hasOwnProperty.call(record, "rubPerUsd")
+
+    if (!hasNextOrderSort && !hasAutoReceiptEnabled && !hasAutoGreetingEnabled && !hasRubPerUsd) {
       return NextResponse.json(
-        { error: "Provide nextOrderSort, autoReceiptEnabled, and/or autoGreetingEnabled to update." },
+        { error: "Provide nextOrderSort, autoReceiptEnabled, autoGreetingEnabled, and/or rubPerUsd to update." },
         { status: 400 },
       )
+    }
+
+    let rubPerUsd: string | undefined
+    if (hasRubPerUsd) {
+      const rate = record.rubPerUsd
+      if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 1 || rate > 1000) {
+        return NextResponse.json({ error: "Enter how many rubles one dollar is, between 1 and 1000." }, { status: 400 })
+      }
+      rubPerUsd = rate.toFixed(4)
     }
 
     let nextOrderSort: string | undefined
@@ -110,6 +123,7 @@ export async function PATCH(request: NextRequest) {
         ...(nextOrderSort !== undefined ? { nextOrderSort } : {}),
         ...(autoReceiptEnabled !== undefined ? { autoReceiptEnabled } : {}),
         ...(autoGreetingEnabled !== undefined ? { autoGreetingEnabled } : {}),
+        ...(rubPerUsd !== undefined ? { rubPerUsd } : {}),
         updatedAt: now,
       })
       .onConflictDoUpdate({
@@ -118,6 +132,7 @@ export async function PATCH(request: NextRequest) {
           ...(nextOrderSort !== undefined ? { nextOrderSort } : {}),
           ...(autoReceiptEnabled !== undefined ? { autoReceiptEnabled } : {}),
           ...(autoGreetingEnabled !== undefined ? { autoGreetingEnabled } : {}),
+          ...(rubPerUsd !== undefined ? { rubPerUsd } : {}),
           updatedAt: now,
         },
       })
@@ -131,6 +146,7 @@ export async function PATCH(request: NextRequest) {
       nextOrderSort: normalizeOrderSort(saved?.nextOrderSort),
       autoReceiptEnabled: saved?.autoReceiptEnabled ?? true,
       autoGreetingEnabled: saved?.autoGreetingEnabled ?? true,
+      rubPerUsd: await getRubPerUsd(),
     })
   } catch (err) {
     console.error("[Ledger] PATCH /api/settings failed:", err)
