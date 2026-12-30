@@ -290,6 +290,23 @@ export async function boostOptions(session: PlayerokSessionRecord, price: number
   }))
 }
 
+/**
+ * The price a new copy of this offer will pay. Playerok charges less in some categories, which it only shows for a
+ * real listing, and less again for one that is already boosted, which a new copy is not. So an unboosted listing
+ * from the same category is asked about. Without one the answer is Playerok's highest price, and `exact` is false.
+ */
+export async function boostQuote(session: PlayerokSessionRecord, price: number, sourceId: string) {
+  await ensureOffersSchema()
+  const { rows } = await pool.query(
+    `SELECT o.external_offer_id AS id FROM offers o JOIN offers s ON s.external_offer_id = $1 AND s.category_id = o.category_id
+      WHERE o.platform = 'playerok' AND o.boost = 'DEFAULT' AND o.status <> 'DELETED'
+      ORDER BY o.external_offer_id = $1 DESC, o.last_synced_at DESC NULLS LAST LIMIT 1`,
+    [sourceId],
+  )
+  const like: string | undefined = rows[0]?.id
+  return { options: await boostOptions(session, price, like), exact: Boolean(like) }
+}
+
 // ---------- Posting ----------
 
 export type RepostRequest = {
@@ -408,7 +425,7 @@ export async function repostOffer(request: RepostRequest): Promise<RepostResult>
       if (source.quantity) throw new PlayerokOfferError("This listing is sold by quantity, which cannot be copied yet.")
       if (!source.category || !source.obtainingType) throw new PlayerokOfferError("Playerok did not say which category this listing is in.")
       // All checks that can fail come before anything is created.
-      const boost = pickBoost(await boostOptions(session, wanted.price), wanted.boost)
+      const boost = pickBoost((await boostQuote(session, wanted.price, source.id)).options, wanted.boost)
       if (boost.price > 0) {
         const { available } = await getViewer(session)
         if (available !== null && available < boost.price) {

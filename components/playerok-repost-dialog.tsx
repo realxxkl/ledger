@@ -6,6 +6,7 @@ import { askLedger, buttonClass, mainButtonClass, pause, rub, type PlayerokOffer
 import { requestExtensionCookieSync } from "@/lib/playerok-extension-bridge"
 
 type Option = { name: string; type: string; price: number; period: number | null; min: number; max: number | null }
+type Quote = { price: number; options: Option[]; exact: boolean }
 type Result = { state: "done" | "continue" | "failed" | "unknown"; retry?: boolean; auth?: boolean; error?: string; url?: string; status?: string; warning?: string }
 type Row = { offer: PlayerokOffer; key: string; price: string; working?: boolean; result?: Result }
 
@@ -25,7 +26,7 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
   const [keep, setKeep] = useState(() => offers.every((offer) => offer.keepInSale))
   const [stopOld, setStopOld] = useState(false)
   const [boost, setBoost] = useState<{ type: string; name: string } | null>(null)
-  const [quotes, setQuotes] = useState<Record<number, Option[]>>({})
+  const [quotes, setQuotes] = useState<Record<string, Quote[]>>({})
   const [balance, setBalance] = useState<number | null>(null)
   const [rule, setRule] = useState<{ kind: "percent" | "add" | "exact"; value: string }>({ kind: "percent", value: "" })
   const [running, setRunning] = useState(false)
@@ -48,20 +49,27 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // A boost costs the same within a price range, so one answer covers every price in that range.
-  const optionsFor = (price: number) =>
-    quotes[price] ??
-    Object.values(quotes).find((options) => {
-      const paid = options.filter((option) => option.price > 0)
-      return paid.length > 0 && paid.every((option) => price >= option.min && option.max !== null && price < option.max)
+  // A boost costs the same within a category and price range, so one answer covers every such offer.
+  const groupOf = (row: Row) => row.offer.category ?? ""
+  const quoteOf = (row: Row) => {
+    const price = priceOf(row)
+    if (price === null) return undefined
+    return quotes[groupOf(row)]?.find((quote) => {
+      const paid = quote.options.filter((option) => option.price > 0)
+      return quote.price === price || (paid.length > 0 && paid.every((option) => price >= option.min && option.max !== null && price < option.max))
     })
-  const missing = rows.map(priceOf).find((price) => price !== null && !optionsFor(price)) ?? null
+  }
+  const optionsFor = (row: Row) => quoteOf(row)?.options
+  const asking = rows.find((row) => priceOf(row) !== null && !quoteOf(row))
+  const missing = asking ? `id=${asking.offer.id}&price=${priceOf(asking)}` : null
   useEffect(() => {
     if (missing === null) return
     let gone = false
     const timer = setTimeout(() => {
-      askLedger<{ options: Option[] }>(`/api/playerok/offers?price=${missing}`).then(
-        (data) => !gone && setQuotes((current) => ({ ...current, [missing]: data.options })),
+      const group = asking ? groupOf(asking) : ""
+      const price = asking ? (priceOf(asking) ?? 0) : 0
+      askLedger<Omit<Quote, "price">>(`/api/playerok/offers?${missing}`).then(
+        (data) => !gone && setQuotes((current) => ({ ...current, [group]: [...(current[group] ?? []), { price, ...data }] })),
         (error) => !gone && setProblem(error instanceof Error ? error.message : "Could not read the boost price."),
       )
     }, 300)
@@ -69,6 +77,7 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
       gone = true
       clearTimeout(timer)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [missing])
 
   useEffect(() => {
@@ -79,16 +88,13 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
   }, [running])
 
   const open = rows.filter((row) => !finished(row))
-  const boostOf = (row: Row) => {
-    const price = priceOf(row)
-    return boost && price !== null ? optionsFor(price)?.find((option) => option.type === boost.type && option.name === boost.name) : undefined
-  }
+  const boostOf = (row: Row) => (boost ? optionsFor(row)?.find((option) => option.type === boost.type && option.name === boost.name) : undefined)
+  const guess = open.some((row) => quoteOf(row)?.exact === false)
   const boostTotal = open.reduce((sum, row) => sum + (boostOf(row)?.price ?? 0), 0)
-  const kinds = [...new Map(rows.flatMap((row) => { const price = priceOf(row); return (price !== null && optionsFor(price)) || [] }).filter((option) => option.price > 0).map((option) => [`${option.type}|${option.name}`, option])).values()]
+  const kinds = [...new Map(rows.flatMap((row) => optionsFor(row) ?? []).filter((option) => option.price > 0).map((option) => [`${option.type}|${option.name}`, option])).values()]
   const costOf = (kind: Option) =>
     open.reduce<number | null>((sum, row) => {
-      const price = priceOf(row)
-      const found = price !== null && optionsFor(price)?.find((option) => option.type === kind.type && option.name === kind.name)
+      const found = optionsFor(row)?.find((option) => option.type === kind.type && option.name === kind.name)
       return sum === null || !found ? null : sum + found.price
     }, 0)
   const pricesReady = open.length > 0 && open.every((row) => priceOf(row) !== null)
@@ -340,7 +346,7 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
                     </b>
                     {kind?.period ? <span className="block text-xs text-muted-foreground">Shown higher for {kind.period} days, paid from your Playerok balance</span> : null}
                   </span>
-                  <b className="tabular-nums">{!kind ? "Free" : cost === null ? "…" : rub(cost)}</b>
+                  <b className="tabular-nums">{!kind ? "Free" : cost === null ? "…" : `${guess ? "up to " : ""}${rub(cost)}`}</b>
                 </label>
               )
             })}
@@ -358,7 +364,13 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
             <input type="checkbox" checked={keep} onChange={(event) => setKeep(event.target.checked)} className="mt-0.5 size-4 shrink-0 accent-primary" />
             <span>
               <b>Keep on sale after it sells</b>
-              <span className="block text-xs text-muted-foreground">Playerok leaves the offer up for the next buyer.</span>
+              {boost ? (
+                <span className="block text-xs font-bold text-amber-300">
+                  Playerok charges the boost again after each sale, when it relists the offer. It takes it from your held money or balance, and if there is not enough the offer comes off sale.
+                </span>
+              ) : (
+                <span className="block text-xs text-muted-foreground">Playerok relists the offer after each sale, for free without a boost.</span>
+              )}
             </span>
           </label>
           <label className="flex cursor-pointer items-start gap-3 text-sm">
@@ -396,7 +408,7 @@ export function PlayerokRepostDialog({ offers, onClose }: { offers: PlayerokOffe
         {(open.length > 0 || running) && (
           <button type="button" onClick={() => void post()} disabled={!ready} className={mainButtonClass}>
             {running && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
-            {running ? "Posting…" : `${rows.some((entry) => entry.result) ? "Try" : "Post"} ${open.length === 1 ? (rows.some((entry) => entry.result) ? "again" : "offer") : `${open.length} offers`}${boostTotal ? ` · pay ${rub(boostTotal)}` : ""}`}
+            {running ? "Posting…" : `${rows.some((entry) => entry.result) ? "Try" : "Post"} ${open.length === 1 ? (rows.some((entry) => entry.result) ? "again" : "offer") : `${open.length} offers`}${boostTotal ? ` · pay ${guess ? "up to " : ""}${rub(boostTotal)}${keep ? " now" : ""}` : ""}`}
           </button>
         )}
       </footer>

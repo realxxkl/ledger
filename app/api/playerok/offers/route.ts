@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { pool } from "@/lib/db"
 import { ensureOffersSchema } from "@/lib/db/ensure-offers-schema"
-import { boostOptions, getViewer, offerAmount, openPlayerokSession, PlayerokOfferError, readOwnItem, syncOwnOffers } from "@/lib/playerok-offers"
+import { boostQuote, getViewer, offerAmount, openPlayerokSession, PlayerokOfferError, readOwnItem, syncOwnOffers } from "@/lib/playerok-offers"
 import { isOwner } from "@/lib/worker/session"
 
 export const runtime = "nodejs"
@@ -21,8 +21,9 @@ export async function GET(request: NextRequest) {
   const params = request.nextUrl.searchParams
   try {
     const id = params.get("id")
-    if (id) {
-      if (!/^[0-9a-f-]{36}$/i.test(id)) return NextResponse.json({ error: "Invalid offer" }, { status: 400 })
+    if (id && !/^[0-9a-f-]{36}$/i.test(id)) return NextResponse.json({ error: "Invalid offer" }, { status: 400 })
+    const price = params.get("price")
+    if (id && !price) {
       const item = await readOwnItem(await openPlayerokSession(), id)
       return NextResponse.json({
         name: item.name,
@@ -32,11 +33,10 @@ export async function GET(request: NextRequest) {
         keepInSaleAvailable: item.keepInSaleAvailable ?? true,
       })
     }
-    const price = params.get("price")
-    if (price) {
+    if (id && price) {
       const value = Number(price)
       if (!Number.isInteger(value) || value < 1 || value > 1_000_000) return NextResponse.json({ error: "Invalid price" }, { status: 400 })
-      return NextResponse.json({ options: await boostOptions(await openPlayerokSession(), value) })
+      return NextResponse.json(await boostQuote(await openPlayerokSession(), value, id))
     }
     if (params.get("balance")) return NextResponse.json({ available: (await getViewer(await openPlayerokSession())).available })
 
