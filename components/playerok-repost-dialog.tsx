@@ -2,8 +2,9 @@
 
 import { Check, ExternalLink, LoaderCircle, Rocket, TriangleAlert, X } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
-import { askLedger, buttonClass, lowest, mainButtonClass, pause, rub, type Market, type PlayerokOffer } from "@/components/playerok-offers-panel"
-import { betterBoostPrice, type BoostStep } from "@/lib/playerok-boost"
+import { askLedger, buttonClass, lowest, mainButtonClass, pause, Profit, rub, type Market, type PlayerokOffer } from "@/components/playerok-offers-panel"
+import { betterBoostPrice, offerProfit, type BoostStep, type OfferMoney } from "@/lib/playerok-boost"
+import { currency } from "@/lib/types"
 import { requestExtensionCookieSync } from "@/lib/playerok-extension-bridge"
 
 type Option = { name: string; type: string; price: number; period: number | null; min: number; max: number | null }
@@ -18,7 +19,7 @@ const priceOf = (row: Row) => (/^\d+$/.test(row.price) && Number(row.price) >= 1
 const finished = (row: Row) => row.result?.state === "done" || row.result?.state === "unknown"
 
 /** Copies one or many Playerok listings as new ones, with the same choices Playerok's own form has. */
-export function PlayerokRepostDialog({ offers, steps, markets, onClose }: { offers: PlayerokOffer[]; steps: BoostStep[]; markets: Map<number, Market>; onClose: (posted: boolean) => void }) {
+export function PlayerokRepostDialog({ offers, steps, markets, money, onClose }: { offers: PlayerokOffer[]; steps: BoostStep[]; markets: Map<number, Market>; money: OfferMoney | null; onClose: (posted: boolean) => void }) {
   const box = useRef<HTMLDialogElement>(null)
   const [rows, setRows] = useState<Row[]>(() => offers.map((offer) => ({ offer, key: crypto.randomUUID(), price: String(Math.round(offer.price)) })))
   const [details, setDetails] = useState<{ name: string; description: string; images: string[] } | null>(null)
@@ -241,6 +242,8 @@ export function PlayerokRepostDialog({ offers, steps, markets, onClose }: { offe
     setAsking(false)
     setRows((current) => current.map((entry) => (entry.offer.id === id ? { ...entry, price: price.replace(/[^\d]/g, "").slice(0, 7) } : entry)))
   }
+  const shownPrice = priceOf(row)
+  const breakdown = single && money && shownPrice !== null ? offerProfit(money, { price: shownPrice, cut: row.offer.fee, boostRub: boostOf(row)?.price ?? 0, cost: row.offer.cost }) : null
   const outcome = (entry: Row) =>
     entry.working ? (
       <p role="status" className="flex items-center gap-1.5 text-xs font-bold text-primary">
@@ -323,6 +326,18 @@ export function PlayerokRepostDialog({ offers, steps, markets, onClose }: { offe
                 )}
               </p>
             </div>
+            {breakdown && (
+              <div className="border-2 border-border px-3 py-2.5 text-sm">
+                <p className="flex items-baseline justify-between gap-3">
+                  <b>{breakdown.cost === null ? "Left before cost" : "Profit per sale"}</b>
+                  <b className={`text-lg tabular-nums ${breakdown.cost === null ? "" : breakdown.profit >= 0 ? "text-positive" : "text-negative"}`}>{currency(breakdown.profit)}</b>
+                </p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {currency(breakdown.payout)} payout − {currency(breakdown.fee)} fee{breakdown.boost ? ` − ${currency(breakdown.boost)} boost` : ""}
+                  {breakdown.cost === null ? ". Add a cost for this amount under Settings, Service Presets." : ` − ${currency(breakdown.cost)} cost`}
+                </p>
+              </div>
+            )}
             {hint(row)}
             {outcome(row)}
           </>
@@ -360,6 +375,7 @@ export function PlayerokRepostDialog({ offers, steps, markets, onClose }: { offe
                       {net(entry) !== null && ` · you get about ${rub(net(entry)!)}`}
                       {boostOf(entry) && ` · boost ${rub(boostOf(entry)!.price)}`}
                     </p>
+                    {money && priceOf(entry) !== null && <Profit money={money} offer={entry.offer} price={priceOf(entry)!} boostRub={boostOf(entry)?.price ?? 0} />}
                   </div>
                   <label className="flex items-center gap-1.5 text-sm">
                     <span className="sr-only">New price for {entry.offer.title}</span>

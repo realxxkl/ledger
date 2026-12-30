@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server"
-import { pool } from "@/lib/db"
+import { db, pool } from "@/lib/db"
 import { ensureOffersSchema } from "@/lib/db/ensure-offers-schema"
+import { presets } from "@/lib/db/schema"
+import { getRubPerUsd } from "@/lib/exchange-rate"
+import { findMatchingPreset, PLAYEROK_FEE_PERCENT } from "@/lib/playerok-order-utils"
 import { boostQuote, boostSteps, getViewer, offerAmount, openPlayerokSession, PlayerokOfferError, readOwnItem, savedMarkets, syncOwnOffers } from "@/lib/playerok-offers"
 import { isOwner } from "@/lib/worker/session"
 
@@ -49,7 +52,13 @@ export async function GET(request: NextRequest) {
          FROM offers WHERE platform = 'playerok' ORDER BY price, id`,
     )
     // Offers saved by the older extension scan have no amount yet.
-    return NextResponse.json({ offers: rows.map((row) => ({ ...row, amount: row.amount ?? offerAmount(row.title, null) })), markets: await savedMarkets() })
+    const [savedPresets, rate, markets] = await Promise.all([db.select({ name: presets.name, cost: presets.cost }).from(presets), getRubPerUsd(), savedMarkets()])
+    const list = rows.map((row) => {
+      const amount: number | null = row.amount ?? offerAmount(row.title, null)
+      const cost = Number(findMatchingPreset(amount ? `${amount} V-Bucks` : row.title, savedPresets)?.cost)
+      return { ...row, amount, cost: cost > 0 ? cost : null }
+    })
+    return NextResponse.json({ offers: list, markets, money: { rate, feePercent: PLAYEROK_FEE_PERCENT } })
   } catch (error) {
     return failed(error)
   }

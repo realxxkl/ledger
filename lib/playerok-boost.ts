@@ -29,3 +29,16 @@ export function betterBoostPrice(steps: BoostStep[], price: number, cut = PLAYER
   const saves = keeps(lower) - keeps(price)
   return saves >= 0 ? { price: lower, saves } : null
 }
+
+/** Exchange rate and the Ledger's own fee on Playerok orders, in percent of the payout. */
+export type OfferMoney = { rate: number; feePercent: number }
+
+const cents = (value: number) => Math.round(value * 100) / 100
+
+/** What one sale earns in dollars, counted exactly as the order will be. Without a cost it is only what is left after fees. */
+export function offerProfit(money: OfferMoney, offer: { price: number; cut: number | null; boostRub: number; cost: number | null }) {
+  const payout = cents((offer.price * (1 - (offer.cut ?? PLAYEROK_CUT))) / money.rate)
+  const fee = cents((payout * money.feePercent) / 100)
+  const boost = cents(offer.boostRub / money.rate)
+  return { payout, fee, boost, cost: offer.cost, profit: cents(payout - fee - boost - (offer.cost ?? 0)) }
+}

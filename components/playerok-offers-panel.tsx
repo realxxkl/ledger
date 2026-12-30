@@ -3,7 +3,8 @@
 import { ChevronDown, CopyPlus, ExternalLink, LoaderCircle, Power, PowerOff, RefreshCw, Rocket, Search, X } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { PlayerokRepostDialog } from "@/components/playerok-repost-dialog"
-import { betterBoostPrice, VBUCKS_BOOST_STEPS, type BoostStep } from "@/lib/playerok-boost"
+import { betterBoostPrice, boostPriceAt, offerProfit, VBUCKS_BOOST_STEPS, type BoostStep, type OfferMoney } from "@/lib/playerok-boost"
+import { currency } from "@/lib/types"
 import { requestExtensionCookieSync } from "@/lib/playerok-extension-bridge"
 
 export type PlayerokOffer = {
@@ -26,6 +27,8 @@ export type PlayerokOffer = {
   views: number | null
   listedAt: string | null
   syncedAt: string | null
+  /** Dollars from the matching service preset. */
+  cost: number | null
 }
 
 export type Competitor = { price: number; title: string; url: string; seller: string; rating: number | null; reviews: number | null; turkey: boolean }
@@ -80,6 +83,18 @@ const ago = (at: number) => {
   return minutes < 1 ? "just now" : minutes < 60 ? `${minutes} min ago` : minutes < 1440 ? `${Math.floor(minutes / 60)} h ago` : `${Math.floor(minutes / 1440)} d ago`
 }
 
+/** Profit per sale in dollars, with what is taken off on hover and for screen readers. */
+export function Profit({ money, offer, price, boostRub }: { money: OfferMoney; offer: PlayerokOffer; price: number; boostRub: number }) {
+  const sum = offerProfit(money, { price, cut: offer.fee, boostRub, cost: offer.cost })
+  const parts = `${currency(sum.payout)} payout after Playerok's cut, minus ${currency(sum.fee)} platform fee${sum.boost ? `, ${currency(sum.boost)} boost` : ""}${sum.cost === null ? ". Add a cost for this amount in Settings to see the profit" : ` and ${currency(sum.cost)} cost`}.`
+  return (
+    <span title={parts} className={`text-xs font-bold tabular-nums ${sum.cost === null ? "text-muted-foreground" : sum.profit >= 0 ? "text-positive" : "text-negative"}`}>
+      {currency(sum.profit)} {sum.cost === null ? "before cost" : "profit"}
+      <span className="sr-only">: {parts}</span>
+    </span>
+  )
+}
+
 function BoostFees({ steps, onClose }: { steps: BoostStep[]; onClose: () => void }) {
   const box = useRef<HTMLDialogElement>(null)
   useEffect(() => box.current?.showModal(), [])
@@ -115,6 +130,7 @@ function BoostFees({ steps, onClose }: { steps: BoostStep[]; onClose: () => void
 }
 
 export function PlayerokOffersPanel() {
+  const [money, setMoney] = useState<OfferMoney | null>(null)
   const [markets, setMarkets] = useState<Map<number, Market>>(() => new Map())
   const [scanning, setScanning] = useState(false)
   const [steps, setSteps] = useState<BoostStep[]>(VBUCKS_BOOST_STEPS)
@@ -132,8 +148,9 @@ export function PlayerokOffersPanel() {
   const [note, setNote] = useState<{ text: string; bad?: boolean } | null>(null)
 
   const load = useCallback(async () => {
-    const data = await askLedger<{ offers: PlayerokOffer[]; markets: Market[] }>("/api/playerok/offers")
+    const data = await askLedger<{ offers: PlayerokOffer[]; markets: Market[]; money: OfferMoney }>("/api/playerok/offers")
     setOffers(data.offers)
+    setMoney(data.money)
     setMarkets(new Map(data.markets.map((market) => [market.amount, market])))
     return data
   }, [])
@@ -488,6 +505,11 @@ export function PlayerokOffersPanel() {
                         <p className="col-span-2 col-start-1 text-right text-lg font-black tabular-nums lg:col-span-1 lg:col-start-auto">
                           {offer.rawPrice > offer.price && <s className="mr-2 block text-xs font-normal text-muted-foreground lg:mr-0">{rub(offer.rawPrice)}</s>}
                           {rub(offer.price)}
+                          {money && (
+                            <span className="block leading-tight">
+                              <Profit money={money} offer={offer} price={offer.price} boostRub={offer.boost && offer.boost !== "DEFAULT" ? boostPriceAt(steps, offer.price) : 0} />
+                            </span>
+                          )}
                         </p>
                         <div className="flex flex-wrap justify-end gap-2">
                           <button type="button" disabled={busy} onClick={() => setReposting([offer])} className={mainButtonClass}>
@@ -546,6 +568,7 @@ export function PlayerokOffersPanel() {
           offers={reposting}
           steps={steps}
           markets={markets}
+          money={money}
           onClose={(posted) => {
             setReposting(null)
             if (!posted) return
