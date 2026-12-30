@@ -1530,7 +1530,7 @@ async function pollPlayerokChatMessagesDirectlyFromBg(chatId) {
           }
         }
       }`,
-      variables: { filter: { chatId: cleanId }, pagination: { first: 30 } }
+      variables: { filter: { chatId: cleanId }, pagination: { first: 24 } }
     },
     {
       query: `query chatMessages($chatId: UUID!) {

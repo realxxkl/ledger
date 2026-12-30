@@ -67,67 +67,55 @@ function fromTalkjs(messages: TalkjsMessage[], sellerIds: Array<string | null | 
     .map((m) => ({ id: m.id, text: m.plaintext, createdAtMs: m.createdAt }))
 }
 
-const PLAYEROK_CHAT_QUERIES = [
-  {
-    query: `query chatMessages($filter: ChatMessageFilter, $pagination: Pagination) {
-      chatMessages(filter: $filter, pagination: $pagination) {
-        edges { node { id text createdAt user { id username } } }
-      }
-    }`,
-    variables: (chatId: string) => ({ filter: { chatId }, pagination: { first: 30 } }),
-  },
-  {
-    query: `query chatMessages($chatId: UUID!) {
-      chat(id: $chatId) { id messages(first: 30) { edges { node { id text createdAt user { id username } } } } }
-    }`,
-    variables: (chatId: string) => ({ chatId }),
-  },
-]
+/** Playerok answers "Access denied" to a request for more rows than this. */
+const PLAYEROK_MAX_ROWS = 24
+const PLAYEROK_CHAT_QUERY = `query chatMessages($filter: ChatMessageFilter!, $pagination: Pagination) {
+  chatMessages(filter: $filter, pagination: $pagination) {
+    edges { node { id text createdAt user { id username } } }
+  }
+}`
 
 async function readPlayerokChat(job: JobWithOrder): Promise<BuyerMessage[]> {
   const session = await getLatestPlayerokSession()
   if (!session) throw new Error("PlayerOK is not signed in on the Ledger.")
   if (!job.chat_id) throw new Error("No buyer chat is linked to this order. Sync the order on the Ledger.")
   if (!job.buyer_username?.trim()) throw new Error("The buyer's name is missing on this order. Sync the order on the Ledger.")
-  let lastError = "PlayerOK did not return the chat."
-  for (const { query, variables } of PLAYEROK_CHAT_QUERIES) {
-    const response = await playerokFetch(session, PLAYEROK_GRAPHQL_URL, {
-      method: "POST",
-      headers: buildPlayerokRequestHeaders(session.cookies, {
-        op: "chatMessages",
-        path: `/chats/${job.chat_id}`,
-        referer: `https://playerok.com/chats/${job.chat_id}`,
-        userAgent: session.userAgent,
-      }),
-      body: JSON.stringify({ operationName: "chatMessages", query, variables: variables(job.chat_id) }),
-    })
-    const payload = (await response.json().catch(() => null)) as {
-      data?: Record<string, unknown>
-      errors?: Array<{ message?: string }>
-    } | null
-    if (!response.ok || payload?.errors?.length || !payload?.data) {
-      lastError = payload?.errors?.[0]?.message || `HTTP ${response.status}`
-      continue
-    }
-    type Node = { id?: string; text?: string; createdAt?: string; user?: { username?: string } | null }
-    const root = (payload.data.chatMessages ?? (payload.data.chat as Record<string, unknown> | null)?.messages) as
-      | { edges?: Array<{ node?: Node }> }
-      | undefined
-    const buyer = job.buyer_username?.trim().toLowerCase()
-    return (root?.edges ?? [])
-      .map((edge) => edge.node)
-      .filter(
-        (n): n is Node =>
-          // Require the buyer's own name: the seller's replies must never be read as login details.
-          Boolean(n?.text && buyer && n.user?.username?.trim().toLowerCase() === buyer),
-      )
-      .map((n) => ({
-        id: n.id || randomUUID(),
-        text: n.text!,
-        createdAtMs: Date.parse(n.createdAt ?? "") || 0,
-      }))
+  const response = await playerokFetch(session, PLAYEROK_GRAPHQL_URL, {
+    method: "POST",
+    headers: buildPlayerokRequestHeaders(session.cookies, {
+      op: "chatMessages",
+      path: `/chats/${job.chat_id}`,
+      referer: `https://playerok.com/chats/${job.chat_id}`,
+      userAgent: session.userAgent,
+    }),
+    body: JSON.stringify({
+      operationName: "chatMessages",
+      query: PLAYEROK_CHAT_QUERY,
+      variables: { filter: { chatId: job.chat_id }, pagination: { first: PLAYEROK_MAX_ROWS } },
+    }),
+  })
+  type Node = { id?: string; text?: string; createdAt?: string; user?: { username?: string } | null }
+  const payload = (await response.json().catch(() => null)) as {
+    data?: { chatMessages?: { edges?: Array<{ node?: Node }> } | null } | null
+    errors?: Array<{ message?: string }>
+  } | null
+  if (response.status === 401) throw new Error("PlayerOK sign-in expired. Open playerok.com and press Sync Cookies.")
+  if (!response.ok || payload?.errors?.length || !payload?.data?.chatMessages) {
+    throw new Error(`PlayerOK chat: ${payload?.errors?.[0]?.message || `HTTP ${response.status}`}`)
   }
-  throw new Error(`PlayerOK chat: ${lastError}`)
+  const buyer = job.buyer_username.trim().toLowerCase()
+  return (payload.data.chatMessages.edges ?? [])
+    .map((edge) => edge.node)
+    .filter(
+      (n): n is Node =>
+        // Require the buyer's own name: the seller's replies must never be read as login details.
+        Boolean(n?.text && n.user?.username?.trim().toLowerCase() === buyer),
+    )
+    .map((n) => ({
+      id: n.id || randomUUID(),
+      text: n.text!,
+      createdAtMs: Date.parse(n.createdAt ?? "") || 0,
+    }))
 }
 
 async function readGameboostChat(job: JobWithOrder): Promise<BuyerMessage[]> {

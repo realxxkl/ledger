@@ -4405,11 +4405,14 @@ class EpicManagerApp:
             fg=color,
             bg=t["card"],
             anchor="w",
+            justify="left",
         )
         status_label.pack(fill="x")
+        # A long status wraps instead of pushing the buttons out of the window.
+        info_col.bind("<Configure>", lambda e, lbl=status_label: lbl.config(wraplength=max(120, e.width - 4)))
 
         controls_col = tk.Frame(row, bg=t["card"])
-        controls_col.pack(side="right", padx=8)
+        controls_col.pack(side="right", padx=8, before=info_col)
 
         self._make_flat_button(
             controls_col,

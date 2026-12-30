@@ -1947,7 +1947,7 @@
     // 2. Query Playerok GraphQL for all items by this user (no status filter = all statuses)
     const graphqlUrl = window.location.origin + '/graphql';
     const query = `query myItems($userId: ID!, $after: String) {
-  items(filter: { userId: $userId }, pagination: { first: 48, after: $after }) {
+  items(filter: { userId: $userId }, pagination: { first: 24, after: $after }) {
     edges {
       node {
         id
@@ -4945,7 +4945,7 @@
               }
             }
           }`,
-          variables: { filter: { chatId: cleanId }, pagination: { first: 30 } }
+          variables: { filter: { chatId: cleanId }, pagination: { first: 24 } }
         },
         {
           query: `query chatMessages($filter: ChatMessageFilter, $pagination: Pagination) {
@@ -4961,7 +4961,7 @@
               }
             }
           }`,
-          variables: { filter: { chatId: cleanId }, pagination: { first: 30 } }
+          variables: { filter: { chatId: cleanId }, pagination: { first: 24 } }
         },
         {
           query: `query chat($id: UUID!) {
